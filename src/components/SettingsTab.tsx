@@ -420,8 +420,10 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
             onClick={async () => {
               const savedPath = await onSaveBackupFile();
               if (!savedPath) return;
-              const fileName = savedPath.split(/[\\/]/).pop() ?? savedPath;
-              flash(`Saved ${fileName} to Downloads`);
+              const parts = savedPath.split(/[\\/]/).filter(Boolean);
+              const fileName = parts[parts.length - 1] ?? savedPath;
+              const folderName = parts[parts.length - 2] ?? "folder";
+              flash(`Saved ${fileName} to ${folderName}`);
             }}
             title="Save JSON backup directly to your Downloads folder"
           >

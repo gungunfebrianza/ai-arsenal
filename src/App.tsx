@@ -142,18 +142,29 @@ export const App: React.FC = () => {
   }, []);
 
   useEffect(() => {
+    let disposed = false;
     let unlisten: (() => void) | undefined;
+
     getDashboardState()
-      .then((payload) => setData(payload))
-      .catch(reportError);
+      .then((payload) => {
+        if (!disposed) setData(payload);
+      })
+      .catch((err) => {
+        if (!disposed) reportError(err);
+      });
 
     onDashboardUpdated((payload) => {
-      setData(payload);
+      if (!disposed) setData(payload);
     }).then((fn) => {
-      unlisten = fn;
+      if (disposed) {
+        fn();
+      } else {
+        unlisten = fn;
+      }
     });
 
     return () => {
+      disposed = true;
       unlisten?.();
     };
   }, [reportError]);
