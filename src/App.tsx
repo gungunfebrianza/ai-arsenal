@@ -62,7 +62,11 @@ function formatIpcError(err: unknown): string {
 }
 
 export const App: React.FC = () => {
-  const [tab, setTab] = useState<ActiveTab>("live");
+  const [tab, setTab] = useState<ActiveTab>(() => {
+    const q = new URLSearchParams(window.location.search).get("tab");
+    if (q === "manual" || q === "settings" || q === "live") return q;
+    return "live";
+  });
   const [data, setData] = useState<DashboardPayload>({
     providers: [],
     manualServices: [],

@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { createDemoPayload, isBrowserDemoMode } from "./demoData";
 import type {
   AppSettings,
   DashboardPayload,
@@ -8,27 +9,67 @@ import type {
 
 export const EVENT_STATE_UPDATED = "arsenal://state-updated";
 
+let demoState: DashboardPayload | null = null;
+function getDemoState(): DashboardPayload {
+  if (!demoState) {
+    demoState = createDemoPayload();
+  }
+  return demoState;
+}
+
 export async function getDashboardState(): Promise<DashboardPayload> {
+  if (isBrowserDemoMode()) return structuredClone(getDemoState());
   return invoke<DashboardPayload>("get_dashboard_state");
 }
 
 export async function refreshNow(): Promise<DashboardPayload> {
+  if (isBrowserDemoMode()) {
+    const s = getDemoState();
+    s.lastPollAt = new Date().toISOString();
+    return structuredClone(s);
+  }
   return invoke<DashboardPayload>("refresh_now");
 }
 
 export async function updateSettings(
   settings: AppSettings,
 ): Promise<DashboardPayload> {
+  if (isBrowserDemoMode()) {
+    const s = getDemoState();
+    s.settings = { ...settings };
+    return structuredClone(s);
+  }
   return invoke<DashboardPayload>("update_settings", { settings });
 }
 
 export async function setAutostart(enabled: boolean): Promise<DashboardPayload> {
+  if (isBrowserDemoMode()) {
+    const s = getDemoState();
+    s.autostartEnabled = enabled;
+    return structuredClone(s);
+  }
   return invoke<DashboardPayload>("set_autostart", { enabled });
 }
 
 export async function upsertManualService(
   input: ManualServiceInput,
 ): Promise<DashboardPayload> {
+  if (isBrowserDemoMode()) {
+    const s = getDemoState();
+    const now = new Date().toISOString();
+    if (input.id) {
+      s.manualServices = s.manualServices.map((m) =>
+        m.id === input.id ? { ...m, ...input, id: m.id, updatedAt: now } : m,
+      );
+    } else {
+      s.manualServices.push({
+        ...input,
+        id: `demo-${Date.now()}`,
+        updatedAt: now,
+      });
+    }
+    return structuredClone(s);
+  }
   return invoke<DashboardPayload>("upsert_manual_service", { input });
 }
 
@@ -36,6 +77,15 @@ export async function updateManualServiceValue(
   id: string,
   currentValue: number,
 ): Promise<DashboardPayload> {
+  if (isBrowserDemoMode()) {
+    const s = getDemoState();
+    s.manualServices = s.manualServices.map((m) =>
+      m.id === id
+        ? { ...m, currentValue, updatedAt: new Date().toISOString() }
+        : m,
+    );
+    return structuredClone(s);
+  }
   return invoke<DashboardPayload>("update_manual_service_value", {
     id,
     currentValue,
@@ -45,54 +95,91 @@ export async function updateManualServiceValue(
 export async function reorderManualServices(
   orderedIds: string[],
 ): Promise<DashboardPayload> {
+  if (isBrowserDemoMode()) {
+    const s = getDemoState();
+    const map = new Map(s.manualServices.map((m) => [m.id, m]));
+    s.manualServices = orderedIds
+      .map((id) => map.get(id))
+      .filter((x): x is NonNullable<typeof x> => Boolean(x));
+    return structuredClone(s);
+  }
   return invoke<DashboardPayload>("reorder_manual_services", { orderedIds });
 }
 
 export async function deleteManualService(
   id: string,
 ): Promise<DashboardPayload> {
+  if (isBrowserDemoMode()) {
+    const s = getDemoState();
+    s.manualServices = s.manualServices.filter((m) => m.id !== id);
+    return structuredClone(s);
+  }
   return invoke<DashboardPayload>("delete_manual_service", { id });
 }
 
 export async function exportBackupJson(): Promise<string> {
+  if (isBrowserDemoMode()) {
+    const s = getDemoState();
+    return JSON.stringify(
+      { version: 1, settings: s.settings, manualServices: s.manualServices },
+      null,
+      2,
+    );
+  }
   return invoke<string>("export_backup_json");
 }
 
 export async function exportBackupToDownloads(): Promise<string> {
+  if (isBrowserDemoMode()) {
+    return "C:\\Users\\demo\\Downloads\\ai-arsenal-backup-demo.json";
+  }
   return invoke<string>("export_backup_to_downloads");
 }
 
 export async function importBackupJson(
   jsonText: string,
 ): Promise<DashboardPayload> {
+  if (isBrowserDemoMode()) return structuredClone(getDemoState());
   return invoke<DashboardPayload>("import_backup_json", { jsonText });
 }
 
 export async function setClaudeBridge(
   enabled: boolean,
 ): Promise<DashboardPayload> {
+  if (isBrowserDemoMode()) {
+    const s = getDemoState();
+    s.claudeBridgeInstalled = enabled;
+    return structuredClone(s);
+  }
   return invoke<DashboardPayload>("set_claude_bridge", { enabled });
 }
 
 export async function clearUsageHistory(): Promise<DashboardPayload> {
+  if (isBrowserDemoMode()) return structuredClone(getDemoState());
   return invoke<DashboardPayload>("clear_usage_history");
 }
 
 export async function sendTestNotification(): Promise<void> {
+  if (isBrowserDemoMode()) return;
   return invoke<void>("send_test_notification");
 }
 
 export async function hideWindow(): Promise<void> {
+  if (isBrowserDemoMode()) return;
   return invoke<void>("hide_window");
 }
 
 export async function quitApp(): Promise<void> {
+  if (isBrowserDemoMode()) return;
   return invoke<void>("quit_app");
 }
 
 export function onDashboardUpdated(
   cb: (payload: DashboardPayload) => void,
 ): Promise<UnlistenFn> {
+  if (isBrowserDemoMode()) {
+    return Promise.resolve(() => {});
+  }
   return listen<DashboardPayload>(EVENT_STATE_UPDATED, (event) => {
     cb(event.payload);
   });

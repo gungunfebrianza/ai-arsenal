@@ -1,0 +1,133 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 300" width="1200" height="300" role="img" aria-label="AI Arsenal — Native Windows System Tray Monitor for Antigravity, OpenAI Codex, Claude Code & Custom AI Pools">
+  <defs>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#070a10"/>
+      <stop offset="50%" stop-color="#0d1424"/>
+      <stop offset="100%" stop-color="#070b14"/>
+    </linearGradient>
+    <radialGradient id="topGlow" cx="50%" cy="0%" r="70%">
+      <stop offset="0%" stop-color="#10b981" stop-opacity="0.28"/>
+      <stop offset="45%" stop-color="#06b6d4" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#070a10" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="accentLine" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#10b981" stop-opacity="0"/>
+      <stop offset="25%" stop-color="#10b981"/>
+      <stop offset="55%" stop-color="#06b6d4"/>
+      <stop offset="80%" stop-color="#f59e0b"/>
+      <stop offset="100%" stop-color="#f59e0b" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="titleGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#f8fafc"/>
+      <stop offset="55%" stop-color="#a7f3d0"/>
+      <stop offset="100%" stop-color="#67e8f9"/>
+    </linearGradient>
+    <pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M 32 0 L 0 0 0 32" fill="none" stroke="#ffffff" stroke-opacity="0.035" stroke-width="1"/>
+    </pattern>
+    <filter id="glow" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="4" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+    <style>
+      @keyframes pulseRing {
+        0%, 100% { opacity: 0.95; transform: scale(1); }
+        50% { opacity: 0.65; transform: scale(1.03); }
+      }
+      @keyframes sweepBar {
+        0% { transform: translateX(-220px); opacity: 0; }
+        25% { opacity: 0.9; }
+        75% { opacity: 0.9; }
+        100% { transform: translateX(1220px); opacity: 0; }
+      }
+      @keyframes blinkDot {
+        0%, 100% { opacity: 1; }
+        50% { opacity: 0.35; }
+      }
+      .ring-pulse { transform-origin: 120px 150px; animation: pulseRing 3.4s ease-in-out infinite; }
+      .dot-live { animation: blinkDot 2.2s ease-in-out infinite; }
+      .beam { animation: sweepBar 5.5s linear infinite; }
+    </style>
+  </defs>
+
+  <!-- Canvas -->
+  <rect width="1200" height="300" rx="18" fill="url(#bgGrad)"/>
+  <rect width="1200" height="300" rx="18" fill="url(#grid)"/>
+  <rect width="1200" height="300" rx="18" fill="url(#topGlow)"/>
+  <rect x="0.75" y="0.75" width="1198.5" height="298.5" rx="17.5" fill="none" stroke="#ffffff" stroke-opacity="0.11" stroke-width="1.5"/>
+
+  <!-- Subtle animated scanline beam -->
+  <rect class="beam" x="0" y="0" width="180" height="2" fill="url(#accentLine)"/>
+
+  <!-- Left Tactical Radial Tray Emblem -->
+  <g class="ring-pulse">
+    <circle cx="120" cy="150" r="62" fill="#0b101b" stroke="#1e293b" stroke-width="10"/>
+    <circle cx="120" cy="150" r="62" fill="none" stroke="#10b981" stroke-width="10" stroke-linecap="round"
+            stroke-dasharray="326 390" transform="rotate(-90 120 150)" filter="url(#glow)"/>
+    <circle cx="120" cy="150" r="46" fill="none" stroke="#06b6d4" stroke-opacity="0.28" stroke-width="1.5" stroke-dasharray="4 6"/>
+    <text x="120" y="158" text-anchor="middle" fill="#f8fafc" font-family="Consolas, 'Cascadia Mono', monospace" font-size="34" font-weight="700">84</text>
+    <text x="120" y="176" text-anchor="middle" fill="#6ee7b7" font-family="Consolas, monospace" font-size="10" font-weight="700" letter-spacing="1.5">LIVE %</text>
+  </g>
+
+  <!-- Main Title & Tagline -->
+  <g transform="translate(222, 82)">
+    <g>
+      <rect x="0" y="-26" width="166" height="22" rx="11" fill="#10b981" fill-opacity="0.14" stroke="#10b981" stroke-opacity="0.38"/>
+      <circle class="dot-live" cx="14" cy="-15" r="3.5" fill="#10b981"/>
+      <text x="26" y="-11" fill="#6ee7b7" font-family="Consolas, monospace" font-size="10.5" font-weight="700" letter-spacing="1.2">WINDOWS TRAY HUD</text>
+    </g>
+
+    <text x="0" y="42" fill="url(#titleGrad)" font-family="'Segoe UI Variable', 'Segoe UI', system-ui, sans-serif" font-size="54" font-weight="800" letter-spacing="4">AI ARSENAL</text>
+    <text x="2" y="76" fill="#94a3b8" font-family="'Segoe UI', system-ui, sans-serif" font-size="17" font-weight="500">
+      Lightweight native system tray monitor for Antigravity, OpenAI Codex, Claude Code &amp; custom AI pools.
+    </text>
+
+    <!-- Provider & Feature Pills -->
+    <g transform="translate(0, 102)" font-family="Consolas, monospace" font-size="11.5" font-weight="700">
+      <rect x="0" y="0" width="138" height="28" rx="8" fill="#10b981" fill-opacity="0.14" stroke="#10b981" stroke-opacity="0.4"/>
+      <circle cx="14" cy="14" r="3.5" fill="#10b981"/>
+      <text x="25" y="18" fill="#d1fae5">ANTIGRAVITY</text>
+
+      <rect x="150" y="0" width="138" height="28" rx="8" fill="#06b6d4" fill-opacity="0.14" stroke="#06b6d4" stroke-opacity="0.4"/>
+      <circle cx="164" cy="14" r="3.5" fill="#06b6d4"/>
+      <text x="175" y="18" fill="#cffafe">OPENAI CODEX</text>
+
+      <rect x="300" y="0" width="134" height="28" rx="8" fill="#f59e0b" fill-opacity="0.14" stroke="#f59e0b" stroke-opacity="0.4"/>
+      <circle cx="314" cy="14" r="3.5" fill="#f59e0b"/>
+      <text x="325" y="18" fill="#fef3c7">CLAUDE CODE</text>
+
+      <rect x="446" y="0" width="166" height="28" rx="8" fill="#8b5cf6" fill-opacity="0.14" stroke="#8b5cf6" stroke-opacity="0.4"/>
+      <circle cx="460" cy="14" r="3.5" fill="#a78bfa"/>
+      <text x="471" y="18" fill="#ede9fe">PLASMA SLIDEBAR</text>
+    </g>
+  </g>
+
+  <!-- Right Mini Telemetry Sparkline Preview -->
+  <g transform="translate(940, 74)">
+    <rect x="0" y="0" width="218" height="152" rx="12" fill="#0e1526" fill-opacity="0.92" stroke="#ffffff" stroke-opacity="0.1"/>
+    <text x="14" y="23" fill="#64748b" font-family="Consolas, monospace" font-size="9.5" font-weight="700" letter-spacing="1.2">LIVE TELEMETRY</text>
+    <text x="204" y="23" text-anchor="end" fill="#10b981" font-family="Consolas, monospace" font-size="10" font-weight="700">11.4 MB</text>
+
+    <!-- 3 mini segmented bars -->
+    <text x="14" y="49" fill="#cbd5e1" font-family="Consolas, monospace" font-size="10.5">AGY  5h</text>
+    <text x="204" y="49" text-anchor="end" fill="#10b981" font-family="Consolas, monospace" font-size="10.5" font-weight="700">84%</text>
+    <rect x="14" y="56" width="190" height="6" rx="3" fill="#1e293b"/>
+    <rect x="14" y="56" width="160" height="6" rx="3" fill="#10b981"/>
+
+    <text x="14" y="83" fill="#cbd5e1" font-family="Consolas, monospace" font-size="10.5">CDX  Wk</text>
+    <text x="204" y="83" text-anchor="end" fill="#06b6d4" font-family="Consolas, monospace" font-size="10.5" font-weight="700">55%</text>
+    <rect x="14" y="90" width="190" height="6" rx="3" fill="#1e293b"/>
+    <rect x="14" y="90" width="105" height="6" rx="3" fill="#06b6d4"/>
+
+    <text x="14" y="117" fill="#cbd5e1" font-family="Consolas, monospace" font-size="10.5">CLD  5h</text>
+    <text x="204" y="117" text-anchor="end" fill="#f59e0b" font-family="Consolas, monospace" font-size="10.5" font-weight="700">68%</text>
+    <rect x="14" y="124" width="190" height="6" rx="3" fill="#1e293b"/>
+    <rect x="14" y="124" width="129" height="6" rx="3" fill="#f59e0b"/>
+  </g>
+
+  <!-- Bottom gradient hairline -->
+  <rect x="40" y="294" width="1120" height="2" rx="1" fill="url(#accentLine)" opacity="0.7"/>
+</svg>

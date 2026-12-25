@@ -1,0 +1,301 @@
+import type { DashboardPayload, ThemeMode } from "./types";
+
+export function isBrowserDemoMode(): boolean {
+  if (typeof window === "undefined") return false;
+  const hasTauri = Boolean(
+    (window as unknown as { __TAURI_INTERNALS__?: unknown })
+      .__TAURI_INTERNALS__,
+  );
+  if (hasTauri) return false;
+  return new URLSearchParams(window.location.search).get("demo") === "1";
+}
+
+export function createDemoPayload(): DashboardPayload {
+  const now = Date.now();
+  const params = new URLSearchParams(window.location.search);
+  const themeParam = params.get("theme") as ThemeMode | null;
+  const theme: ThemeMode =
+    themeParam && ["obsidian", "midnight", "light", "system"].includes(themeParam)
+      ? themeParam
+      : "obsidian";
+
+  const isoPlus = (mins: number) =>
+    new Date(now + mins * 60_000).toISOString();
+  const isoMinus = (secs: number) =>
+    new Date(now - secs * 1000).toISOString();
+
+  return {
+    lastPollAt: isoMinus(14),
+    autostartEnabled: true,
+    claudeBridgeInstalled: true,
+    settings: {
+      pollIntervalSecs: 60,
+      notificationsEnabled: true,
+      warnThresholdPct: 20,
+      criticalThresholdPct: 10,
+      trayMetric: "lowest_all",
+      pinWindow: true,
+      theme,
+      globalShortcut: "Ctrl+Shift+A",
+      agyPathOverride: null,
+      codexPathOverride: null,
+    },
+    providers: [
+      {
+        id: "antigravity",
+        name: "Antigravity",
+        kind: "live",
+        status: "ok",
+        badge: "LIVE CLI",
+        sourceLabel: "Official `agy usage` CLI",
+        error: null,
+        description: null,
+        accentColor: "#10b981",
+        metrics: [],
+        dailyActivity: [],
+        updatedAt: isoMinus(14),
+        groups: [
+          {
+            id: "gemini-models",
+            name: "Gemini Models",
+            description:
+              "Models within this group: Gemini Neon, Gemini Carbon, Gemini Helium, Orchestrator",
+            buckets: [
+              {
+                id: "gemini-5h",
+                name: "Five Hour Limit Remaining",
+                description: null,
+                window: "5h",
+                remainingFraction: 0.84,
+                resetTime: isoPlus(234),
+                expired: false,
+              },
+              {
+                id: "gemini-weekly",
+                name: "Weekly Limit Remaining",
+                description: null,
+                window: "weekly",
+                remainingFraction: 0.92,
+                resetTime: isoPlus(3180),
+                expired: false,
+              },
+            ],
+          },
+          {
+            id: "partner-models",
+            name: "Partner Models (via Antigravity)",
+            description:
+              "Models within this group: Claude Opus 5.5, Claude Sonnet 5.5",
+            buckets: [
+              {
+                id: "3p-5h",
+                name: "Five Hour Limit Remaining",
+                description: null,
+                window: "5h",
+                remainingFraction: 0.96,
+                resetTime: isoPlus(280),
+                expired: false,
+              },
+            ],
+          },
+        ],
+      },
+      {
+        id: "codex",
+        name: "OpenAI Codex",
+        kind: "live",
+        status: "ok",
+        badge: "CHATGPT PLUS",
+        sourceLabel: "Persistent `codex app-server` RPC",
+        error: null,
+        description: null,
+        accentColor: "#06b6d4",
+        metrics: [
+          { label: "Plan", value: "ChatGPT Plus" },
+          { label: "Access", value: "Active" },
+        ],
+        dailyActivity: [],
+        updatedAt: isoMinus(14),
+        groups: [
+          {
+            id: "codex-group-codex",
+            name: "Codex Quota",
+            description: "Plan: ChatGPT Plus",
+            buckets: [
+              {
+                id: "codex-5h",
+                name: "Five Hour Limit Remaining",
+                description: null,
+                window: "5h",
+                remainingFraction: 0.78,
+                resetTime: isoPlus(192),
+                expired: false,
+              },
+              {
+                id: "codex-weekly",
+                name: "Weekly Limit Remaining",
+                description: null,
+                window: "weekly",
+                remainingFraction: 0.55,
+                resetTime: isoPlus(6840),
+                expired: false,
+              },
+            ],
+          },
+        ],
+      },
+      {
+        id: "claude",
+        name: "Claude Code",
+        kind: "live",
+        status: "ok",
+        badge: "LIVE QUOTA",
+        sourceLabel: "Statusline bridge + incremental logs",
+        error: null,
+        description: null,
+        accentColor: "#f59e0b",
+        metrics: [
+          { label: "Active Model", value: "Claude Opus 4.6" },
+          { label: "Context", value: "38%" },
+          { label: "5h Tokens", value: "1.4M (29 turns)" },
+          { label: "7d Tokens", value: "8.9M (184 turns)" },
+        ],
+        dailyActivity: [
+          { label: "Sun", date: "2026-12-20", tokens: 620000, turns: 16 },
+          { label: "Mon", date: "2026-12-21", tokens: 1480000, turns: 31 },
+          { label: "Tue", date: "2026-12-22", tokens: 1920000, turns: 42 },
+          { label: "Wed", date: "2026-12-23", tokens: 980000, turns: 22 },
+          { label: "Thu", date: "2026-12-24", tokens: 2150000, turns: 46 },
+          { label: "Fri", date: "2026-12-25", tokens: 1120000, turns: 19 },
+          { label: "Today", date: "2026-12-26", tokens: 1410000, turns: 29 },
+        ],
+        updatedAt: isoMinus(14),
+        groups: [
+          {
+            id: "claude-quota",
+            name: "Anthropic Subscription Quota",
+            description: "Live via statusline · 01:32 UTC",
+            buckets: [
+              {
+                id: "claude-5h",
+                name: "Five Hour Limit Remaining",
+                description: null,
+                window: "5h",
+                remainingFraction: 0.68,
+                resetTime: isoPlus(165),
+                expired: false,
+              },
+              {
+                id: "claude-weekly",
+                name: "Weekly Limit Remaining",
+                description: null,
+                window: "weekly",
+                remainingFraction: 0.44,
+                resetTime: isoPlus(4220),
+                expired: false,
+              },
+            ],
+          },
+        ],
+      },
+    ],
+    burnRates: [
+      {
+        bucketId: "gemini-5h",
+        percentPerHour: 4.8,
+        estimatedHoursLeft: 17.5,
+        sparkline: [1, 0.99, 0.97, 0.96, 0.95, 0.93, 0.91, 0.9, 0.88, 0.87, 0.86, 0.84],
+        sampleCount: 42,
+      },
+      {
+        bucketId: "gemini-weekly",
+        percentPerHour: 1.2,
+        estimatedHoursLeft: 76.0,
+        sparkline: [1, 0.99, 0.99, 0.98, 0.97, 0.96, 0.95, 0.94, 0.93, 0.92],
+        sampleCount: 42,
+      },
+      {
+        bucketId: "3p-5h",
+        percentPerHour: 0.8,
+        estimatedHoursLeft: 120.0,
+        sparkline: [1, 1, 1, 0.99, 0.99, 0.98, 0.98, 0.97, 0.96],
+        sampleCount: 30,
+      },
+      {
+        bucketId: "codex-5h",
+        percentPerHour: 6.2,
+        estimatedHoursLeft: 12.6,
+        sparkline: [1, 0.98, 0.96, 0.93, 0.9, 0.88, 0.85, 0.83, 0.8, 0.78],
+        sampleCount: 36,
+      },
+      {
+        bucketId: "codex-weekly",
+        percentPerHour: 2.1,
+        estimatedHoursLeft: 26.2,
+        sparkline: [0.72, 0.7, 0.68, 0.66, 0.64, 0.62, 0.6, 0.58, 0.56, 0.55],
+        sampleCount: 36,
+      },
+      {
+        bucketId: "claude-5h",
+        percentPerHour: 9.4,
+        estimatedHoursLeft: 7.2,
+        sparkline: [1, 0.96, 0.92, 0.88, 0.84, 0.8, 0.76, 0.72, 0.68],
+        sampleCount: 28,
+      },
+      {
+        bucketId: "claude-weekly",
+        percentPerHour: 2.8,
+        estimatedHoursLeft: 15.7,
+        sparkline: [0.64, 0.61, 0.58, 0.55, 0.52, 0.49, 0.46, 0.44],
+        sampleCount: 28,
+      },
+    ],
+    manualServices: [
+      {
+        id: "demo-cursor",
+        name: "Cursor",
+        subtitle: "Fast Premium Requests",
+        iconKey: "terminal",
+        accentColor: "#06b6d4",
+        unit: "requests",
+        displayMode: "remaining",
+        currentValue: 385,
+        maxValue: 500,
+        resetLabel: "Monthly cycle",
+        notes: "Primary IDE autocomplete + agent edits",
+        alertBelowPct: 20,
+        updatedAt: isoMinus(120),
+      },
+      {
+        id: "demo-openrouter",
+        name: "OpenRouter",
+        subtitle: "Prepaid API Credits",
+        iconKey: "zap",
+        accentColor: "#8b5cf6",
+        unit: "usd",
+        displayMode: "remaining",
+        currentValue: 34.5,
+        maxValue: 50,
+        resetLabel: "Prepaid pool",
+        notes: "",
+        alertBelowPct: 15,
+        updatedAt: isoMinus(640),
+      },
+      {
+        id: "demo-midjourney",
+        name: "Midjourney",
+        subtitle: "Fast GPU Minutes",
+        iconKey: "flame",
+        accentColor: "#ec4899",
+        unit: "credits",
+        displayMode: "remaining",
+        currentValue: 145,
+        maxValue: 900,
+        resetLabel: "Renews on 1st",
+        notes: "Low balance pulse activates below 20%",
+        alertBelowPct: 20,
+        updatedAt: isoMinus(1800),
+      },
+    ],
+  };
+}
