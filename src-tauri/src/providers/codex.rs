@@ -3,15 +3,16 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::process::Stdio;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
-use tokio::sync::Mutex;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdin, Command};
+use tokio::sync::{oneshot, Mutex};
+use tokio::task::JoinHandle;
 
 use crate::models::{AppSettings, ProviderMetric, ProviderSnapshot, QuotaBucket, QuotaGroup};
 use crate::providers::UsageProvider;
@@ -61,14 +62,63 @@ struct CreditsSnapshot {
     balance: Option<String>,
 }
 
-/// Persistent `codex app-server --stdio` client reused across polls (<50ms per read)
-/// instead of cold-spawning a new process every minute. Automatically reconnects on EOF/error.
+type PendingMap = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>;
+
+/// Persistent `codex app-server --stdio` client with a dedicated background stdout
+/// reader task that continuously drains unsolicited notifications (preventing Windows
+/// pipe buffer stalls) and routes RPC responses by `id` over oneshot channels.
 struct PersistentCodexConn {
     binary: PathBuf,
     child: Child,
     stdin: ChildStdin,
-    lines: Lines<BufReader<ChildStdout>>,
+    pending: PendingMap,
+    reader_task: JoinHandle<()>,
     next_id: u64,
+}
+
+impl PersistentCodexConn {
+    async fn send_rpc(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        let req_id = self.next_id;
+        self.next_id += 1;
+
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut map = self.pending.lock().await;
+            map.insert(req_id, tx);
+        }
+
+        let payload = serde_json::to_string(&json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "method": method,
+            "params": params
+        }))
+        .map_err(|e| e.to_string())?;
+
+        if let Err(e) = self.stdin.write_all(format!("{}\n", payload).as_bytes()).await {
+            self.pending.lock().await.remove(&req_id);
+            return Err(format!("Codex RPC write failed: {}", e));
+        }
+        if let Err(e) = self.stdin.flush().await {
+            self.pending.lock().await.remove(&req_id);
+            return Err(format!("Codex RPC flush failed: {}", e));
+        }
+
+        match rx.await {
+            Ok(result) => result,
+            Err(_) => Err("Codex app-server stream closed unexpectedly".to_string()),
+        }
+    }
+
+    async fn close(mut self) {
+        self.reader_task.abort();
+        let _ = self.child.kill().await;
+    }
+
+    fn close_sync(&mut self) {
+        self.reader_task.abort();
+        let _ = self.child.start_kill();
+    }
 }
 
 static CODEX_CONN: OnceLock<Mutex<Option<PersistentCodexConn>>> = OnceLock::new();
@@ -82,8 +132,8 @@ fn codex_conn_lock() -> &'static Mutex<Option<PersistentCodexConn>> {
 pub async fn shutdown_codex_client() {
     if let Some(lock) = CODEX_CONN.get() {
         let mut guard = lock.lock().await;
-        if let Some(mut conn) = guard.take() {
-            let _ = conn.child.kill().await;
+        if let Some(conn) = guard.take() {
+            conn.close().await;
         }
     }
 }
@@ -92,7 +142,7 @@ pub fn shutdown_codex_client_sync() {
     if let Some(lock) = CODEX_CONN.get() {
         if let Ok(mut guard) = lock.try_lock() {
             if let Some(mut conn) = guard.take() {
-                let _ = conn.child.start_kill();
+                conn.close_sync();
             }
         }
     }
@@ -153,7 +203,7 @@ async fn connect_codex(binary: &PathBuf) -> Result<PersistentCodexConn, String> 
         )
     })?;
 
-    let mut stdin = child
+    let stdin = child
         .stdin
         .take()
         .ok_or_else(|| "Failed to open Codex stdin".to_string())?;
@@ -162,121 +212,110 @@ async fn connect_codex(binary: &PathBuf) -> Result<PersistentCodexConn, String> 
         .take()
         .ok_or_else(|| "Failed to open Codex stdout".to_string())?;
 
-    let init_req = json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "initialize",
-        "params": {
-            "clientInfo": {
-                "name": "ai-arsenal",
-                "title": "AI Arsenal",
-                "version": "0.1.0"
+    let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
+    let pending_for_reader = pending.clone();
+
+    // Continuously drain stdout in background so server notifications never fill the OS pipe
+    let reader_task = tokio::spawn(async move {
+        let mut lines = BufReader::new(stdout).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
             }
+            let Ok(msg) = serde_json::from_str::<RpcResponse>(trimmed) else {
+                continue;
+            };
+            if let Some(id_num) = msg.id.and_then(|v| v.as_u64()) {
+                let sender = pending_for_reader.lock().await.remove(&id_num);
+                if let Some(tx) = sender {
+                    let outcome = if let Some(err) = msg.error {
+                        Err(format!("Codex RPC error: {}", err))
+                    } else if let Some(res) = msg.result {
+                        Ok(res)
+                    } else {
+                        Err("Codex returned empty RPC payload".to_string())
+                    };
+                    let _ = tx.send(outcome);
+                }
+            }
+        }
+        // Stream EOF: fail any waiting requests promptly
+        let mut map = pending_for_reader.lock().await;
+        for (_, tx) in map.drain() {
+            let _ = tx.send(Err("Codex app-server closed".to_string()));
         }
     });
-    let mut line_bytes = serde_json::to_vec(&init_req).map_err(|e| e.to_string())?;
-    line_bytes.push(b'\n');
-    stdin
-        .write_all(&line_bytes)
-        .await
-        .map_err(|e| format!("Failed to write initialize request: {}", e))?;
-    stdin.flush().await.map_err(|e| e.to_string())?;
 
-    let mut lines = BufReader::new(stdout).lines();
-    while let Ok(Some(line)) = lines.next_line().await {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Ok(msg) = serde_json::from_str::<RpcResponse>(trimmed) else {
-            continue;
-        };
-        if msg.id == Some(json!(1)) {
-            if let Some(err) = msg.error {
-                return Err(format!("Codex initialize failed: {}", err));
-            }
-            let initialized_notif =
-                serde_json::to_string(&json!({ "jsonrpc": "2.0", "method": "initialized" }))
-                    .map_err(|e| e.to_string())?;
-            stdin
-                .write_all(format!("{}\n", initialized_notif).as_bytes())
-                .await
-                .map_err(|e| e.to_string())?;
-            stdin.flush().await.map_err(|e| e.to_string())?;
+    let mut conn = PersistentCodexConn {
+        binary: binary.clone(),
+        child,
+        stdin,
+        pending,
+        reader_task,
+        next_id: 1,
+    };
 
-            return Ok(PersistentCodexConn {
-                binary: binary.clone(),
-                child,
-                stdin,
-                lines,
-                next_id: 2,
-            });
-        }
+    let init_res = conn
+        .send_rpc(
+            "initialize",
+            json!({
+                "clientInfo": {
+                    "name": "ai-arsenal",
+                    "title": "AI Arsenal",
+                    "version": "0.1.0"
+                }
+            }),
+        )
+        .await;
+
+    if let Err(e) = init_res {
+        conn.close().await;
+        return Err(format!("Codex initialize failed: {}", e));
     }
 
-    Err("Codex app-server closed during initialize. Try `codex login`.".to_string())
+    let initialized_notif =
+        serde_json::to_string(&json!({ "jsonrpc": "2.0", "method": "initialized" }))
+            .map_err(|e| e.to_string())?;
+    if let Err(e) = conn
+        .stdin
+        .write_all(format!("{}\n", initialized_notif).as_bytes())
+        .await
+    {
+        conn.close().await;
+        return Err(e.to_string());
+    }
+    let _ = conn.stdin.flush().await;
+
+    Ok(conn)
 }
 
 async fn read_rate_limits_over_conn(
     conn: &mut PersistentCodexConn,
 ) -> Result<RateLimitsResponse, String> {
-    let req_id = conn.next_id;
-    conn.next_id += 1;
-
-    let rate_req = serde_json::to_string(&json!({
-        "jsonrpc": "2.0",
-        "id": req_id,
-        "method": "account/rateLimits/read",
-        "params": {}
-    }))
-    .map_err(|e| e.to_string())?;
-
-    conn.stdin
-        .write_all(format!("{}\n", rate_req).as_bytes())
-        .await
-        .map_err(|e| format!("Codex RPC write failed: {}", e))?;
-    conn.stdin.flush().await.map_err(|e| e.to_string())?;
-
-    while let Ok(Some(line)) = conn.lines.next_line().await {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Ok(msg) = serde_json::from_str::<RpcResponse>(trimmed) else {
-            continue;
-        };
-        if msg.id == Some(json!(req_id)) {
-            if let Some(err) = msg.error {
-                return Err(format!("Codex rateLimits error: {}", err));
-            }
-            let result_val = msg
-                .result
-                .ok_or_else(|| "Codex returned empty rateLimits payload".to_string())?;
-            return serde_json::from_value::<RateLimitsResponse>(result_val)
-                .map_err(|e| format!("Failed to parse Codex rateLimits: {}", e));
-        }
-    }
-
-    Err("Codex app-server stream closed unexpectedly".to_string())
+    let val = conn.send_rpc("account/rateLimits/read", json!({})).await?;
+    serde_json::from_value::<RateLimitsResponse>(val)
+        .map_err(|e| format!("Failed to parse Codex rateLimits: {}", e))
 }
 
 async fn query_codex_rpc(binary: &PathBuf) -> Result<RateLimitsResponse, String> {
     let mut guard = codex_conn_lock().lock().await;
 
-    // Drop cached connection if binary path changed
     if let Some(ref conn) = *guard {
         if conn.binary != *binary {
-            *guard = None;
+            if let Some(old) = guard.take() {
+                old.close().await;
+            }
         }
     }
 
-    // Try existing persistent connection first
     if let Some(ref mut conn) = *guard {
         match read_rate_limits_over_conn(conn).await {
             Ok(res) => return Ok(res),
             Err(_) => {
-                // Connection died — drop and reconnect cleanly once
-                *guard = None;
+                if let Some(old) = guard.take() {
+                    old.close().await;
+                }
             }
         }
     }
@@ -285,6 +324,8 @@ async fn query_codex_rpc(binary: &PathBuf) -> Result<RateLimitsResponse, String>
     let res = read_rate_limits_over_conn(&mut fresh).await;
     if res.is_ok() {
         *guard = Some(fresh);
+    } else {
+        fresh.close().await;
     }
     res
 }
@@ -408,30 +449,31 @@ async fn fetch_codex(settings: &AppSettings) -> ProviderSnapshot {
                 kind: "live".to_string(),
                 status: "error".to_string(),
                 badge: Some("OFFLINE".to_string()),
-                source_label: Some("Official `codex app-server` RPC".to_string()),
+                source_label: Some("Persistent `codex app-server` RPC".to_string()),
                 error: Some(err),
                 description: None,
                 accent_color: "#06b6d4".to_string(),
                 groups: Vec::new(),
                 metrics: Vec::new(),
+                daily_activity: Vec::new(),
                 updated_at: now,
             };
         }
         Err(_) => {
-            // Clear stalled connection on timeout
-            *codex_conn_lock().lock().await = None;
+            shutdown_codex_client().await;
             return ProviderSnapshot {
                 id: "codex".to_string(),
                 name: "OpenAI Codex".to_string(),
                 kind: "live".to_string(),
                 status: "error".to_string(),
                 badge: Some("TIMEOUT".to_string()),
-                source_label: Some("Official `codex app-server` RPC".to_string()),
+                source_label: Some("Persistent `codex app-server` RPC".to_string()),
                 error: Some("Timed out waiting for Codex app-server (12s).".to_string()),
                 description: None,
                 accent_color: "#06b6d4".to_string(),
                 groups: Vec::new(),
                 metrics: Vec::new(),
+                daily_activity: Vec::new(),
                 updated_at: now,
             };
         }
@@ -524,6 +566,7 @@ async fn fetch_codex(settings: &AppSettings) -> ProviderSnapshot {
         accent_color: "#06b6d4".to_string(),
         groups,
         metrics,
+        daily_activity: Vec::new(),
         updated_at: now,
     }
 }

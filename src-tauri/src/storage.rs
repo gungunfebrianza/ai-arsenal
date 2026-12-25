@@ -329,4 +329,57 @@ mod tests {
         assert!((s.percent_per_hour - 10.0).abs() < 0.2);
         assert!(s.estimated_hours_left.unwrap() > 8.5 && s.estimated_hours_left.unwrap() < 9.5);
     }
+
+    #[test]
+    fn history_deduplicates_unchanged_samples_within_heartbeat() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "ai-arsenal-storage-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let storage = AppStorage::new(tmp_dir.clone());
+        let mut history = Vec::new();
+        let snap = ProviderSnapshot {
+            id: "antigravity".to_string(),
+            name: "Antigravity".to_string(),
+            kind: "live".to_string(),
+            status: "ok".to_string(),
+            badge: None,
+            source_label: None,
+            error: None,
+            description: None,
+            accent_color: "#10b981".to_string(),
+            groups: vec![crate::models::QuotaGroup {
+                id: "g".to_string(),
+                name: "G".to_string(),
+                description: None,
+                buckets: vec![crate::models::QuotaBucket {
+                    id: "gemini-5h".to_string(),
+                    name: "5h".to_string(),
+                    description: None,
+                    window: "5h".to_string(),
+                    remaining_fraction: 0.90,
+                    reset_time: None,
+                    expired: false,
+                }],
+            }],
+            metrics: Vec::new(),
+            daily_activity: Vec::new(),
+            updated_at: Utc::now().to_rfc3339(),
+        };
+
+        storage.append_snapshot_history(&mut history, &[snap.clone()]);
+        assert_eq!(history.len(), 1);
+
+        // Identical sample immediately after should be skipped
+        storage.append_snapshot_history(&mut history, &[snap.clone()]);
+        assert_eq!(history.len(), 1);
+
+        // Changed sample should be recorded immediately
+        let mut changed = snap;
+        changed.groups[0].buckets[0].remaining_fraction = 0.85;
+        storage.append_snapshot_history(&mut history, &[changed]);
+        assert_eq!(history.len(), 2);
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
 }

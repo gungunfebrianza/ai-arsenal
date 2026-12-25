@@ -199,47 +199,135 @@ async fn refresh_now(app: AppHandle) -> Result<DashboardPayload, String> {
     Ok(poll_once(&app).await)
 }
 
+fn clean_settings(mut settings: AppSettings) -> AppSettings {
+    settings.poll_interval_secs = settings.poll_interval_secs.clamp(15, 3600);
+    settings.warn_threshold_pct = settings.warn_threshold_pct.clamp(1, 95);
+    settings.critical_threshold_pct = settings
+        .critical_threshold_pct
+        .clamp(1, settings.warn_threshold_pct);
+    if !matches!(
+        settings.theme.as_str(),
+        "obsidian" | "midnight" | "light" | "system"
+    ) {
+        settings.theme = "obsidian".to_string();
+    }
+    settings
+}
+
+fn sanitize_backup_payload(
+    backup: BackupPayload,
+) -> Result<(AppSettings, Vec<ManualService>), String> {
+    if backup.version != 1 {
+        return Err(format!(
+            "Unsupported backup version {} (expected version 1).",
+            backup.version
+        ));
+    }
+
+    let settings = clean_settings(backup.settings);
+    let mut seen_ids = std::collections::HashSet::new();
+    let mut cleaned_services = Vec::with_capacity(backup.manual_services.len());
+    let now = Utc::now().to_rfc3339();
+
+    for mut svc in backup.manual_services {
+        let name = svc.name.trim().to_string();
+        if name.is_empty() {
+            continue;
+        }
+        svc.name = name;
+        svc.subtitle = svc.subtitle.trim().to_string();
+        if svc.id.trim().is_empty() || !seen_ids.insert(svc.id.clone()) {
+            svc.id = Uuid::new_v4().to_string();
+            seen_ids.insert(svc.id.clone());
+        }
+        if !matches!(
+            svc.unit.as_str(),
+            "percent" | "credits" | "usd" | "requests"
+        ) {
+            svc.unit = "percent".to_string();
+        }
+        if !matches!(svc.display_mode.as_str(), "remaining" | "used") {
+            svc.display_mode = "remaining".to_string();
+        }
+        let max_val = if svc.max_value.is_finite() {
+            svc.max_value.max(1.0)
+        } else {
+            100.0
+        };
+        let cur_val = if svc.current_value.is_finite() {
+            svc.current_value.clamp(0.0, max_val)
+        } else {
+            0.0
+        };
+        svc.max_value = max_val;
+        svc.current_value = cur_val;
+        svc.alert_below_pct = svc.alert_below_pct.map(|v| v.clamp(1, 95));
+        if svc.updated_at.trim().is_empty() {
+            svc.updated_at = now.clone();
+        }
+        cleaned_services.push(svc);
+    }
+
+    Ok((settings, cleaned_services))
+}
+
+/// Attempts to register `next_shortcut`. If registration fails, restores `prev_shortcut`
+/// so the user never loses their working hotkey.
+fn swap_global_shortcut(
+    app: &AppHandle,
+    prev_shortcut: Option<&str>,
+    next_shortcut: Option<&str>,
+) -> Result<(), String> {
+    match register_global_shortcut(app, next_shortcut) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            let _ = register_global_shortcut(app, prev_shortcut);
+            Err(err)
+        }
+    }
+}
+
 #[tauri::command]
 async fn update_settings(
     app: AppHandle,
     settings: AppSettings,
 ) -> Result<DashboardPayload, String> {
     let state = app.state::<AppState>();
-    let (providers_snapshot, cleaned_settings, should_repoll, shortcut_changed, summary_item) = {
-        let mut guard = state.inner.lock().await;
-        let mut cleaned = settings;
-        cleaned.poll_interval_secs = cleaned.poll_interval_secs.clamp(15, 3600);
-        cleaned.warn_threshold_pct = cleaned.warn_threshold_pct.clamp(1, 95);
-        cleaned.critical_threshold_pct = cleaned
-            .critical_threshold_pct
-            .clamp(1, cleaned.warn_threshold_pct);
+    let cleaned = clean_settings(settings);
 
+    let (prev_shortcut, shortcut_changed) = {
+        let guard = state.inner.lock().await;
+        (
+            guard.settings.global_shortcut.clone(),
+            cleaned.global_shortcut != guard.settings.global_shortcut,
+        )
+    };
+
+    // Register BEFORE saving so a claimed shortcut never corrupts settings.json
+    if shortcut_changed {
+        swap_global_shortcut(
+            &app,
+            prev_shortcut.as_deref(),
+            cleaned.global_shortcut.as_deref(),
+        )?;
+    }
+
+    let (providers_snapshot, should_repoll, summary_item) = {
+        let mut guard = state.inner.lock().await;
         let needs_poll = cleaned.poll_interval_secs != guard.settings.poll_interval_secs
             || cleaned.agy_path_override != guard.settings.agy_path_override
             || cleaned.codex_path_override != guard.settings.codex_path_override;
-        let shortcut_diff = cleaned.global_shortcut != guard.settings.global_shortcut;
 
         guard.storage.save_settings(&cleaned)?;
         guard.settings = cleaned.clone();
         (
             guard.providers.clone(),
-            cleaned,
             needs_poll,
-            shortcut_diff,
             guard.tray_summary_item.clone(),
         )
     };
 
-    if shortcut_changed {
-        register_global_shortcut(&app, cleaned_settings.global_shortcut.as_deref())?;
-    }
-
-    update_tray_appearance(
-        &app,
-        &providers_snapshot,
-        &cleaned_settings,
-        summary_item.as_ref(),
-    );
+    update_tray_appearance(&app, &providers_snapshot, &cleaned, summary_item.as_ref());
     if should_repoll {
         state.poll_trigger.notify_one();
     }
@@ -426,38 +514,69 @@ async fn export_backup_json(app: AppHandle) -> Result<String, String> {
 }
 
 #[tauri::command]
+async fn export_backup_to_downloads(app: AppHandle) -> Result<String, String> {
+    let json = export_backup_json(app.clone()).await?;
+    let date_tag = chrono::Local::now().format("%Y-%m-%d");
+    let filename = format!("ai-arsenal-backup-{}.json", date_tag);
+
+    let target_dir = app
+        .path()
+        .download_dir()
+        .or_else(|_| app.path().app_data_dir())
+        .map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&target_dir).map_err(|e| e.to_string())?;
+
+    let target_path = target_dir.join(filename);
+    std::fs::write(&target_path, json).map_err(|e| e.to_string())?;
+    Ok(target_path.display().to_string())
+}
+
+#[tauri::command]
 async fn import_backup_json(app: AppHandle, json_text: String) -> Result<DashboardPayload, String> {
     let backup: BackupPayload = serde_json::from_str(&json_text)
         .map_err(|e| format!("Invalid AI Arsenal backup JSON: {}", e))?;
+    let (cleaned_settings, cleaned_services) = sanitize_backup_payload(backup)?;
 
     let state = app.state::<AppState>();
-    let (providers_snapshot, cleaned_settings, summary_item) = {
-        let mut guard = state.inner.lock().await;
-        let mut cleaned = backup.settings;
-        cleaned.poll_interval_secs = cleaned.poll_interval_secs.clamp(15, 3600);
-        cleaned.warn_threshold_pct = cleaned.warn_threshold_pct.clamp(1, 95);
-        cleaned.critical_threshold_pct = cleaned
-            .critical_threshold_pct
-            .clamp(1, cleaned.warn_threshold_pct);
+    let prev_shortcut = {
+        let guard = state.inner.lock().await;
+        guard.settings.global_shortcut.clone()
+    };
 
-        guard.storage.save_settings(&cleaned)?;
-        guard.storage.save_manual_services(&backup.manual_services)?;
-        guard.settings = cleaned.clone();
-        guard.manual_services = backup.manual_services;
+    if cleaned_settings.global_shortcut != prev_shortcut {
+        let _ = swap_global_shortcut(
+            &app,
+            prev_shortcut.as_deref(),
+            cleaned_settings.global_shortcut.as_deref(),
+        );
+    }
+
+    let (providers_snapshot, should_repoll, summary_item) = {
+        let mut guard = state.inner.lock().await;
+        let needs_poll = cleaned_settings.poll_interval_secs != guard.settings.poll_interval_secs
+            || cleaned_settings.agy_path_override != guard.settings.agy_path_override
+            || cleaned_settings.codex_path_override != guard.settings.codex_path_override;
+
+        guard.storage.save_settings(&cleaned_settings)?;
+        guard.storage.save_manual_services(&cleaned_services)?;
+        guard.settings = cleaned_settings.clone();
+        guard.manual_services = cleaned_services;
         (
             guard.providers.clone(),
-            cleaned,
+            needs_poll,
             guard.tray_summary_item.clone(),
         )
     };
 
-    let _ = register_global_shortcut(&app, cleaned_settings.global_shortcut.as_deref());
     update_tray_appearance(
         &app,
         &providers_snapshot,
         &cleaned_settings,
         summary_item.as_ref(),
     );
+    if should_repoll {
+        state.poll_trigger.notify_one();
+    }
 
     let payload = state.build_payload(&app).await;
     let _ = app.emit(EVENT_STATE_UPDATED, &payload);
@@ -706,6 +825,7 @@ pub fn run() {
             reorder_manual_services,
             delete_manual_service,
             export_backup_json,
+            export_backup_to_downloads,
             import_backup_json,
             set_claude_bridge,
             clear_usage_history,
@@ -721,4 +841,68 @@ pub fn run() {
             shutdown_codex_client_sync();
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_backup_rejects_unsupported_version() {
+        let backup = BackupPayload {
+            version: 99,
+            exported_at: Utc::now().to_rfc3339(),
+            settings: AppSettings::default(),
+            manual_services: Vec::new(),
+        };
+        assert!(sanitize_backup_payload(backup).is_err());
+    }
+
+    #[test]
+    fn sanitize_backup_clamps_and_deduplicates_services() {
+        let svc = ManualService {
+            id: "dup-id".to_string(),
+            name: "  Cursor  ".to_string(),
+            subtitle: "Pro".to_string(),
+            icon_key: "terminal".to_string(),
+            accent_color: "#06b6d4".to_string(),
+            unit: "invalid_unit".to_string(),
+            display_mode: "bogus".to_string(),
+            current_value: 9999.0,
+            max_value: -50.0,
+            reset_label: None,
+            notes: "".to_string(),
+            alert_below_pct: Some(250),
+            updated_at: "".to_string(),
+        };
+        let empty_name = ManualService {
+            name: "   ".to_string(),
+            ..svc.clone()
+        };
+        let backup = BackupPayload {
+            version: 1,
+            exported_at: Utc::now().to_rfc3339(),
+            settings: AppSettings {
+                poll_interval_secs: 2,
+                warn_threshold_pct: 10,
+                critical_threshold_pct: 40,
+                theme: "unknown-theme".to_string(),
+                ..AppSettings::default()
+            },
+            manual_services: vec![svc.clone(), svc, empty_name],
+        };
+
+        let (settings, services) = sanitize_backup_payload(backup).unwrap();
+        assert_eq!(settings.poll_interval_secs, 15);
+        assert_eq!(settings.critical_threshold_pct, 10);
+        assert_eq!(settings.theme, "obsidian");
+        assert_eq!(services.len(), 2);
+        assert_ne!(services[0].id, services[1].id);
+        assert_eq!(services[0].name, "Cursor");
+        assert_eq!(services[0].unit, "percent");
+        assert_eq!(services[0].display_mode, "remaining");
+        assert!((services[0].max_value - 1.0).abs() < 0.001);
+        assert!((services[0].current_value - 1.0).abs() < 0.001);
+        assert_eq!(services[0].alert_below_pct, Some(95));
+    }
 }

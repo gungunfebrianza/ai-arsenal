@@ -179,6 +179,7 @@ async fn fetch_antigravity(settings: &AppSettings) -> ProviderSnapshot {
                 accent_color: "#10b981".to_string(),
                 groups: Vec::new(),
                 metrics: Vec::new(),
+                daily_activity: Vec::new(),
                 updated_at: now,
             };
         }
@@ -195,6 +196,7 @@ async fn fetch_antigravity(settings: &AppSettings) -> ProviderSnapshot {
                 accent_color: "#10b981".to_string(),
                 groups: Vec::new(),
                 metrics: Vec::new(),
+                daily_activity: Vec::new(),
                 updated_at: now,
             };
         }
@@ -223,6 +225,7 @@ async fn fetch_antigravity(settings: &AppSettings) -> ProviderSnapshot {
             accent_color: "#10b981".to_string(),
             groups: Vec::new(),
             metrics: Vec::new(),
+            daily_activity: Vec::new(),
             updated_at: now,
         };
     }
@@ -249,6 +252,7 @@ async fn fetch_antigravity(settings: &AppSettings) -> ProviderSnapshot {
                         accent_color: "#10b981".to_string(),
                         groups: Vec::new(),
                         metrics: Vec::new(),
+                        daily_activity: Vec::new(),
                         updated_at: now,
                     };
                 }
@@ -314,6 +318,7 @@ async fn fetch_antigravity(settings: &AppSettings) -> ProviderSnapshot {
                 accent_color: "#10b981".to_string(),
                 groups,
                 metrics: Vec::new(),
+                daily_activity: Vec::new(),
                 updated_at: now,
             }
         }
@@ -329,6 +334,7 @@ async fn fetch_antigravity(settings: &AppSettings) -> ProviderSnapshot {
             accent_color: "#10b981".to_string(),
             groups: Vec::new(),
             metrics: Vec::new(),
+            daily_activity: Vec::new(),
             updated_at: now,
         },
     }

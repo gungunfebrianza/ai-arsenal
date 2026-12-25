@@ -7,10 +7,12 @@ use std::pin::Pin;
 use std::sync::{Mutex as StdMutex, OnceLock};
 use std::time::{Duration as StdDuration, SystemTime};
 
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Duration, Local, NaiveDate, Utc};
 use serde::Deserialize;
 
-use crate::models::{AppSettings, ProviderMetric, ProviderSnapshot, QuotaBucket, QuotaGroup};
+use crate::models::{
+    AppSettings, DailyActivityPoint, ProviderMetric, ProviderSnapshot, QuotaBucket, QuotaGroup,
+};
 use crate::providers::UsageProvider;
 
 pub struct ClaudeProvider;
@@ -96,14 +98,17 @@ struct LocalActivityStats {
     turns_7d: u64,
     last_model: Option<String>,
     last_ts: Option<DateTime<Utc>>,
+    daily_activity: Vec<DailyActivityPoint>,
 }
 
-/// Incremental per-file cache so unchanged JSONL files cost 0ms and active files
-/// only parse newly appended bytes beyond `byte_offset`.
+/// Deduplicated assistant turn record. Claude Code streams multiple JSONL lines
+/// sharing the same `message.id` (thinking, tool use, final text), so we merge
+/// by `message.id` keeping the highest-token / latest record per turn.
 #[derive(Debug, Clone)]
 struct ParsedTurn {
     ts: DateTime<Utc>,
     tokens: u64,
+    output_tokens: u64,
     model: Option<String>,
 }
 
@@ -111,7 +116,7 @@ struct ParsedTurn {
 struct CachedJsonlFile {
     modified: Option<SystemTime>,
     byte_offset: u64,
-    turns: Vec<ParsedTurn>,
+    turns_by_id: HashMap<String, ParsedTurn>,
 }
 
 static JSONL_CACHE: OnceLock<StdMutex<HashMap<PathBuf, CachedJsonlFile>>> = OnceLock::new();
@@ -227,7 +232,91 @@ fn collect_recent_jsonl_files(
     }
 }
 
-fn parse_jsonl_from_offset(path: &Path, start_offset: u64, out_turns: &mut Vec<ParsedTurn>) -> u64 {
+/// Parses a single JSONL line and inserts/deduplicates it into `turns_by_id`.
+fn ingest_jsonl_line(
+    line: &str,
+    line_offset: u64,
+    turns_by_id: &mut HashMap<String, ParsedTurn>,
+) {
+    if !line.contains("\"assistant\"") || !line.contains("\"usage\"") {
+        return;
+    }
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+        return;
+    };
+    if v.get("type").and_then(|t| t.as_str()) != Some("assistant") {
+        return;
+    }
+    let Some(ts_str) = v.get("timestamp").and_then(|t| t.as_str()) else {
+        return;
+    };
+    let Ok(ts_parsed) = DateTime::parse_from_rfc3339(ts_str) else {
+        return;
+    };
+    let ts = ts_parsed.with_timezone(&Utc);
+    let Some(msg) = v.get("message") else {
+        return;
+    };
+    let Some(usage) = msg.get("usage") else {
+        return;
+    };
+
+    let inp = usage
+        .get("input_tokens")
+        .and_then(|x| x.as_u64())
+        .unwrap_or(0);
+    let out = usage
+        .get("output_tokens")
+        .and_then(|x| x.as_u64())
+        .unwrap_or(0);
+    let cache_read = usage
+        .get("cache_read_input_tokens")
+        .and_then(|x| x.as_u64())
+        .unwrap_or(0);
+    let cache_create = usage
+        .get("cache_creation_input_tokens")
+        .and_then(|x| x.as_u64())
+        .unwrap_or(0);
+    let total = inp + out + cache_read + cache_create;
+    let model = msg
+        .get("model")
+        .and_then(|m| m.as_str())
+        .map(|s| s.to_string());
+
+    // Deduplicate streaming chunks by `message.id` (falling back to offset when absent)
+    let dedup_key = msg
+        .get("id")
+        .and_then(|id| id.as_str())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| format!("off:{}", line_offset));
+
+    let incoming = ParsedTurn {
+        ts,
+        tokens: total,
+        output_tokens: out,
+        model,
+    };
+
+    turns_by_id
+        .entry(dedup_key)
+        .and_modify(|existing| {
+            // Prefer the chunk with more output tokens (final streaming frame), or higher total/latest ts
+            if incoming.output_tokens > existing.output_tokens
+                || (incoming.output_tokens == existing.output_tokens
+                    && (incoming.tokens > existing.tokens || incoming.ts > existing.ts))
+            {
+                *existing = incoming.clone();
+            }
+        })
+        .or_insert(incoming);
+}
+
+fn parse_jsonl_from_offset(
+    path: &Path,
+    start_offset: u64,
+    turns_by_id: &mut HashMap<String, ParsedTurn>,
+) -> u64 {
     let Ok(mut file) = fs::File::open(path) else {
         return start_offset;
     };
@@ -244,68 +333,42 @@ fn parse_jsonl_from_offset(path: &Path, start_offset: u64, out_turns: &mut Vec<P
         match reader.read_line(&mut line) {
             Ok(0) => break,
             Ok(bytes_read) => {
-                // Only advance offset on complete newline-terminated lines
                 if !line.ends_with('\n') {
                     break;
                 }
+                let line_start = pos;
                 pos += bytes_read as u64;
-
-                if !line.contains("\"assistant\"") || !line.contains("\"usage\"") {
-                    continue;
-                }
-                let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else {
-                    continue;
-                };
-                if v.get("type").and_then(|t| t.as_str()) != Some("assistant") {
-                    continue;
-                }
-                let Some(ts_str) = v.get("timestamp").and_then(|t| t.as_str()) else {
-                    continue;
-                };
-                let Ok(ts_parsed) = DateTime::parse_from_rfc3339(ts_str) else {
-                    continue;
-                };
-                let ts = ts_parsed.with_timezone(&Utc);
-                let Some(msg) = v.get("message") else {
-                    continue;
-                };
-                let Some(usage) = msg.get("usage") else {
-                    continue;
-                };
-
-                let inp = usage
-                    .get("input_tokens")
-                    .and_then(|x| x.as_u64())
-                    .unwrap_or(0);
-                let out = usage
-                    .get("output_tokens")
-                    .and_then(|x| x.as_u64())
-                    .unwrap_or(0);
-                let cache_read = usage
-                    .get("cache_read_input_tokens")
-                    .and_then(|x| x.as_u64())
-                    .unwrap_or(0);
-                let cache_create = usage
-                    .get("cache_creation_input_tokens")
-                    .and_then(|x| x.as_u64())
-                    .unwrap_or(0);
-                let total = inp + out + cache_read + cache_create;
-                let model = msg
-                    .get("model")
-                    .and_then(|m| m.as_str())
-                    .map(|s| s.to_string());
-
-                out_turns.push(ParsedTurn {
-                    ts,
-                    tokens: total,
-                    model,
-                });
+                ingest_jsonl_line(&line, line_start, turns_by_id);
             }
             Err(_) => break,
         }
     }
 
     pos
+}
+
+fn build_seven_day_series(
+    by_day: &HashMap<NaiveDate, (u64, u64)>,
+    today: NaiveDate,
+) -> Vec<DailyActivityPoint> {
+    (0..7)
+        .rev()
+        .map(|days_ago| {
+            let day = today - Duration::days(days_ago);
+            let (tokens, turns) = by_day.get(&day).copied().unwrap_or((0, 0));
+            let label = if days_ago == 0 {
+                "Today".to_string()
+            } else {
+                day.format("%a").to_string()
+            };
+            DailyActivityPoint {
+                label,
+                date: day.format("%Y-%m-%d").to_string(),
+                tokens,
+                turns,
+            }
+        })
+        .collect()
 }
 
 fn scan_local_claude_activity() -> LocalActivityStats {
@@ -319,6 +382,7 @@ fn scan_local_claude_activity() -> LocalActivityStats {
     }
 
     let now = Utc::now();
+    let today_local = Local::now().date_naive();
     let cutoff_7d = now - Duration::days(7);
     let cutoff_5h = now - Duration::hours(5);
     let cutoff_sys = SystemTime::now()
@@ -330,29 +394,27 @@ fn scan_local_claude_activity() -> LocalActivityStats {
 
     let active_paths: HashSet<PathBuf> = files.iter().map(|(p, _, _)| p.clone()).collect();
     let mut cache = jsonl_cache().lock().unwrap_or_else(|e| e.into_inner());
-
-    // Prune stale files older than 7 days from memory cache
     cache.retain(|k, _| active_paths.contains(k));
+
+    let mut by_day: HashMap<NaiveDate, (u64, u64)> = HashMap::new();
 
     for (path, modified, file_len) in files {
         let entry = cache.entry(path.clone()).or_default();
 
-        // File unchanged: O(1) cache hit!
         let needs_read = entry.modified != modified || file_len != entry.byte_offset;
         if needs_read {
             if file_len < entry.byte_offset {
-                // File was truncated/rewritten — rescan from 0
                 entry.byte_offset = 0;
-                entry.turns.clear();
+                entry.turns_by_id.clear();
             }
-            let new_offset = parse_jsonl_from_offset(&path, entry.byte_offset, &mut entry.turns);
+            let new_offset =
+                parse_jsonl_from_offset(&path, entry.byte_offset, &mut entry.turns_by_id);
             entry.byte_offset = new_offset;
             entry.modified = modified;
-            // Drop old turns outside 7d window to keep memory tiny
-            entry.turns.retain(|t| t.ts >= cutoff_7d);
+            entry.turns_by_id.retain(|_, t| t.ts >= cutoff_7d);
         }
 
-        for turn in &entry.turns {
+        for turn in entry.turns_by_id.values() {
             if turn.ts < cutoff_7d {
                 continue;
             }
@@ -362,6 +424,12 @@ fn scan_local_claude_activity() -> LocalActivityStats {
                 stats.tokens_5h += turn.tokens;
                 stats.turns_5h += 1;
             }
+
+            let local_day = turn.ts.with_timezone(&Local).date_naive();
+            let bucket = by_day.entry(local_day).or_insert((0, 0));
+            bucket.0 += turn.tokens;
+            bucket.1 += 1;
+
             if stats.last_ts.map(|prev| turn.ts > prev).unwrap_or(true) {
                 stats.last_ts = Some(turn.ts);
                 if turn.model.is_some() {
@@ -371,6 +439,7 @@ fn scan_local_claude_activity() -> LocalActivityStats {
         }
     }
 
+    stats.daily_activity = build_seven_day_series(&by_day, today_local);
     stats
 }
 
@@ -426,6 +495,7 @@ async fn fetch_claude(_settings: &AppSettings) -> ProviderSnapshot {
             accent_color: "#f59e0b".to_string(),
             groups: Vec::new(),
             metrics: Vec::new(),
+            daily_activity: Vec::new(),
             updated_at: now,
         };
     };
@@ -445,6 +515,7 @@ async fn fetch_claude(_settings: &AppSettings) -> ProviderSnapshot {
             accent_color: "#f59e0b".to_string(),
             groups: Vec::new(),
             metrics: Vec::new(),
+            daily_activity: Vec::new(),
             updated_at: now,
         };
     }
@@ -596,6 +667,7 @@ async fn fetch_claude(_settings: &AppSettings) -> ProviderSnapshot {
         accent_color: "#f59e0b".to_string(),
         groups,
         metrics,
+        daily_activity: activity.daily_activity,
         updated_at: now,
     }
 }
@@ -624,6 +696,48 @@ mod tests {
         assert_eq!(snap.id, "claude");
         assert_eq!(snap.status, "ok");
         assert!(!snap.metrics.is_empty());
+        assert_eq!(snap.daily_activity.len(), 7);
+    }
+
+    #[test]
+    fn deduplicates_streaming_assistant_chunks_by_message_id() {
+        let ts = Utc::now().to_rfc3339();
+        let chunk1 = format!(
+            r#"{{"type":"assistant","timestamp":"{}","message":{{"id":"msg_123","model":"claude-sonnet-4","usage":{{"input_tokens":100,"output_tokens":10,"cache_read_input_tokens":500}}}}}}"#,
+            ts
+        );
+        let chunk2 = format!(
+            r#"{{"type":"assistant","timestamp":"{}","message":{{"id":"msg_123","model":"claude-sonnet-4","usage":{{"input_tokens":100,"output_tokens":85,"cache_read_input_tokens":500}}}}}}"#,
+            ts
+        );
+        let turn2 = format!(
+            r#"{{"type":"assistant","timestamp":"{}","message":{{"id":"msg_456","model":"claude-sonnet-4","usage":{{"input_tokens":50,"output_tokens":20}}}}}}"#,
+            ts
+        );
+
+        let mut map = HashMap::new();
+        ingest_jsonl_line(&chunk1, 0, &mut map);
+        ingest_jsonl_line(&chunk2, 200, &mut map);
+        ingest_jsonl_line(&turn2, 400, &mut map);
+
+        assert_eq!(map.len(), 2, "Streaming chunks with same message.id must deduplicate");
+        assert_eq!(map.get("msg_123").unwrap().tokens, 685);
+        assert_eq!(map.get("msg_456").unwrap().tokens, 70);
+    }
+
+    #[test]
+    fn builds_seven_day_activity_series() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 26).unwrap();
+        let mut by_day = HashMap::new();
+        by_day.insert(today, (150_000, 12));
+        by_day.insert(today - Duration::days(2), (80_000, 5));
+
+        let series = build_seven_day_series(&by_day, today);
+        assert_eq!(series.len(), 7);
+        assert_eq!(series.last().unwrap().label, "Today");
+        assert_eq!(series.last().unwrap().tokens, 150_000);
+        assert_eq!(series[4].tokens, 80_000);
+        assert_eq!(series[0].tokens, 0);
     }
 
     #[test]

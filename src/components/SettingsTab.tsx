@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import {
   Bell,
+  Copy,
   Download,
   Keyboard,
   Link2,
@@ -22,8 +23,10 @@ interface SettingsTabProps {
   onToggleAutostart: (enabled: boolean) => Promise<void>;
   onToggleClaudeBridge: (enabled: boolean) => Promise<void>;
   onSendTestAlert: () => Promise<void>;
-  onExportBackup: () => Promise<string | null>;
+  onSaveBackupFile: () => Promise<string | null>;
+  onCopyBackupJson: () => Promise<string | null>;
   onImportBackup: (jsonText: string) => Promise<boolean>;
+  onNotify: (msg: string) => void;
   onClearHistory: () => Promise<void>;
   onQuit: () => Promise<void>;
 }
@@ -50,8 +53,10 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
   onToggleAutostart,
   onToggleClaudeBridge,
   onSendTestAlert,
-  onExportBackup,
+  onSaveBackupFile,
+  onCopyBackupJson,
   onImportBackup,
+  onNotify,
   onClearHistory,
   onQuit,
 }) => {
@@ -64,7 +69,6 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
   );
   const [warnDraft, setWarnDraft] = useState(settings.warnThresholdPct);
   const [critDraft, setCritDraft] = useState(settings.criticalThresholdPct);
-  const [statusMsg, setStatusMsg] = useState<string | null>(null);
 
   useEffect(() => {
     setWarnDraft(settings.warnThresholdPct);
@@ -76,10 +80,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
     setCodexPathDraft(settings.codexPathOverride ?? "");
   }, [settings.agyPathOverride, settings.codexPathOverride]);
 
-  const flash = (msg: string) => {
-    setStatusMsg(msg);
-    window.setTimeout(() => setStatusMsg(null), 2200);
-  };
+  const flash = (msg: string) => onNotify(msg);
 
   const patch = async (partial: Partial<AppSettings>) => {
     await onUpdateSettings({ ...settings, ...partial });
@@ -87,7 +88,6 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
 
   return (
     <div className="tab-stack">
-      {statusMsg && <div className="toast-banner">{statusMsg}</div>}
 
       <section className="settings-card">
         <div className="settings-card-head">
@@ -413,34 +413,49 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
           </div>
         </div>
 
-        <div className="danger-actions">
+        <div className="backup-actions-grid">
           <button
             type="button"
             className="secondary-btn"
             onClick={async () => {
-              const json = await onExportBackup();
-              if (!json) return;
-              const blob = new Blob([json], { type: "application/json" });
-              const url = URL.createObjectURL(blob);
-              const a = document.createElement("a");
-              a.href = url;
-              a.download = `ai-arsenal-backup-${new Date().toISOString().slice(0, 10)}.json`;
-              a.click();
-              URL.revokeObjectURL(url);
-              flash("Backup JSON exported");
+              const savedPath = await onSaveBackupFile();
+              if (!savedPath) return;
+              const fileName = savedPath.split(/[\\/]/).pop() ?? savedPath;
+              flash(`Saved ${fileName} to Downloads`);
             }}
+            title="Save JSON backup directly to your Downloads folder"
           >
             <Download size={13} />
-            <span>Export JSON</span>
+            <span>Save Backup</span>
+          </button>
+
+          <button
+            type="button"
+            className="secondary-btn"
+            onClick={async () => {
+              const json = await onCopyBackupJson();
+              if (!json) return;
+              try {
+                await navigator.clipboard.writeText(json);
+                flash("Backup JSON copied to clipboard");
+              } catch {
+                flash("Could not access clipboard");
+              }
+            }}
+            title="Copy backup JSON to clipboard"
+          >
+            <Copy size={13} />
+            <span>Copy JSON</span>
           </button>
 
           <button
             type="button"
             className="secondary-btn"
             onClick={() => fileInputRef.current?.click()}
+            title="Restore settings and manual services from a JSON backup"
           >
             <Upload size={13} />
-            <span>Import JSON</span>
+            <span>Import</span>
           </button>
           <input
             ref={fileInputRef}

@@ -30,6 +30,9 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
 
+      - name: Run frontend unit tests
+        run: npm test
+
       - name: Typecheck & build frontend
         run: npm run build
 

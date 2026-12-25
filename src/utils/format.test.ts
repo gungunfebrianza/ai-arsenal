@@ -1,0 +1,55 @@
+import { describe, expect, it } from "vitest";
+import {
+  formatCountdown,
+  formatHoursShort,
+  formatRelativeTime,
+  formatUnitDelta,
+  formatUnitValue,
+  getHealthColor,
+} from "./format";
+
+describe("format utilities", () => {
+  it("formats countdown across days, hours, minutes, and expired states", () => {
+    const base = Date.parse("2026-12-26T00:00:00Z");
+    expect(formatCountdown(null, base)).toBe("No active timer");
+    expect(formatCountdown("2026-12-25T23:59:00Z", base)).toBe("Refreshing soon");
+    expect(formatCountdown("2026-12-26T00:12:05Z", base)).toBe("12m 05s");
+    expect(formatCountdown("2026-12-26T04:05:09Z", base)).toBe("4h 05m 09s");
+    expect(formatCountdown("2026-12-28T03:20:00Z", base)).toBe("2d 3h 20m");
+  });
+
+  it("formats relative timestamps cleanly", () => {
+    const base = Date.parse("2026-12-26T01:00:00Z");
+    expect(formatRelativeTime(null, base)).toBe("Pending");
+    expect(formatRelativeTime("2026-12-26T00:59:56Z", base)).toBe("Just now");
+    expect(formatRelativeTime("2026-12-26T00:59:20Z", base)).toBe("40s ago");
+    expect(formatRelativeTime("2026-12-26T00:45:00Z", base)).toBe("15m ago");
+    expect(formatRelativeTime("2026-12-25T22:00:00Z", base)).toBe("3h ago");
+  });
+
+  it("formats burn-rate estimated hours remaining", () => {
+    expect(formatHoursShort(0.5)).toBe("30m");
+    expect(formatHoursShort(3.5)).toBe("3h 30m");
+    expect(formatHoursShort(52)).toBe("2d 4h");
+  });
+
+  it("maps remaining ratios to health colors", () => {
+    expect(getHealthColor(0.85)).toBe("#10b981");
+    expect(getHealthColor(0.5)).toBe("#10b981");
+    expect(getHealthColor(0.35)).toBe("#f59e0b");
+    expect(getHealthColor(0.2)).toBe("#f59e0b");
+    expect(getHealthColor(0.12)).toBe("#ef4444");
+  });
+
+  it("formats manual service values and deltas across all units", () => {
+    expect(formatUnitValue(74.6, "percent")).toBe("75%");
+    expect(formatUnitValue(14.5, "usd")).toBe("$14.50");
+    expect(formatUnitValue(125, "usd")).toBe("$125");
+    expect(formatUnitValue(1250, "credits")).toContain("cr");
+    expect(formatUnitValue(420, "requests")).toContain("req");
+
+    expect(formatUnitDelta(-10, "percent")).toBe("-10%");
+    expect(formatUnitDelta(4.25, "usd")).toBe("+$4.25");
+    expect(formatUnitDelta(-50, "credits")).toBe("-50");
+  });
+});

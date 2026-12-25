@@ -2,6 +2,7 @@ import React, { useMemo, useState } from "react";
 import {
   Activity,
   AlertTriangle,
+  BarChart3,
   Bot,
   Clock,
   Flame,
@@ -13,7 +14,12 @@ import {
   Sparkles,
   Terminal,
 } from "lucide-react";
-import type { BurnRateStats, ProviderSnapshot, QuotaBucket } from "../types";
+import type {
+  BurnRateStats,
+  DailyActivityPoint,
+  ProviderSnapshot,
+  QuotaBucket,
+} from "../types";
 import { formatHoursShort, getHealthColor } from "../utils/format";
 import { CountdownText } from "./ClockText";
 import { Sparkline } from "./Sparkline";
@@ -94,6 +100,64 @@ const MiniRadialGauge: React.FC<{
       >
         {label}
       </span>
+    </div>
+  );
+});
+
+function formatCompactTokens(n: number): string {
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
+  return String(n);
+}
+
+const DailyActivityBars: React.FC<{
+  points: DailyActivityPoint[];
+  accentColor: string;
+}> = React.memo(({ points, accentColor }) => {
+  const maxTokens = points.reduce((m, p) => Math.max(m, p.tokens), 0);
+  const totalTurns = points.reduce((s, p) => s + p.turns, 0);
+
+  return (
+    <div
+      className="activity-bars-card"
+      style={{ "--bar-accent": accentColor } as React.CSSProperties}
+    >
+      <div className="activity-bars-head">
+        <span className="activity-bars-title">
+          <BarChart3 size={11} />
+          <span>7-Day Activity</span>
+        </span>
+        <span className="activity-bars-summary">
+          {totalTurns} {totalTurns === 1 ? "turn" : "turns"}
+          {maxTokens > 0 ? ` · peak ${formatCompactTokens(maxTokens)}` : ""}
+        </span>
+      </div>
+      <div className="activity-bars-grid">
+        {points.map((pt) => {
+          const pct =
+            maxTokens > 0 && pt.tokens > 0
+              ? Math.max(10, Math.round((pt.tokens / maxTokens) * 100))
+              : 4;
+          const isToday = pt.label === "Today";
+          return (
+            <div
+              key={pt.date}
+              className={`activity-bar-col ${isToday ? "is-today" : ""}`}
+              title={`${pt.date}: ${formatCompactTokens(pt.tokens)} tokens (${pt.turns} turns)`}
+            >
+              <div className="activity-bar-track">
+                <div
+                  className={`activity-bar-fill ${pt.tokens === 0 ? "is-empty" : ""}`}
+                  style={{ height: `${pct}%` }}
+                />
+              </div>
+              <span className="activity-bar-label">
+                {isToday ? "Now" : pt.label.slice(0, 2)}
+              </span>
+            </div>
+          );
+        })}
+      </div>
     </div>
   );
 });
@@ -367,6 +431,13 @@ export const LiveProvidersTab: React.FC<LiveProvidersTabProps> = ({
                   </div>
                 ))}
               </div>
+            )}
+
+            {isOk && provider.dailyActivity.length > 0 && (
+              <DailyActivityBars
+                points={provider.dailyActivity}
+                accentColor={provider.accentColor}
+              />
             )}
 
             {isOk &&

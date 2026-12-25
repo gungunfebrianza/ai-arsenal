@@ -22,6 +22,13 @@ export interface ProviderMetric {
   value: string;
 }
 
+export interface DailyActivityPoint {
+  label: string;
+  date: string;
+  tokens: number;
+  turns: number;
+}
+
 export interface ProviderSnapshot {
   id: string;
   name: string;
@@ -34,6 +41,7 @@ export interface ProviderSnapshot {
   accentColor: string;
   groups: QuotaGroup[];
   metrics: ProviderMetric[];
+  dailyActivity: DailyActivityPoint[];
   updatedAt: string;
 }
 

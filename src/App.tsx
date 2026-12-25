@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   Activity,
   AlertCircle,
+  CheckCircle2,
   Minus,
   Pin,
   PinOff,
@@ -14,6 +15,7 @@ import {
   clearUsageHistory,
   deleteManualService,
   exportBackupJson,
+  exportBackupToDownloads,
   getDashboardState,
   hideWindow,
   importBackupJson,
@@ -72,10 +74,17 @@ export const App: React.FC = () => {
   });
   const [refreshing, setRefreshing] = useState(false);
   const [errorToast, setErrorToast] = useState<string | null>(null);
+  const [successToast, setSuccessToast] = useState<string | null>(null);
   const shellRef = useRef<HTMLDivElement>(null);
 
   const reportError = useCallback((err: unknown) => {
+    setSuccessToast(null);
     setErrorToast(formatIpcError(err));
+  }, []);
+
+  const reportSuccess = useCallback((msg: string) => {
+    setErrorToast(null);
+    setSuccessToast(msg);
   }, []);
 
   useEffect(() => {
@@ -83,6 +92,12 @@ export const App: React.FC = () => {
     const t = window.setTimeout(() => setErrorToast(null), 5000);
     return () => window.clearTimeout(t);
   }, [errorToast]);
+
+  useEffect(() => {
+    if (!successToast) return;
+    const t = window.setTimeout(() => setSuccessToast(null), 3200);
+    return () => window.clearTimeout(t);
+  }, [successToast]);
 
   // Sync theme token to root element (with live system media query support)
   useEffect(() => {
@@ -226,6 +241,15 @@ export const App: React.FC = () => {
     }
   }, [reportError]);
 
+  const handleSaveBackupFile = useCallback(async () => {
+    try {
+      return await exportBackupToDownloads();
+    } catch (err) {
+      reportError(err);
+      return null;
+    }
+  }, [reportError]);
+
   const handleImportBackup = useCallback(
     async (jsonText: string) => {
       try {
@@ -345,6 +369,21 @@ export const App: React.FC = () => {
         </div>
       )}
 
+      {successToast && (
+        <div className="success-toast" role="status">
+          <CheckCircle2 size={13} />
+          <span>{successToast}</span>
+          <button
+            type="button"
+            className="icon-ghost-btn"
+            onClick={() => setSuccessToast(null)}
+            aria-label="Dismiss notice"
+          >
+            <X size={12} />
+          </button>
+        </div>
+      )}
+
       <main className="main-scroll">
         {tab === "live" && (
           <LiveProvidersTab
@@ -377,8 +416,10 @@ export const App: React.FC = () => {
             onToggleAutostart={handleToggleAutostart}
             onToggleClaudeBridge={handleToggleClaudeBridge}
             onSendTestAlert={handleSendTestAlert}
-            onExportBackup={handleExportBackup}
+            onSaveBackupFile={handleSaveBackupFile}
+            onCopyBackupJson={handleExportBackup}
             onImportBackup={handleImportBackup}
+            onNotify={reportSuccess}
             onClearHistory={handleClearHistory}
             onQuit={quitApp}
           />

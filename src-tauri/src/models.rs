@@ -31,6 +31,15 @@ pub struct ProviderMetric {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct DailyActivityPoint {
+    pub label: String,
+    pub date: String,
+    pub tokens: u64,
+    pub turns: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ProviderSnapshot {
     pub id: String,
     pub name: String,
@@ -43,6 +52,8 @@ pub struct ProviderSnapshot {
     pub accent_color: String,
     pub groups: Vec<QuotaGroup>,
     pub metrics: Vec<ProviderMetric>,
+    #[serde(default)]
+    pub daily_activity: Vec<DailyActivityPoint>,
     pub updated_at: String,
 }
 

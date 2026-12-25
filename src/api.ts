@@ -58,6 +58,10 @@ export async function exportBackupJson(): Promise<string> {
   return invoke<string>("export_backup_json");
 }
 
+export async function exportBackupToDownloads(): Promise<string> {
+  return invoke<string>("export_backup_to_downloads");
+}
+
 export async function importBackupJson(
   jsonText: string,
 ): Promise<DashboardPayload> {
