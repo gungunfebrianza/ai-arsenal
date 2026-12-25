@@ -1,0 +1,146 @@
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuotaBucket {
+    pub id: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub window: String,
+    pub remaining_fraction: f64,
+    pub reset_time: Option<String>,
+    #[serde(default)]
+    pub expired: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuotaGroup {
+    pub id: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub buckets: Vec<QuotaBucket>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderMetric {
+    pub label: String,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderSnapshot {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub status: String, // "ok" | "error" | "loading"
+    pub badge: Option<String>,
+    pub source_label: Option<String>,
+    pub error: Option<String>,
+    pub description: Option<String>,
+    pub accent_color: String,
+    pub groups: Vec<QuotaGroup>,
+    pub metrics: Vec<ProviderMetric>,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ManualService {
+    pub id: String,
+    pub name: String,
+    pub subtitle: String,
+    pub icon_key: String,
+    pub accent_color: String,
+    pub unit: String,         // "percent" | "credits" | "usd" | "requests"
+    pub display_mode: String, // "remaining" | "used"
+    pub current_value: f64,
+    pub max_value: f64,
+    pub reset_label: Option<String>,
+    pub notes: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ManualServiceInput {
+    pub id: Option<String>,
+    pub name: String,
+    pub subtitle: String,
+    pub icon_key: String,
+    pub accent_color: String,
+    pub unit: String,
+    pub display_mode: String,
+    pub current_value: f64,
+    pub max_value: f64,
+    pub reset_label: Option<String>,
+    pub notes: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistorySample {
+    pub timestamp: String,
+    pub bucket_id: String,
+    pub remaining_fraction: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BurnRateStats {
+    pub bucket_id: String,
+    pub percent_per_hour: f64,
+    pub estimated_hours_left: Option<f64>,
+    pub sparkline: Vec<f64>,
+    pub sample_count: usize,
+}
+
+fn default_theme() -> String {
+    "obsidian".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppSettings {
+    pub poll_interval_secs: u64,
+    pub notifications_enabled: bool,
+    pub warn_threshold_pct: u32,
+    pub critical_threshold_pct: u32,
+    pub tray_metric: String,
+    pub pin_window: bool,
+    #[serde(default = "default_theme")]
+    pub theme: String, // "obsidian" | "midnight" | "light" | "system"
+    pub agy_path_override: Option<String>,
+    #[serde(default)]
+    pub codex_path_override: Option<String>,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            poll_interval_secs: 60,
+            notifications_enabled: true,
+            warn_threshold_pct: 20,
+            critical_threshold_pct: 10,
+            tray_metric: "lowest_all".to_string(),
+            pin_window: false,
+            theme: default_theme(),
+            agy_path_override: None,
+            codex_path_override: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DashboardPayload {
+    pub providers: Vec<ProviderSnapshot>,
+    pub manual_services: Vec<ManualService>,
+    pub burn_rates: Vec<BurnRateStats>,
+    pub settings: AppSettings,
+    pub autostart_enabled: bool,
+    pub claude_bridge_installed: bool,
+    pub last_poll_at: Option<String>,
+}

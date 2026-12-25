@@ -1,0 +1,373 @@
+use std::future::Future;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::time::Duration;
+
+use chrono::Utc;
+use serde::Deserialize;
+use tokio::process::Command;
+
+use crate::models::{AppSettings, ProviderSnapshot, QuotaBucket, QuotaGroup};
+use crate::providers::UsageProvider;
+
+pub struct AntigravityProvider;
+
+#[derive(Debug, Deserialize)]
+struct AgyUsageResponse {
+    status: Option<String>,
+    response: Option<String>,
+    command: Option<AgyCommand>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AgyCommand {
+    data: Option<AgyUsageData>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AgyUsageData {
+    description: Option<String>,
+    groups: Option<Vec<AgyUsageGroup>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AgyUsageGroup {
+    name: String,
+    description: Option<String>,
+    buckets: Option<Vec<AgyUsageBucket>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AgyUsageBucket {
+    id: String,
+    name: String,
+    description: Option<String>,
+    window: Option<String>,
+    remaining_fraction: Option<f64>,
+    reset_time: Option<String>,
+}
+
+fn resolve_agy_binary(settings: &AppSettings) -> PathBuf {
+    if let Some(ref custom) = settings.agy_path_override {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+
+    // Standard Windows install locations
+    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+        let candidate = PathBuf::from(&local_app_data)
+            .join("agy")
+            .join("bin")
+            .join("agy.exe");
+        if candidate.exists() {
+            return candidate;
+        }
+    }
+
+    if let Ok(user_profile) = std::env::var("USERPROFILE") {
+        let candidate = PathBuf::from(&user_profile)
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join("bin")
+            .join("agy.exe");
+        if candidate.exists() {
+            return candidate;
+        }
+    }
+
+    PathBuf::from("agy")
+}
+
+fn slugify(input: &str) -> String {
+    input
+        .to_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect::<String>()
+        .trim_matches('-')
+        .to_string()
+}
+
+fn parse_tsv_fallback(tsv: &str) -> Vec<QuotaGroup> {
+    let mut groups: Vec<QuotaGroup> = Vec::new();
+    for line in tsv.lines() {
+        let parts: Vec<&str> = line.split('\t').collect();
+        if parts.len() < 3 {
+            continue;
+        }
+        let group_name = parts[0].trim().to_string();
+        let bucket_name = parts[1].trim().to_string();
+        let pct_str = parts[2].trim().trim_end_matches('%');
+        let remaining_fraction = pct_str
+            .parse::<f64>()
+            .map(|p| (p / 100.0).clamp(0.0, 1.0))
+            .unwrap_or(0.0);
+        let reset_time = parts
+            .get(3)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let window = if bucket_name.to_lowercase().contains("five")
+            || bucket_name.to_lowercase().contains("5")
+        {
+            "5h".to_string()
+        } else if bucket_name.to_lowercase().contains("week") {
+            "weekly".to_string()
+        } else {
+            "custom".to_string()
+        };
+
+        let bucket = QuotaBucket {
+            id: format!("{}-{}", slugify(&group_name), window),
+            name: bucket_name,
+            description: None,
+            window,
+            remaining_fraction,
+            reset_time,
+            expired: false,
+        };
+
+        if let Some(existing) = groups.iter_mut().find(|g| g.name == group_name) {
+            existing.buckets.push(bucket);
+        } else {
+            groups.push(QuotaGroup {
+                id: slugify(&group_name),
+                name: group_name,
+                description: None,
+                buckets: vec![bucket],
+            });
+        }
+    }
+    groups
+}
+
+async fn fetch_antigravity(settings: &AppSettings) -> ProviderSnapshot {
+    let now = Utc::now().to_rfc3339();
+    let binary = resolve_agy_binary(settings);
+
+    let mut cmd = Command::new(&binary);
+    cmd.args(["usage", "--json"]);
+    cmd.kill_on_drop(true);
+
+    #[cfg(target_os = "windows")]
+    {
+        // CREATE_NO_WINDOW prevents console window flashing when polling in background
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let output_result = tokio::time::timeout(Duration::from_secs(15), cmd.output()).await;
+
+    let output = match output_result {
+        Ok(Ok(out)) => out,
+        Ok(Err(err)) => {
+            return ProviderSnapshot {
+                id: "antigravity".to_string(),
+                name: "Antigravity".to_string(),
+                kind: "live".to_string(),
+                status: "error".to_string(),
+                badge: Some("OFFLINE".to_string()),
+                source_label: Some("Official `agy usage` CLI".to_string()),
+                error: Some(format!(
+                    "Unable to run `{}` ({}). Ensure Antigravity CLI is installed or set its path in Settings.",
+                    binary.display(),
+                    err
+                )),
+                description: None,
+                accent_color: "#10b981".to_string(),
+                groups: Vec::new(),
+                metrics: Vec::new(),
+                updated_at: now,
+            };
+        }
+        Err(_) => {
+            return ProviderSnapshot {
+                id: "antigravity".to_string(),
+                name: "Antigravity".to_string(),
+                kind: "live".to_string(),
+                status: "error".to_string(),
+                badge: Some("TIMEOUT".to_string()),
+                source_label: Some("Official `agy usage` CLI".to_string()),
+                error: Some("Timed out waiting for `agy usage --json` (15s).".to_string()),
+                description: None,
+                accent_color: "#10b981".to_string(),
+                groups: Vec::new(),
+                metrics: Vec::new(),
+                updated_at: now,
+            };
+        }
+    };
+
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+
+    if !output.status.success() {
+        let msg = if !stderr.is_empty() {
+            stderr
+        } else if !stdout.is_empty() {
+            stdout
+        } else {
+            format!("`agy usage --json` exited with status {}", output.status)
+        };
+        return ProviderSnapshot {
+            id: "antigravity".to_string(),
+            name: "Antigravity".to_string(),
+            kind: "live".to_string(),
+            status: "error".to_string(),
+            badge: Some("ERROR".to_string()),
+            source_label: Some("Official `agy usage` CLI".to_string()),
+            error: Some(msg),
+            description: None,
+            accent_color: "#10b981".to_string(),
+            groups: Vec::new(),
+            metrics: Vec::new(),
+            updated_at: now,
+        };
+    }
+
+    // Extract JSON line (in case CLI prints any prefix warning)
+    let json_slice = stdout
+        .find('{')
+        .map(|idx| &stdout[idx..])
+        .unwrap_or(&stdout);
+
+    match serde_json::from_str::<AgyUsageResponse>(json_slice) {
+        Ok(parsed) => {
+            if let Some(status) = &parsed.status {
+                if status != "SUCCESS" {
+                    return ProviderSnapshot {
+                        id: "antigravity".to_string(),
+                        name: "Antigravity".to_string(),
+                        kind: "live".to_string(),
+                        status: "error".to_string(),
+                        badge: Some("ERROR".to_string()),
+                        source_label: Some("Official `agy usage` CLI".to_string()),
+                        error: Some(format!("Antigravity returned status: {}", status)),
+                        description: None,
+                        accent_color: "#10b981".to_string(),
+                        groups: Vec::new(),
+                        metrics: Vec::new(),
+                        updated_at: now,
+                    };
+                }
+            }
+
+            let mut description = None;
+            let mut groups: Vec<QuotaGroup> = Vec::new();
+
+            if let Some(cmd_data) = parsed.command.and_then(|c| c.data) {
+                description = cmd_data.description;
+                if let Some(raw_groups) = cmd_data.groups {
+                    for rg in raw_groups {
+                        let gid = slugify(&rg.name);
+                        let mut buckets = Vec::new();
+                        if let Some(raw_buckets) = rg.buckets {
+                            for rb in raw_buckets {
+                                buckets.push(QuotaBucket {
+                                    id: rb.id,
+                                    name: rb.name,
+                                    description: rb.description,
+                                    window: rb.window.unwrap_or_else(|| "custom".to_string()),
+                                    remaining_fraction: rb
+                                        .remaining_fraction
+                                        .unwrap_or(0.0)
+                                        .clamp(0.0, 1.0),
+                                    reset_time: rb.reset_time.filter(|s| !s.trim().is_empty()),
+                                    expired: false,
+                                });
+                            }
+                        }
+                        // Sort 5h before weekly for crisp at-a-glance scanning
+                        buckets.sort_by_key(|b| match b.window.as_str() {
+                            "5h" => 0,
+                            "weekly" => 1,
+                            _ => 2,
+                        });
+                        let display_name = if rg.name.to_lowercase().contains("claude") {
+                            "Partner Models (via Antigravity)".to_string()
+                        } else {
+                            rg.name
+                        };
+                        groups.push(QuotaGroup {
+                            id: gid,
+                            name: display_name,
+                            description: rg.description,
+                            buckets,
+                        });
+                    }
+                }
+            } else if let Some(tsv) = parsed.response {
+                groups = parse_tsv_fallback(&tsv);
+            }
+
+            ProviderSnapshot {
+                id: "antigravity".to_string(),
+                name: "Antigravity".to_string(),
+                kind: "live".to_string(),
+                status: "ok".to_string(),
+                badge: Some("LIVE CLI".to_string()),
+                source_label: Some("Official `agy usage` CLI".to_string()),
+                error: None,
+                description,
+                accent_color: "#10b981".to_string(),
+                groups,
+                metrics: Vec::new(),
+                updated_at: now,
+            }
+        }
+        Err(err) => ProviderSnapshot {
+            id: "antigravity".to_string(),
+            name: "Antigravity".to_string(),
+            kind: "live".to_string(),
+            status: "error".to_string(),
+            badge: Some("PARSE ERR".to_string()),
+            source_label: Some("Official `agy usage` CLI".to_string()),
+            error: Some(format!("Failed to parse Antigravity usage JSON: {}", err)),
+            description: None,
+            accent_color: "#10b981".to_string(),
+            groups: Vec::new(),
+            metrics: Vec::new(),
+            updated_at: now,
+        },
+    }
+}
+
+impl UsageProvider for AntigravityProvider {
+    fn id(&self) -> &'static str {
+        "antigravity"
+    }
+
+    fn fetch<'a>(
+        &'a self,
+        settings: &'a AppSettings,
+    ) -> Pin<Box<dyn Future<Output = ProviderSnapshot> + Send + 'a>> {
+        Box::pin(fetch_antigravity(settings))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_tsv_fallback_cleanly() {
+        let sample = "Gemini Models\tWeekly Limit Remaining\t99%\t2026-12-27T13:03:23Z\n\
+                      Gemini Models\tFive Hour Limit Remaining\t98%\t2026-12-25T21:14:34Z\n";
+        let groups = parse_tsv_fallback(sample);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].buckets.len(), 2);
+        assert!((groups[0].buckets[0].remaining_fraction - 0.99).abs() < 0.001);
+        assert!((groups[0].buckets[1].remaining_fraction - 0.98).abs() < 0.001);
+    }
+
+    #[tokio::test]
+    async fn live_antigravity_cli_fetch_returns_snapshot() {
+        let snap = fetch_antigravity(&AppSettings::default()).await;
+        assert_eq!(snap.id, "antigravity");
+        assert_eq!(snap.status, "ok", "Expected ok status, got error: {:?}", snap.error);
+        assert!(!snap.groups.is_empty(), "Expected quota groups from agy usage");
+    }
+}
+

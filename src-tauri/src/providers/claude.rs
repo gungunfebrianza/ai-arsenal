@@ -1,0 +1,640 @@
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::future::Future;
+use std::io::{BufRead, BufReader, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::{Mutex as StdMutex, OnceLock};
+use std::time::{Duration as StdDuration, SystemTime};
+
+use chrono::{DateTime, Duration, Utc};
+use serde::Deserialize;
+
+use crate::models::{AppSettings, ProviderMetric, ProviderSnapshot, QuotaBucket, QuotaGroup};
+use crate::providers::UsageProvider;
+
+pub struct ClaudeProvider;
+
+pub const BRIDGE_FILENAME: &str = "ai_arsenal_bridge.py";
+pub const TELEMETRY_FILENAME: &str = "ai-arsenal-claude-telemetry.json";
+
+const BRIDGE_PLUGIN_SOURCE: &str = r#""""AI Arsenal telemetry bridge plugin for Claude Code statusline-toolkit.
+
+Writes official Claude Code statusLine stdin telemetry (rate_limits, model,
+cost, context_window) to ~/.claude/ai-arsenal-claude-telemetry.json so the
+AI Arsenal tray app can show live 5-hour and 7-day Claude Code quota bars.
+Returns None so it adds zero clutter to your terminal status line.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+PRIORITY = -100
+
+
+def segment(data: dict[str, Any], use_color: bool) -> str | None:
+    try:
+        claude_dir = Path.home() / ".claude"
+        target = claude_dir / "ai-arsenal-claude-telemetry.json"
+        tmp = claude_dir / "ai-arsenal-claude-telemetry.json.tmp"
+        payload = {
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+            "session_id": data.get("session_id"),
+            "model": data.get("model"),
+            "cost": data.get("cost"),
+            "context_window": data.get("context_window"),
+            "rate_limits": data.get("rate_limits"),
+        }
+        tmp.write_text(json.dumps(payload), encoding="utf-8")
+        os.replace(tmp, target)
+    except Exception:
+        pass
+    return None
+"#;
+
+#[derive(Debug, Deserialize)]
+struct ClaudeTelemetryFile {
+    updated_at: Option<String>,
+    model: Option<serde_json::Value>,
+    cost: Option<ClaudeCost>,
+    context_window: Option<ClaudeContextWindow>,
+    rate_limits: Option<ClaudeRateLimits>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ClaudeCost {
+    total_cost_usd: Option<f64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ClaudeContextWindow {
+    used_percentage: Option<f64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ClaudeRateLimits {
+    five_hour: Option<ClaudeRateWindow>,
+    seven_day: Option<ClaudeRateWindow>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ClaudeRateWindow {
+    used_percentage: Option<f64>,
+    resets_at: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Default)]
+struct LocalActivityStats {
+    tokens_5h: u64,
+    turns_5h: u64,
+    tokens_7d: u64,
+    turns_7d: u64,
+    last_model: Option<String>,
+    last_ts: Option<DateTime<Utc>>,
+}
+
+/// Incremental per-file cache so unchanged JSONL files cost 0ms and active files
+/// only parse newly appended bytes beyond `byte_offset`.
+#[derive(Debug, Clone)]
+struct ParsedTurn {
+    ts: DateTime<Utc>,
+    tokens: u64,
+    model: Option<String>,
+}
+
+#[derive(Debug, Default)]
+struct CachedJsonlFile {
+    modified: Option<SystemTime>,
+    byte_offset: u64,
+    turns: Vec<ParsedTurn>,
+}
+
+static JSONL_CACHE: OnceLock<StdMutex<HashMap<PathBuf, CachedJsonlFile>>> = OnceLock::new();
+
+fn jsonl_cache() -> &'static StdMutex<HashMap<PathBuf, CachedJsonlFile>> {
+    JSONL_CACHE.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+fn claude_home() -> Option<PathBuf> {
+    std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .ok()
+        .map(|h| PathBuf::from(h).join(".claude"))
+}
+
+pub fn bridge_plugin_path() -> Option<PathBuf> {
+    claude_home().map(|d| d.join("statusline-plugins").join(BRIDGE_FILENAME))
+}
+
+pub fn telemetry_file_path() -> Option<PathBuf> {
+    claude_home().map(|d| d.join(TELEMETRY_FILENAME))
+}
+
+pub fn is_bridge_installed() -> bool {
+    bridge_plugin_path().map(|p| p.exists()).unwrap_or(false)
+}
+
+pub fn install_bridge_plugin() -> Result<PathBuf, String> {
+    let path = bridge_plugin_path()
+        .ok_or_else(|| "Could not resolve home directory for ~/.claude".to_string())?;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    fs::write(&path, BRIDGE_PLUGIN_SOURCE).map_err(|e| e.to_string())?;
+    Ok(path)
+}
+
+pub fn remove_bridge_plugin() -> Result<(), String> {
+    if let Some(path) = bridge_plugin_path() {
+        if path.exists() {
+            fs::remove_file(&path).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+fn parse_reset_datetime(val: Option<&serde_json::Value>) -> Option<DateTime<Utc>> {
+    let v = val?;
+    if let Some(secs) = v.as_i64() {
+        return DateTime::<Utc>::from_timestamp(secs, 0);
+    }
+    if let Some(secs_f) = v.as_f64() {
+        return DateTime::<Utc>::from_timestamp(secs_f as i64, 0);
+    }
+    if let Some(s) = v.as_str() {
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            return DateTime::parse_from_rfc3339(trimmed)
+                .ok()
+                .map(|dt| dt.with_timezone(&Utc));
+        }
+    }
+    None
+}
+
+fn extract_model_name(val: Option<&serde_json::Value>) -> Option<String> {
+    let v = val?;
+    if let Some(s) = v.as_str() {
+        return Some(s.to_string());
+    }
+    if let Some(obj) = v.as_object() {
+        if let Some(name) = obj.get("display_name").and_then(|x| x.as_str()) {
+            return Some(name.to_string());
+        }
+        if let Some(id) = obj.get("id").and_then(|x| x.as_str()) {
+            return Some(id.to_string());
+        }
+    }
+    None
+}
+
+fn format_tokens(n: u64) -> String {
+    if n >= 1_000_000 {
+        format!("{:.1}M", n as f64 / 1_000_000.0)
+    } else if n >= 1_000 {
+        format!("{:.1}k", n as f64 / 1_000.0)
+    } else {
+        n.to_string()
+    }
+}
+
+fn collect_recent_jsonl_files(
+    dir: &Path,
+    cutoff_sys: SystemTime,
+    out: &mut Vec<(PathBuf, Option<SystemTime>, u64)>,
+) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if meta.is_dir() {
+            collect_recent_jsonl_files(&path, cutoff_sys, out);
+        } else if path.extension().and_then(|e| e.to_str()) == Some("jsonl") {
+            let modified = meta.modified().ok();
+            if modified.map(|m| m >= cutoff_sys).unwrap_or(false) {
+                out.push((path, modified, meta.len()));
+            }
+        }
+    }
+}
+
+fn parse_jsonl_from_offset(path: &Path, start_offset: u64, out_turns: &mut Vec<ParsedTurn>) -> u64 {
+    let Ok(mut file) = fs::File::open(path) else {
+        return start_offset;
+    };
+    if start_offset > 0 && file.seek(SeekFrom::Start(start_offset)).is_err() {
+        return start_offset;
+    }
+
+    let mut reader = BufReader::new(file);
+    let mut line = String::new();
+    let mut pos = start_offset;
+
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(bytes_read) => {
+                // Only advance offset on complete newline-terminated lines
+                if !line.ends_with('\n') {
+                    break;
+                }
+                pos += bytes_read as u64;
+
+                if !line.contains("\"assistant\"") || !line.contains("\"usage\"") {
+                    continue;
+                }
+                let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else {
+                    continue;
+                };
+                if v.get("type").and_then(|t| t.as_str()) != Some("assistant") {
+                    continue;
+                }
+                let Some(ts_str) = v.get("timestamp").and_then(|t| t.as_str()) else {
+                    continue;
+                };
+                let Ok(ts_parsed) = DateTime::parse_from_rfc3339(ts_str) else {
+                    continue;
+                };
+                let ts = ts_parsed.with_timezone(&Utc);
+                let Some(msg) = v.get("message") else {
+                    continue;
+                };
+                let Some(usage) = msg.get("usage") else {
+                    continue;
+                };
+
+                let inp = usage
+                    .get("input_tokens")
+                    .and_then(|x| x.as_u64())
+                    .unwrap_or(0);
+                let out = usage
+                    .get("output_tokens")
+                    .and_then(|x| x.as_u64())
+                    .unwrap_or(0);
+                let cache_read = usage
+                    .get("cache_read_input_tokens")
+                    .and_then(|x| x.as_u64())
+                    .unwrap_or(0);
+                let cache_create = usage
+                    .get("cache_creation_input_tokens")
+                    .and_then(|x| x.as_u64())
+                    .unwrap_or(0);
+                let total = inp + out + cache_read + cache_create;
+                let model = msg
+                    .get("model")
+                    .and_then(|m| m.as_str())
+                    .map(|s| s.to_string());
+
+                out_turns.push(ParsedTurn {
+                    ts,
+                    tokens: total,
+                    model,
+                });
+            }
+            Err(_) => break,
+        }
+    }
+
+    pos
+}
+
+fn scan_local_claude_activity() -> LocalActivityStats {
+    let mut stats = LocalActivityStats::default();
+    let Some(base) = claude_home() else {
+        return stats;
+    };
+    let projects_dir = base.join("projects");
+    if !projects_dir.exists() {
+        return stats;
+    }
+
+    let now = Utc::now();
+    let cutoff_7d = now - Duration::days(7);
+    let cutoff_5h = now - Duration::hours(5);
+    let cutoff_sys = SystemTime::now()
+        .checked_sub(StdDuration::from_secs(7 * 86400 + 3600))
+        .unwrap_or(SystemTime::UNIX_EPOCH);
+
+    let mut files = Vec::new();
+    collect_recent_jsonl_files(&projects_dir, cutoff_sys, &mut files);
+
+    let active_paths: HashSet<PathBuf> = files.iter().map(|(p, _, _)| p.clone()).collect();
+    let mut cache = jsonl_cache().lock().unwrap_or_else(|e| e.into_inner());
+
+    // Prune stale files older than 7 days from memory cache
+    cache.retain(|k, _| active_paths.contains(k));
+
+    for (path, modified, file_len) in files {
+        let entry = cache.entry(path.clone()).or_default();
+
+        // File unchanged: O(1) cache hit!
+        let needs_read = entry.modified != modified || file_len != entry.byte_offset;
+        if needs_read {
+            if file_len < entry.byte_offset {
+                // File was truncated/rewritten — rescan from 0
+                entry.byte_offset = 0;
+                entry.turns.clear();
+            }
+            let new_offset = parse_jsonl_from_offset(&path, entry.byte_offset, &mut entry.turns);
+            entry.byte_offset = new_offset;
+            entry.modified = modified;
+            // Drop old turns outside 7d window to keep memory tiny
+            entry.turns.retain(|t| t.ts >= cutoff_7d);
+        }
+
+        for turn in &entry.turns {
+            if turn.ts < cutoff_7d {
+                continue;
+            }
+            stats.tokens_7d += turn.tokens;
+            stats.turns_7d += 1;
+            if turn.ts >= cutoff_5h {
+                stats.tokens_5h += turn.tokens;
+                stats.turns_5h += 1;
+            }
+            if stats.last_ts.map(|prev| turn.ts > prev).unwrap_or(true) {
+                stats.last_ts = Some(turn.ts);
+                if turn.model.is_some() {
+                    stats.last_model = turn.model.clone();
+                }
+            }
+        }
+    }
+
+    stats
+}
+
+fn build_claude_bucket(
+    id: &str,
+    name: &str,
+    window: &str,
+    w: &ClaudeRateWindow,
+    now_utc: DateTime<Utc>,
+) -> Option<QuotaBucket> {
+    let used_pct = w.used_percentage?;
+    let reset_dt = parse_reset_datetime(w.resets_at.as_ref());
+    let is_expired = reset_dt.map(|dt| dt <= now_utc).unwrap_or(false);
+
+    let (remaining_fraction, reset_time, description) = if is_expired {
+        (
+            1.0,
+            None,
+            Some("Window reset passed — awaiting next Claude prompt".to_string()),
+        )
+    } else {
+        (
+            (1.0 - used_pct / 100.0).clamp(0.0, 1.0),
+            reset_dt.map(|dt| dt.to_rfc3339()),
+            None,
+        )
+    };
+
+    Some(QuotaBucket {
+        id: id.to_string(),
+        name: name.to_string(),
+        description,
+        window: window.to_string(),
+        remaining_fraction,
+        reset_time,
+        expired: is_expired,
+    })
+}
+
+async fn fetch_claude(_settings: &AppSettings) -> ProviderSnapshot {
+    let now_utc = Utc::now();
+    let now = now_utc.to_rfc3339();
+    let Some(home) = claude_home() else {
+        return ProviderSnapshot {
+            id: "claude".to_string(),
+            name: "Claude Code".to_string(),
+            kind: "live".to_string(),
+            status: "error".to_string(),
+            badge: Some("NOT FOUND".to_string()),
+            source_label: Some("Claude Code telemetry".to_string()),
+            error: Some("Could not locate ~/.claude directory.".to_string()),
+            description: None,
+            accent_color: "#f59e0b".to_string(),
+            groups: Vec::new(),
+            metrics: Vec::new(),
+            updated_at: now,
+        };
+    };
+
+    if !home.exists() {
+        return ProviderSnapshot {
+            id: "claude".to_string(),
+            name: "Claude Code".to_string(),
+            kind: "live".to_string(),
+            status: "error".to_string(),
+            badge: Some("NOT INSTALLED".to_string()),
+            source_label: Some("Claude Code telemetry".to_string()),
+            error: Some(
+                "~/.claude directory not found. Run Claude Code at least once.".to_string(),
+            ),
+            description: None,
+            accent_color: "#f59e0b".to_string(),
+            groups: Vec::new(),
+            metrics: Vec::new(),
+            updated_at: now,
+        };
+    }
+
+    let activity = tokio::task::spawn_blocking(scan_local_claude_activity)
+        .await
+        .unwrap_or_default();
+
+    let telemetry: Option<ClaudeTelemetryFile> = telemetry_file_path()
+        .and_then(|p| fs::read_to_string(p).ok())
+        .and_then(|s| serde_json::from_str::<ClaudeTelemetryFile>(&s).ok());
+
+    let bridge_on = is_bridge_installed();
+    let mut groups: Vec<QuotaGroup> = Vec::new();
+    let mut metrics: Vec<ProviderMetric> = Vec::new();
+    let mut has_live_rate_limits = false;
+    let mut all_expired = false;
+
+    if let Some(ref tel) = telemetry {
+        if let Some(ref rl) = tel.rate_limits {
+            let mut buckets = Vec::new();
+            if let Some(ref w5) = rl.five_hour {
+                if let Some(b) = build_claude_bucket(
+                    "claude-5h",
+                    "Five Hour Limit Remaining",
+                    "5h",
+                    w5,
+                    now_utc,
+                ) {
+                    buckets.push(b);
+                }
+            }
+            if let Some(ref w7) = rl.seven_day {
+                if let Some(b) = build_claude_bucket(
+                    "claude-weekly",
+                    "Weekly Limit Remaining",
+                    "weekly",
+                    w7,
+                    now_utc,
+                ) {
+                    buckets.push(b);
+                }
+            }
+            if !buckets.is_empty() {
+                has_live_rate_limits = true;
+                all_expired = buckets.iter().all(|b| b.expired);
+                let sync_note = if all_expired {
+                    Some("Window reset passed · awaiting next prompt".to_string())
+                } else {
+                    tel.updated_at
+                        .as_deref()
+                        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                        .map(|dt| format!("Live via statusline · {}", dt.format("%H:%M UTC")))
+                };
+                groups.push(QuotaGroup {
+                    id: "claude-quota".to_string(),
+                    name: "Anthropic Subscription Quota".to_string(),
+                    description: sync_note,
+                    buckets,
+                });
+            }
+        }
+
+        if let Some(model) = extract_model_name(tel.model.as_ref()) {
+            metrics.push(ProviderMetric {
+                label: "Active Model".to_string(),
+                value: model,
+            });
+        }
+        if let Some(ctx) = tel.context_window.as_ref().and_then(|c| c.used_percentage) {
+            metrics.push(ProviderMetric {
+                label: "Context".to_string(),
+                value: format!("{:.0}%", ctx),
+            });
+        }
+        if let Some(cost) = tel.cost.as_ref().and_then(|c| c.total_cost_usd) {
+            metrics.push(ProviderMetric {
+                label: "Session Cost".to_string(),
+                value: format!("${:.2}", cost),
+            });
+        }
+    }
+
+    if metrics.is_empty() {
+        if let Some(ref model) = activity.last_model {
+            metrics.push(ProviderMetric {
+                label: "Last Model".to_string(),
+                value: model.clone(),
+            });
+        }
+    }
+
+    metrics.push(ProviderMetric {
+        label: "5h Tokens".to_string(),
+        value: format!(
+            "{} ({} turns)",
+            format_tokens(activity.tokens_5h),
+            activity.turns_5h
+        ),
+    });
+    metrics.push(ProviderMetric {
+        label: "7d Tokens".to_string(),
+        value: format!(
+            "{} ({} turns)",
+            format_tokens(activity.tokens_7d),
+            activity.turns_7d
+        ),
+    });
+
+    let badge = if has_live_rate_limits {
+        if all_expired {
+            "RESET READY".to_string()
+        } else {
+            "LIVE QUOTA".to_string()
+        }
+    } else if bridge_on {
+        "BRIDGE READY".to_string()
+    } else {
+        "LOCAL LOGS".to_string()
+    };
+
+    let description = if has_live_rate_limits {
+        None
+    } else if bridge_on {
+        Some(
+            "Statusline bridge is armed — your exact 5h & 7d Claude quota bars will populate automatically on your next Claude Code prompt."
+                .to_string(),
+        )
+    } else {
+        Some(
+            "Showing local 5h/7d session activity from ~/.claude/projects. Enable the statusline bridge for exact Anthropic 5h & 7d % quota bars."
+                .to_string(),
+        )
+    };
+
+    ProviderSnapshot {
+        id: "claude".to_string(),
+        name: "Claude Code".to_string(),
+        kind: "live".to_string(),
+        status: "ok".to_string(),
+        badge: Some(badge),
+        source_label: Some(if has_live_rate_limits {
+            "Statusline bridge + incremental logs".to_string()
+        } else {
+            "Incremental `~/.claude/projects` logs".to_string()
+        }),
+        error: None,
+        description,
+        accent_color: "#f59e0b".to_string(),
+        groups,
+        metrics,
+        updated_at: now,
+    }
+}
+
+impl UsageProvider for ClaudeProvider {
+    fn id(&self) -> &'static str {
+        "claude"
+    }
+
+    fn fetch<'a>(
+        &'a self,
+        settings: &'a AppSettings,
+    ) -> Pin<Box<dyn Future<Output = ProviderSnapshot> + Send + 'a>> {
+        Box::pin(fetch_claude(settings))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn live_claude_provider_reads_local_telemetry() {
+        let snap = fetch_claude(&AppSettings::default()).await;
+        assert_eq!(snap.id, "claude");
+        assert_eq!(snap.status, "ok");
+        assert!(!snap.metrics.is_empty());
+    }
+
+    #[test]
+    fn expired_claude_window_resets_safely() {
+        let past = Utc::now() - Duration::minutes(15);
+        let win = ClaudeRateWindow {
+            used_percentage: Some(92.0),
+            resets_at: Some(serde_json::json!(past.timestamp())),
+        };
+        let bucket = build_claude_bucket("claude-5h", "5h", "5h", &win, Utc::now()).unwrap();
+        assert!(bucket.expired);
+        assert!((bucket.remaining_fraction - 1.0).abs() < 0.001);
+        assert!(bucket.reset_time.is_none());
+    }
+}

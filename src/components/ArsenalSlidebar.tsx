@@ -1,0 +1,406 @@
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import type { ManualDisplayMode, ManualUnit } from "../types";
+import {
+  formatUnitDelta,
+  formatUnitValue,
+  getHealthColor,
+} from "../utils/format";
+
+interface ArsenalSlidebarProps {
+  value: number;
+  max: number;
+  unit: ManualUnit;
+  displayMode?: ManualDisplayMode;
+  accentColor?: string;
+  step?: number;
+  compact?: boolean;
+  hideSteppers?: boolean;
+  /** Increment to trigger a brief visual shimmer pulse (e.g. after Refill/Reset) */
+  pulseKey?: number;
+  onChange: (nextValue: number) => void;
+  onCommit?: (finalValue: number) => void;
+}
+
+const SEGMENTS = 24;
+const SEGMENT_INDICES = Array.from({ length: SEGMENTS }, (_, i) => i);
+const MILESTONES = [0, 0.25, 0.5, 0.75, 1];
+
+export const ArsenalSlidebar: React.FC<ArsenalSlidebarProps> = React.memo(
+  ({
+    value,
+    max,
+    unit,
+    displayMode = "remaining",
+    accentColor,
+    step,
+    compact = false,
+    hideSteppers = false,
+    pulseKey = 0,
+    onChange,
+    onCommit,
+  }) => {
+    const safeMax = Math.max(1, max);
+    const clamped = Math.max(0, Math.min(safeMax, value));
+    const ratio = clamped / safeMax;
+
+    // Health ratio: in "remaining" mode high = healthy; in "used" mode high = warning
+    const healthRatio = displayMode === "remaining" ? ratio : 1 - ratio;
+    const isLowHealth = healthRatio < 0.2;
+    const isWarnHealth = healthRatio >= 0.2 && healthRatio < 0.35;
+    const baseAccent = accentColor ?? getHealthColor(healthRatio);
+    const activeColor = isLowHealth ? "#ef4444" : baseAccent;
+
+    const trackRef = useRef<HTMLDivElement>(null);
+    const [dragging, setDragging] = useState(false);
+    const [dragStartVal, setDragStartVal] = useState<number>(clamped);
+    const [editingNumber, setEditingNumber] = useState(false);
+    const [draftNumber, setDraftNumber] = useState(String(clamped));
+    const [shimmering, setShimmering] = useState(false);
+
+    const latestValRef = useRef(clamped);
+    latestValRef.current = clamped;
+    const onChangeRef = useRef(onChange);
+    onChangeRef.current = onChange;
+    const onCommitRef = useRef(onCommit);
+    onCommitRef.current = onCommit;
+
+    useEffect(() => {
+      if (pulseKey <= 0) return;
+      setShimmering(true);
+      const t = window.setTimeout(() => setShimmering(false), 520);
+      return () => window.clearTimeout(t);
+    }, [pulseKey]);
+
+    const computedStep =
+      step ??
+      (unit === "usd"
+        ? safeMax <= 25
+          ? 0.25
+          : 1
+        : unit === "percent"
+          ? 1
+          : safeMax <= 100
+            ? 1
+            : Math.max(1, Math.round(safeMax / 100)));
+
+    const roundToStep = useCallback(
+      (raw: number) => {
+        const snapped = Math.round(raw / computedStep) * computedStep;
+        const precision = unit === "usd" ? 100 : 1;
+        const rounded = Math.round(snapped * precision) / precision;
+        return Math.max(0, Math.min(safeMax, rounded));
+      },
+      [computedStep, safeMax, unit],
+    );
+
+    // Non-passive native wheel listener: only adjusts when focused OR Shift/Alt is held,
+    // so normal page scrolling never hijacks or mutates credit balances.
+    useEffect(() => {
+      const el = trackRef.current;
+      if (!el) return;
+
+      const onNativeWheel = (e: WheelEvent) => {
+        const isFocused = document.activeElement === el;
+        if (!isFocused && !e.shiftKey && !e.altKey) {
+          return;
+        }
+        e.preventDefault();
+        const dir = e.deltaY < 0 ? 1 : -1;
+        const mult = e.shiftKey ? 5 : 1;
+        const next = roundToStep(latestValRef.current + dir * computedStep * mult);
+        if (next !== latestValRef.current) {
+          latestValRef.current = next;
+          onChangeRef.current(next);
+          onCommitRef.current?.(next);
+        }
+      };
+
+      el.addEventListener("wheel", onNativeWheel, { passive: false });
+      return () => el.removeEventListener("wheel", onNativeWheel);
+    }, [computedStep, roundToStep]);
+
+    const valueFromClientX = useCallback(
+      (clientX: number, shiftKey: boolean) => {
+        const el = trackRef.current;
+        if (!el) return latestValRef.current;
+        const rect = el.getBoundingClientRect();
+        const rawRatio = Math.max(
+          0,
+          Math.min(1, (clientX - rect.left) / Math.max(1, rect.width)),
+        );
+
+        let targetRatio = rawRatio;
+        if (!shiftKey) {
+          for (const m of MILESTONES) {
+            if (Math.abs(rawRatio - m) < 0.018) {
+              targetRatio = m;
+              break;
+            }
+          }
+        }
+
+        return roundToStep(targetRatio * safeMax);
+      },
+      [roundToStep, safeMax],
+    );
+
+    const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+      if (e.button !== 0) return;
+      e.currentTarget.focus();
+      e.currentTarget.setPointerCapture(e.pointerId);
+      setDragging(true);
+      setDragStartVal(latestValRef.current);
+      const next = valueFromClientX(e.clientX, e.shiftKey);
+      latestValRef.current = next;
+      onChange(next);
+    };
+
+    const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+      if (!dragging) return;
+      const next = valueFromClientX(e.clientX, e.shiftKey);
+      if (next !== latestValRef.current) {
+        latestValRef.current = next;
+        onChange(next);
+      }
+    };
+
+    const handlePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+      if (!dragging) return;
+      try {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      } catch {
+        // ignore
+      }
+      setDragging(false);
+      onCommit?.(latestValRef.current);
+    };
+
+    const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+      let delta = 0;
+      const big = e.shiftKey ? 5 : 1;
+      if (e.key === "ArrowRight" || e.key === "ArrowUp") delta = computedStep * big;
+      if (e.key === "ArrowLeft" || e.key === "ArrowDown") delta = -computedStep * big;
+      if (e.key === "Home") {
+        onChange(0);
+        onCommit?.(0);
+        e.preventDefault();
+        return;
+      }
+      if (e.key === "End") {
+        onChange(safeMax);
+        onCommit?.(safeMax);
+        e.preventDefault();
+        return;
+      }
+      if (delta !== 0) {
+        e.preventDefault();
+        const next = roundToStep(latestValRef.current + delta);
+        onChange(next);
+        onCommit?.(next);
+      }
+    };
+
+    const nudge = (pctDelta: number) => {
+      const next = roundToStep(latestValRef.current + safeMax * pctDelta);
+      onChange(next);
+      onCommit?.(next);
+    };
+
+    useEffect(() => {
+      if (!editingNumber) {
+        setDraftNumber(
+          unit === "usd" ? clamped.toFixed(2) : String(Math.round(clamped)),
+        );
+      }
+    }, [clamped, editingNumber, unit]);
+
+    const commitManualInput = () => {
+      const parsed = parseFloat(draftNumber);
+      if (!Number.isNaN(parsed)) {
+        const next = Math.max(0, Math.min(safeMax, parsed));
+        onChange(next);
+        onCommit?.(next);
+      }
+      setEditingNumber(false);
+    };
+
+    const activeCells = Math.round(ratio * SEGMENTS);
+    const dragDelta = clamped - dragStartVal;
+    const pctDisplay = Math.round(ratio * 100);
+
+    // Clamp floating pill anchor near 0% and 100% so it never clips outside the card
+    const pillTranslateX =
+      ratio < 0.16 ? "-12%" : ratio > 0.84 ? "-88%" : "-50%";
+
+    return (
+      <div
+        className={`arsenal-slidebar ${compact ? "is-compact" : ""} ${dragging ? "is-dragging" : ""} ${isLowHealth ? "is-critical" : isWarnHealth ? "is-warn" : ""} ${shimmering ? "is-shimmering" : ""}`}
+        style={
+          {
+            "--sb-accent": activeColor,
+            "--sb-brand": baseAccent,
+          } as React.CSSProperties
+        }
+      >
+        <div
+          ref={trackRef}
+          role="slider"
+          tabIndex={0}
+          aria-valuemin={0}
+          aria-valuemax={safeMax}
+          aria-valuenow={clamped}
+          className="sb-rail-wrap"
+          onPointerDown={handlePointerDown}
+          onPointerMove={handlePointerMove}
+          onPointerUp={handlePointerUp}
+          onPointerCancel={handlePointerUp}
+          onKeyDown={handleKeyDown}
+          title="Drag, click + scroll wheel, or use arrow keys (hold Shift for fine precision)"
+        >
+          <div
+            className="sb-energy-glow"
+            style={{ width: `${Math.max(2, ratio * 100)}%` }}
+          />
+
+          <div className="sb-cells">
+            {SEGMENT_INDICES.map((i) => {
+              const lit = i < activeCells;
+              const isEdge = i === activeCells - 1;
+              const cellRatio = (i + 1) / SEGMENTS;
+              return (
+                <span
+                  key={i}
+                  className={`sb-cell ${lit ? "is-lit" : ""} ${isEdge ? "is-edge" : ""}`}
+                  style={
+                    lit ? { opacity: 0.45 + 0.55 * cellRatio } : undefined
+                  }
+                />
+              );
+            })}
+          </div>
+
+          <div className="sb-milestones" aria-hidden="true">
+            {MILESTONES.map((m) => (
+              <span
+                key={m}
+                className={`sb-tick ${Math.abs(ratio - m) < 0.025 ? "is-snapped" : ""}`}
+                style={{ left: `${m * 100}%` }}
+              />
+            ))}
+          </div>
+
+          <div className="sb-thumb" style={{ left: `${ratio * 100}%` }}>
+            <span className="sb-thumb-core" />
+            {dragging && (
+              <div
+                className="sb-float-pill"
+                style={{ transform: `translateX(${pillTranslateX})` }}
+              >
+                <span className="sb-float-val">
+                  {formatUnitValue(clamped, unit)}
+                </span>
+                {Math.abs(dragDelta) >= 0.01 && (
+                  <span className="sb-float-delta">
+                    {formatUnitDelta(dragDelta, unit)}
+                  </span>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* Etched milestone scale revealed smoothly on hover/drag */}
+        {!compact && (
+          <div className="sb-scale-row" aria-hidden="true">
+            <span>0%</span>
+            <span>25%</span>
+            <span>50%</span>
+            <span>75%</span>
+            <span>100%</span>
+          </div>
+        )}
+
+        {!hideSteppers && (
+          <div className="sb-footer">
+            <div className="sb-quick-group">
+              <button
+                type="button"
+                className="sb-chip"
+                onClick={() => nudge(-0.1)}
+                title="Decrease by 10%"
+              >
+                -10%
+              </button>
+              <button
+                type="button"
+                className="sb-chip"
+                onClick={() => nudge(-0.02)}
+                title="Decrease slightly"
+              >
+                -
+              </button>
+            </div>
+
+            <div className="sb-readout">
+              {editingNumber ? (
+                <input
+                  type="number"
+                  className="sb-inline-input"
+                  value={draftNumber}
+                  step={computedStep}
+                  min={0}
+                  max={safeMax}
+                  autoFocus
+                  onChange={(e) => setDraftNumber(e.target.value)}
+                  onBlur={commitManualInput}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") commitManualInput();
+                    if (e.key === "Escape") setEditingNumber(false);
+                  }}
+                />
+              ) : (
+                <button
+                  type="button"
+                  className="sb-value-btn"
+                  onClick={() => setEditingNumber(true)}
+                  title="Click to type exact value"
+                >
+                  <span className="sb-value-main">
+                    {formatUnitValue(clamped, unit)}
+                  </span>
+                  {unit !== "percent" && (
+                    <span className="sb-value-max">
+                      / {formatUnitValue(safeMax, unit)}
+                    </span>
+                  )}
+                  <span className="sb-value-pct">
+                    {pctDisplay}% {displayMode === "remaining" ? "left" : "used"}
+                  </span>
+                </button>
+              )}
+            </div>
+
+            <div className="sb-quick-group">
+              <button
+                type="button"
+                className="sb-chip"
+                onClick={() => nudge(0.02)}
+                title="Increase slightly"
+              >
+                +
+              </button>
+              <button
+                type="button"
+                className="sb-chip"
+                onClick={() => nudge(0.1)}
+                title="Increase by 10%"
+              >
+                +10%
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+    );
+  },
+);

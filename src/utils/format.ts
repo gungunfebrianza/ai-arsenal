@@ -1,0 +1,121 @@
+import type { ManualUnit } from "../types";
+
+export function formatCountdown(isoTime: string | null, nowMs: number): string {
+  if (!isoTime) return "No active timer";
+  const target = Date.parse(isoTime);
+  if (Number.isNaN(target)) return "Scheduled";
+  const diffSec = Math.max(0, Math.floor((target - nowMs) / 1000));
+  if (diffSec === 0) return "Refreshing soon";
+
+  const days = Math.floor(diffSec / 86400);
+  const hours = Math.floor((diffSec % 86400) / 3600);
+  const mins = Math.floor((diffSec % 3600) / 60);
+  const secs = diffSec % 60;
+
+  if (days > 0) {
+    return `${days}d ${hours}h ${mins}m`;
+  }
+  if (hours > 0) {
+    return `${hours}h ${String(mins).padStart(2, "0")}m ${String(secs).padStart(2, "0")}s`;
+  }
+  return `${mins}m ${String(secs).padStart(2, "0")}s`;
+}
+
+export function formatLocalResetClock(isoTime: string | null): string | undefined {
+  if (!isoTime) return undefined;
+  const ts = Date.parse(isoTime);
+  if (Number.isNaN(ts)) return undefined;
+  const target = new Date(ts);
+  const now = new Date();
+  const sameDay =
+    target.getFullYear() === now.getFullYear() &&
+    target.getMonth() === now.getMonth() &&
+    target.getDate() === now.getDate();
+
+  const tomorrow = new Date(now);
+  tomorrow.setDate(now.getDate() + 1);
+  const isTomorrow =
+    target.getFullYear() === tomorrow.getFullYear() &&
+    target.getMonth() === tomorrow.getMonth() &&
+    target.getDate() === tomorrow.getDate();
+
+  const timeStr = target.toLocaleTimeString([], {
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+
+  if (sameDay) return `Resets today at ${timeStr}`;
+  if (isTomorrow) return `Resets tomorrow at ${timeStr}`;
+  const dateStr = target.toLocaleDateString([], {
+    weekday: "short",
+    month: "short",
+    day: "numeric",
+  });
+  return `Resets ${dateStr} at ${timeStr}`;
+}
+
+export function formatRelativeTime(isoTime: string | null, nowMs: number): string {
+  if (!isoTime) return "Pending";
+  const ts = Date.parse(isoTime);
+  if (Number.isNaN(ts)) return "Unknown";
+  const diffSec = Math.max(0, Math.floor((nowMs - ts) / 1000));
+  if (diffSec < 8) return "Just now";
+  if (diffSec < 60) return `${diffSec}s ago`;
+  const mins = Math.floor(diffSec / 60);
+  if (mins < 60) return `${mins}m ago`;
+  const hrs = Math.floor(mins / 60);
+  return `${hrs}h ago`;
+}
+
+export function formatHoursShort(hours: number): string {
+  if (!Number.isFinite(hours) || hours <= 0) return "<1m";
+  if (hours < 1) {
+    return `${Math.max(1, Math.round(hours * 60))}m`;
+  }
+  if (hours < 48) {
+    const h = Math.floor(hours);
+    const m = Math.round((hours - h) * 60);
+    return m > 0 ? `${h}h ${m}m` : `${h}h`;
+  }
+  const d = Math.floor(hours / 24);
+  const h = Math.round(hours % 24);
+  return h > 0 ? `${d}d ${h}h` : `${d}d`;
+}
+
+export function getHealthColor(remainingRatio: number): string {
+  if (remainingRatio >= 0.5) return "#10b981";
+  if (remainingRatio >= 0.2) return "#f59e0b";
+  return "#ef4444";
+}
+
+export function formatUnitValue(value: number, unit: ManualUnit): string {
+  switch (unit) {
+    case "percent":
+      return `${Math.round(value)}%`;
+    case "usd":
+      return `$${value.toFixed(value >= 100 ? 0 : 2)}`;
+    case "credits":
+      return `${Math.round(value).toLocaleString()} cr`;
+    case "requests":
+      return `${Math.round(value).toLocaleString()} req`;
+    default:
+      return `${Math.round(value)}`;
+  }
+}
+
+export function formatUnitDelta(delta: number, unit: ManualUnit): string {
+  const sign = delta > 0 ? "+" : delta < 0 ? "-" : "";
+  const abs = Math.abs(delta);
+  switch (unit) {
+    case "percent":
+      return `${sign}${Math.round(abs)}%`;
+    case "usd":
+      return `${sign}$${abs.toFixed(abs >= 100 ? 0 : 2)}`;
+    case "credits":
+      return `${sign}${Math.round(abs).toLocaleString()}`;
+    case "requests":
+      return `${sign}${Math.round(abs).toLocaleString()}`;
+    default:
+      return `${sign}${Math.round(abs)}`;
+  }
+}

@@ -1,0 +1,24 @@
+[package]
+name = "ai-arsenal"
+version = "0.1.0"
+description = "AI Arsenal — System tray monitor for Antigravity and your AI tools"
+authors = ["AI Arsenal"]
+edition = "2021"
+
+[lib]
+name = "ai_arsenal_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-notification = "2"
+tauri-plugin-autostart = "2"
+tauri-plugin-single-instance = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "time", "process", "sync", "rt-multi-thread"] }
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4"] }
