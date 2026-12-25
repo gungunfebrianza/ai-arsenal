@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="docs/assets/hero-banner.svg" alt="AI Arsenal — Native Windows System Tray Monitor" width="100%" />
+<img src="docs/assets/hero-banner.png" alt="AI Arsenal — Native Windows System Tray Monitor" width="100%" />
 
 <br />
 
