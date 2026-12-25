@@ -5,6 +5,7 @@
 <br />
 
 [![CI](https://github.com/gungunfebrianza/ai-arsenal/actions/workflows/ci.yml/badge.svg)](https://github.com/gungunfebrianza/ai-arsenal/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-F59E0B?style=flat-square)](LICENSE)
 ![Tauri v2](https://img.shields.io/badge/Tauri-v2-24C8DB?style=flat-square&logo=tauri&logoColor=white)
 ![Rust](https://img.shields.io/badge/Rust-Native%20Backend-F74C00?style=flat-square&logo=rust&logoColor=white)
 ![React 19](https://img.shields.io/badge/React-19%20%2B%20TS-61DAFB?style=flat-square&logo=react&logoColor=black)
@@ -247,6 +248,12 @@ arsenal/
         ├── tray_icon.rs            # 64×64 high-DPI dynamic RGBA radial icon renderer
         └── lib.rs                  # Tray menu, Win11 DWM corners, hotkey & IPC commands
 ```
+
+---
+
+## 📄 License
+
+Distributed under the **MIT License**. See [LICENSE](LICENSE) for details.
 
 ---
 

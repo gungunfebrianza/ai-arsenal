@@ -2,6 +2,7 @@
   "name": "ai-arsenal",
   "private": true,
   "version": "0.1.0",
+  "license": "MIT",
   "description": "AI Arsenal — System tray monitor for Antigravity and your AI tools",
   "type": "module",
   "scripts": {
