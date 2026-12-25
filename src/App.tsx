@@ -1,18 +1,22 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   Activity,
+  AlertCircle,
   Minus,
   Pin,
   PinOff,
   RefreshCw,
   Settings,
   SlidersHorizontal,
+  X,
 } from "lucide-react";
 import {
   clearUsageHistory,
   deleteManualService,
+  exportBackupJson,
   getDashboardState,
   hideWindow,
+  importBackupJson,
   onDashboardUpdated,
   quitApp,
   refreshNow,
@@ -44,9 +48,16 @@ const DEFAULT_SETTINGS: AppSettings = {
   trayMetric: "lowest_all",
   pinWindow: false,
   theme: "obsidian",
+  globalShortcut: "Ctrl+Shift+A",
   agyPathOverride: null,
   codexPathOverride: null,
 };
+
+function formatIpcError(err: unknown): string {
+  if (typeof err === "string") return err;
+  if (err instanceof Error) return err.message;
+  return "Action failed. Please try again.";
+}
 
 export const App: React.FC = () => {
   const [tab, setTab] = useState<ActiveTab>("live");
@@ -60,7 +71,18 @@ export const App: React.FC = () => {
     lastPollAt: null,
   });
   const [refreshing, setRefreshing] = useState(false);
-  const [revealKey, setRevealKey] = useState(0);
+  const [errorToast, setErrorToast] = useState<string | null>(null);
+  const shellRef = useRef<HTMLDivElement>(null);
+
+  const reportError = useCallback((err: unknown) => {
+    setErrorToast(formatIpcError(err));
+  }, []);
+
+  useEffect(() => {
+    if (!errorToast) return;
+    const t = window.setTimeout(() => setErrorToast(null), 5000);
+    return () => window.clearTimeout(t);
+  }, [errorToast]);
 
   // Sync theme token to root element (with live system media query support)
   useEffect(() => {
@@ -78,22 +100,37 @@ export const App: React.FC = () => {
     }
   }, [data.settings.theme]);
 
-  // Crisp entrance animation whenever the flyout becomes visible from the tray
+  // Re-trigger flyout reveal animation via CSS class (never remounting React state)
   useEffect(() => {
     const onVis = () => {
-      if (!document.hidden) {
-        setRevealKey((k) => k + 1);
+      if (!document.hidden && shellRef.current) {
+        const el = shellRef.current;
+        el.classList.remove("is-revealing");
+        void el.offsetWidth;
+        el.classList.add("is-revealing");
       }
     };
     document.addEventListener("visibilitychange", onVis);
     return () => document.removeEventListener("visibilitychange", onVis);
   }, []);
 
+  // Escape hides flyout to tray unless already handled by a modal/input
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || e.defaultPrevented) return;
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      hideWindow().catch(() => {});
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
   useEffect(() => {
     let unlisten: (() => void) | undefined;
     getDashboardState()
       .then((payload) => setData(payload))
-      .catch(() => {});
+      .catch(reportError);
 
     onDashboardUpdated((payload) => {
       setData(payload);
@@ -104,22 +141,36 @@ export const App: React.FC = () => {
     return () => {
       unlisten?.();
     };
-  }, []);
+  }, [reportError]);
+
+  const runPayloadAction = useCallback(
+    async (action: () => Promise<DashboardPayload>) => {
+      try {
+        const payload = await action();
+        setData(payload);
+      } catch (err) {
+        reportError(err);
+      }
+    },
+    [reportError],
+  );
 
   const handleRefresh = useCallback(async () => {
     setRefreshing(true);
     try {
       const payload = await refreshNow();
       setData(payload);
+    } catch (err) {
+      reportError(err);
     } finally {
       setRefreshing(false);
     }
-  }, []);
+  }, [reportError]);
 
-  const handleUpdateSettings = useCallback(async (next: AppSettings) => {
-    const payload = await updateSettings(next);
-    setData(payload);
-  }, []);
+  const handleUpdateSettings = useCallback(
+    (next: AppSettings) => runPayloadAction(() => updateSettings(next)),
+    [runPayloadAction],
+  );
 
   const handleTogglePin = useCallback(async () => {
     await handleUpdateSettings({
@@ -128,48 +179,79 @@ export const App: React.FC = () => {
     });
   }, [data.settings, handleUpdateSettings]);
 
-  const handleToggleAutostart = useCallback(async (enabled: boolean) => {
-    const payload = await setAutostart(enabled);
-    setData(payload);
-  }, []);
-
-  const handleToggleClaudeBridge = useCallback(async (enabled: boolean) => {
-    const payload = await setClaudeBridge(enabled);
-    setData(payload);
-  }, []);
-
-  const handleUpsertManual = useCallback(async (input: ManualServiceInput) => {
-    const payload = await upsertManualService(input);
-    setData(payload);
-  }, []);
-
-  const handleUpdateManualVal = useCallback(
-    async (id: string, value: number) => {
-      const payload = await updateManualServiceValue(id, value);
-      setData(payload);
-    },
-    [],
+  const handleToggleAutostart = useCallback(
+    (enabled: boolean) => runPayloadAction(() => setAutostart(enabled)),
+    [runPayloadAction],
   );
 
-  const handleReorderManual = useCallback(async (orderedIds: string[]) => {
-    const payload = await reorderManualServices(orderedIds);
-    setData(payload);
-  }, []);
+  const handleToggleClaudeBridge = useCallback(
+    (enabled: boolean) => runPayloadAction(() => setClaudeBridge(enabled)),
+    [runPayloadAction],
+  );
 
-  const handleDeleteManual = useCallback(async (id: string) => {
-    const payload = await deleteManualService(id);
-    setData(payload);
-  }, []);
+  const handleUpsertManual = useCallback(
+    (input: ManualServiceInput) =>
+      runPayloadAction(() => upsertManualService(input)),
+    [runPayloadAction],
+  );
 
-  const handleClearHistory = useCallback(async () => {
-    const payload = await clearUsageHistory();
-    setData(payload);
-  }, []);
+  const handleUpdateManualVal = useCallback(
+    (id: string, value: number) =>
+      runPayloadAction(() => updateManualServiceValue(id, value)),
+    [runPayloadAction],
+  );
+
+  const handleReorderManual = useCallback(
+    (orderedIds: string[]) =>
+      runPayloadAction(() => reorderManualServices(orderedIds)),
+    [runPayloadAction],
+  );
+
+  const handleDeleteManual = useCallback(
+    (id: string) => runPayloadAction(() => deleteManualService(id)),
+    [runPayloadAction],
+  );
+
+  const handleClearHistory = useCallback(
+    () => runPayloadAction(() => clearUsageHistory()),
+    [runPayloadAction],
+  );
+
+  const handleExportBackup = useCallback(async () => {
+    try {
+      return await exportBackupJson();
+    } catch (err) {
+      reportError(err);
+      return null;
+    }
+  }, [reportError]);
+
+  const handleImportBackup = useCallback(
+    async (jsonText: string) => {
+      try {
+        const payload = await importBackupJson(jsonText);
+        setData(payload);
+        return true;
+      } catch (err) {
+        reportError(err);
+        return false;
+      }
+    },
+    [reportError],
+  );
+
+  const handleSendTestAlert = useCallback(async () => {
+    try {
+      await sendTestNotification();
+    } catch (err) {
+      reportError(err);
+    }
+  }, [reportError]);
 
   const isHealthy = data.providers.some((p) => p.status === "ok");
 
   return (
-    <div key={revealKey} className="app-shell">
+    <div ref={shellRef} className="app-shell is-revealing">
       <div className="ambient-glow" aria-hidden="true" />
 
       <header className="top-bar" data-tauri-drag-region>
@@ -211,7 +293,7 @@ export const App: React.FC = () => {
             type="button"
             className="chrome-btn"
             onClick={() => hideWindow()}
-            title="Minimize to system tray"
+            title="Minimize to system tray (Esc)"
           >
             <Minus size={14} />
           </button>
@@ -248,6 +330,21 @@ export const App: React.FC = () => {
         </button>
       </nav>
 
+      {errorToast && (
+        <div className="error-toast" role="alert">
+          <AlertCircle size={13} />
+          <span>{errorToast}</span>
+          <button
+            type="button"
+            className="icon-ghost-btn"
+            onClick={() => setErrorToast(null)}
+            aria-label="Dismiss error"
+          >
+            <X size={12} />
+          </button>
+        </div>
+      )}
+
       <main className="main-scroll">
         {tab === "live" && (
           <LiveProvidersTab
@@ -279,7 +376,9 @@ export const App: React.FC = () => {
             onUpdateSettings={handleUpdateSettings}
             onToggleAutostart={handleToggleAutostart}
             onToggleClaudeBridge={handleToggleClaudeBridge}
-            onSendTestAlert={sendTestNotification}
+            onSendTestAlert={handleSendTestAlert}
+            onExportBackup={handleExportBackup}
+            onImportBackup={handleImportBackup}
             onClearHistory={handleClearHistory}
             onQuit={quitApp}
           />

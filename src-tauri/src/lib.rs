@@ -4,48 +4,101 @@ mod providers;
 mod storage;
 mod tray_icon;
 
+use std::time::{Duration, Instant};
+
 use chrono::Utc;
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, Rect, WebviewWindow, WindowEvent};
+use tauri::{
+    AppHandle, Emitter, Manager, PhysicalPosition, Rect, RunEvent, WebviewWindow, WindowEvent,
+};
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
+use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 use tauri_plugin_notification::NotificationExt;
 use uuid::Uuid;
 
-use crate::models::{AppSettings, DashboardPayload, ManualService, ManualServiceInput};
+use crate::models::{
+    AppSettings, BackupPayload, DashboardPayload, ManualService, ManualServiceInput,
+};
 use crate::monitor::{
-    poll_once, spawn_background_poller, update_tray_appearance, AppState, EVENT_STATE_UPDATED,
-    TRAY_ID,
+    check_manual_service_alert, poll_once, poll_single_provider, spawn_background_poller,
+    update_tray_appearance, AppState, EVENT_STATE_UPDATED, TRAY_ID,
 };
 use crate::providers::claude::{install_bridge_plugin, remove_bridge_plugin};
+use crate::providers::codex::{shutdown_codex_client, shutdown_codex_client_sync};
 use crate::storage::AppStorage;
 use crate::tray_icon::render_quota_tray_icon;
 
+const MENU_SUMMARY: &str = "summary";
 const MENU_OPEN: &str = "open";
 const MENU_REFRESH: &str = "refresh";
 const MENU_AUTOSTART: &str = "autostart";
 const MENU_QUIT: &str = "quit";
 
-/// Positions the flyout neatly above the clicked tray icon (or bottom-right of the
-/// active monitor work area) while properly preserving negative multi-monitor coordinates.
+/// Applies hardware-accelerated Windows 11 rounded corners (`DWMWCP_ROUND = 2`)
+/// to our frameless tray flyout HWND. Safely no-ops on older Windows versions.
+#[cfg(target_os = "windows")]
+fn apply_windows11_rounded_corners(window: &WebviewWindow) {
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmSetWindowAttribute(
+            hwnd: isize,
+            dw_attribute: u32,
+            pv_attribute: *const std::ffi::c_void,
+            cb_attribute: u32,
+        ) -> i32;
+    }
+
+    if let Ok(hwnd) = window.hwnd() {
+        const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+        const DWMWCP_ROUND: u32 = 2;
+        unsafe {
+            let _ = DwmSetWindowAttribute(
+                hwnd.0 as isize,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                (&DWMWCP_ROUND as *const u32).cast(),
+                std::mem::size_of::<u32>() as u32,
+            );
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn apply_windows11_rounded_corners(_window: &WebviewWindow) {}
+
+/// Positions the flyout neatly adjacent to the clicked tray icon (supporting top or bottom
+/// taskbars, logical/physical DPI rect coordinates, and negative multi-monitor coordinates).
 fn position_flyout_window(window: &WebviewWindow, tray_rect: Option<Rect>) {
     let Ok(win_size) = window.outer_size() else {
         return;
     };
 
-    let anchor_point: Option<(i32, i32)> = tray_rect.and_then(|r| {
-        let pos = match r.position {
+    let fallback_scale = window
+        .current_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| window.primary_monitor().ok().flatten())
+        .map(|m| m.scale_factor())
+        .unwrap_or(1.0);
+
+    let anchor_point: Option<(i32, i32)> = tray_rect.map(|r| {
+        let (px, py) = match r.position {
             tauri::Position::Physical(p) => (p.x, p.y),
-            tauri::Position::Logical(p) => (p.x.round() as i32, p.y.round() as i32),
+            tauri::Position::Logical(p) => (
+                (p.x * fallback_scale).round() as i32,
+                (p.y * fallback_scale).round() as i32,
+            ),
         };
-        let sz = match r.size {
+        let (sw, sh) = match r.size {
             tauri::Size::Physical(s) => (s.width as i32, s.height as i32),
-            tauri::Size::Logical(s) => (s.width.round() as i32, s.height.round() as i32),
+            tauri::Size::Logical(s) => (
+                (s.width * fallback_scale).round() as i32,
+                (s.height * fallback_scale).round() as i32,
+            ),
         };
-        Some((pos.0 + sz.0 / 2, pos.1))
+        (px + sw / 2, py + sh / 2)
     });
 
-    // Pick monitor containing the tray click point if available, else current/primary monitor
     let monitor = anchor_point
         .and_then(|(ax, ay)| {
             window.available_monitors().ok().and_then(|list| {
@@ -68,16 +121,28 @@ fn position_flyout_window(window: &WebviewWindow, tray_rect: Option<Rect>) {
         let margin = (10.0 * scale).round() as i32;
 
         let min_x = work_area.position.x + margin;
-        let max_x = work_area.position.x + work_area.size.width as i32 - win_size.width as i32 - margin;
+        let max_x =
+            work_area.position.x + work_area.size.width as i32 - win_size.width as i32 - margin;
         let min_y = work_area.position.y + margin;
-        let max_y = work_area.position.y + work_area.size.height as i32 - win_size.height as i32 - margin;
+        let max_y =
+            work_area.position.y + work_area.size.height as i32 - win_size.height as i32 - margin;
 
         let desired_x = anchor_point
             .map(|(ax, _)| ax - (win_size.width as i32) / 2)
             .unwrap_or(max_x);
 
         let x = desired_x.clamp(min_x.min(max_x), max_x.max(min_x));
-        let y = max_y.max(min_y);
+
+        // Detect top-docked taskbar vs bottom-docked taskbar
+        let is_top_taskbar = anchor_point
+            .map(|(_, ay)| ay < work_area.position.y + (work_area.size.height as i32) / 2)
+            .unwrap_or(false);
+
+        let y = if is_top_taskbar {
+            min_y.min(max_y.max(min_y))
+        } else {
+            max_y.max(min_y)
+        };
 
         let _ = window.set_position(PhysicalPosition::new(x, y));
     }
@@ -103,6 +168,26 @@ fn toggle_flyout(app: &AppHandle, tray_rect: Option<Rect>) {
     }
 }
 
+fn register_global_shortcut(app: &AppHandle, shortcut_str: Option<&str>) -> Result<(), String> {
+    let gs = app.global_shortcut();
+    let _ = gs.unregister_all();
+
+    let Some(raw) = shortcut_str else {
+        return Ok(());
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+
+    gs.on_shortcut(trimmed, |app_handle, _shortcut, event| {
+        if event.state == ShortcutState::Pressed {
+            toggle_flyout(app_handle, None);
+        }
+    })
+    .map_err(|e| format!("Failed to register global shortcut `{}`: {}", trimmed, e))
+}
+
 #[tauri::command]
 async fn get_dashboard_state(app: AppHandle) -> Result<DashboardPayload, String> {
     let state = app.state::<AppState>();
@@ -120,7 +205,7 @@ async fn update_settings(
     settings: AppSettings,
 ) -> Result<DashboardPayload, String> {
     let state = app.state::<AppState>();
-    let (providers_snapshot, cleaned_settings, should_repoll) = {
+    let (providers_snapshot, cleaned_settings, should_repoll, shortcut_changed, summary_item) = {
         let mut guard = state.inner.lock().await;
         let mut cleaned = settings;
         cleaned.poll_interval_secs = cleaned.poll_interval_secs.clamp(15, 3600);
@@ -132,13 +217,29 @@ async fn update_settings(
         let needs_poll = cleaned.poll_interval_secs != guard.settings.poll_interval_secs
             || cleaned.agy_path_override != guard.settings.agy_path_override
             || cleaned.codex_path_override != guard.settings.codex_path_override;
+        let shortcut_diff = cleaned.global_shortcut != guard.settings.global_shortcut;
 
         guard.storage.save_settings(&cleaned)?;
         guard.settings = cleaned.clone();
-        (guard.providers.clone(), cleaned, needs_poll)
+        (
+            guard.providers.clone(),
+            cleaned,
+            needs_poll,
+            shortcut_diff,
+            guard.tray_summary_item.clone(),
+        )
     };
 
-    update_tray_appearance(&app, &providers_snapshot, &cleaned_settings);
+    if shortcut_changed {
+        register_global_shortcut(&app, cleaned_settings.global_shortcut.as_deref())?;
+    }
+
+    update_tray_appearance(
+        &app,
+        &providers_snapshot,
+        &cleaned_settings,
+        summary_item.as_ref(),
+    );
     if should_repoll {
         state.poll_trigger.notify_one();
     }
@@ -180,8 +281,9 @@ async fn upsert_manual_service(
         let mut guard = state.inner.lock().await;
         let max_val = input.max_value.max(1.0);
         let cur_val = input.current_value.clamp(0.0, max_val);
+        let alert_pct = input.alert_below_pct.map(|v| v.clamp(1, 95));
 
-        if let Some(ref existing_id) = input.id {
+        let saved_svc = if let Some(ref existing_id) = input.id {
             if let Some(existing) = guard
                 .manual_services
                 .iter_mut()
@@ -197,10 +299,14 @@ async fn upsert_manual_service(
                 existing.max_value = max_val;
                 existing.reset_label = input.reset_label;
                 existing.notes = input.notes;
+                existing.alert_below_pct = alert_pct;
                 existing.updated_at = now;
+                Some(existing.clone())
+            } else {
+                None
             }
         } else {
-            guard.manual_services.push(ManualService {
+            let created = ManualService {
                 id: Uuid::new_v4().to_string(),
                 name: input.name.trim().to_string(),
                 subtitle: input.subtitle.trim().to_string(),
@@ -212,12 +318,20 @@ async fn upsert_manual_service(
                 max_value: max_val,
                 reset_label: input.reset_label,
                 notes: input.notes,
+                alert_below_pct: alert_pct,
                 updated_at: now,
-            });
-        }
+            };
+            guard.manual_services.push(created.clone());
+            Some(created)
+        };
 
         let services_clone = guard.manual_services.clone();
         guard.storage.save_manual_services(&services_clone)?;
+
+        if let Some(ref svc) = saved_svc {
+            let notif_on = guard.settings.notifications_enabled;
+            check_manual_service_alert(&app, svc, notif_on, &mut guard.alert_levels_sent);
+        }
     }
 
     let payload = state.build_payload(&app).await;
@@ -235,12 +349,20 @@ async fn update_manual_service_value(
     let now = Utc::now().to_rfc3339();
     {
         let mut guard = state.inner.lock().await;
-        if let Some(svc) = guard.manual_services.iter_mut().find(|s| s.id == id) {
+        let updated = if let Some(svc) = guard.manual_services.iter_mut().find(|s| s.id == id) {
             svc.current_value = current_value.clamp(0.0, svc.max_value.max(1.0));
             svc.updated_at = now;
-        }
+            Some(svc.clone())
+        } else {
+            None
+        };
         let services_clone = guard.manual_services.clone();
         guard.storage.save_manual_services(&services_clone)?;
+
+        if let Some(ref svc) = updated {
+            let notif_on = guard.settings.notifications_enabled;
+            check_manual_service_alert(&app, svc, notif_on, &mut guard.alert_levels_sent);
+        }
     }
 
     let payload = state.build_payload(&app).await;
@@ -280,9 +402,62 @@ async fn delete_manual_service(app: AppHandle, id: String) -> Result<DashboardPa
     {
         let mut guard = state.inner.lock().await;
         guard.manual_services.retain(|s| s.id != id);
+        guard.alert_levels_sent.remove(&format!("manual:{}", id));
         let services_clone = guard.manual_services.clone();
         guard.storage.save_manual_services(&services_clone)?;
     }
+
+    let payload = state.build_payload(&app).await;
+    let _ = app.emit(EVENT_STATE_UPDATED, &payload);
+    Ok(payload)
+}
+
+#[tauri::command]
+async fn export_backup_json(app: AppHandle) -> Result<String, String> {
+    let state = app.state::<AppState>();
+    let guard = state.inner.lock().await;
+    let backup = BackupPayload {
+        version: 1,
+        exported_at: Utc::now().to_rfc3339(),
+        settings: guard.settings.clone(),
+        manual_services: guard.manual_services.clone(),
+    };
+    serde_json::to_string_pretty(&backup).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn import_backup_json(app: AppHandle, json_text: String) -> Result<DashboardPayload, String> {
+    let backup: BackupPayload = serde_json::from_str(&json_text)
+        .map_err(|e| format!("Invalid AI Arsenal backup JSON: {}", e))?;
+
+    let state = app.state::<AppState>();
+    let (providers_snapshot, cleaned_settings, summary_item) = {
+        let mut guard = state.inner.lock().await;
+        let mut cleaned = backup.settings;
+        cleaned.poll_interval_secs = cleaned.poll_interval_secs.clamp(15, 3600);
+        cleaned.warn_threshold_pct = cleaned.warn_threshold_pct.clamp(1, 95);
+        cleaned.critical_threshold_pct = cleaned
+            .critical_threshold_pct
+            .clamp(1, cleaned.warn_threshold_pct);
+
+        guard.storage.save_settings(&cleaned)?;
+        guard.storage.save_manual_services(&backup.manual_services)?;
+        guard.settings = cleaned.clone();
+        guard.manual_services = backup.manual_services;
+        (
+            guard.providers.clone(),
+            cleaned,
+            guard.tray_summary_item.clone(),
+        )
+    };
+
+    let _ = register_global_shortcut(&app, cleaned_settings.global_shortcut.as_deref());
+    update_tray_appearance(
+        &app,
+        &providers_snapshot,
+        &cleaned_settings,
+        summary_item.as_ref(),
+    );
 
     let payload = state.build_payload(&app).await;
     let _ = app.emit(EVENT_STATE_UPDATED, &payload);
@@ -296,7 +471,7 @@ async fn set_claude_bridge(app: AppHandle, enabled: bool) -> Result<DashboardPay
     } else {
         remove_bridge_plugin()?;
     }
-    Ok(poll_once(&app).await)
+    Ok(poll_single_provider(&app, "claude").await)
 }
 
 #[tauri::command]
@@ -331,13 +506,14 @@ fn hide_window(app: AppHandle) {
 }
 
 #[tauri::command]
-fn quit_app(app: AppHandle) {
+async fn quit_app(app: AppHandle) {
+    shutdown_codex_client().await;
     app.exit(0);
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             show_flyout(app, None);
         }))
@@ -346,6 +522,7 @@ pub fn run() {
             MacosLauncher::LaunchAgent,
             Some(vec!["--minimized"]),
         ))
+        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .setup(|app| {
             let app_data_dir = app
                 .path()
@@ -353,9 +530,21 @@ pub fn run() {
                 .expect("failed to resolve app data dir");
             let storage = AppStorage::new(app_data_dir);
             let app_state = AppState::new(storage);
+            let initial_shortcut = {
+                let inner = app_state.inner.blocking_lock();
+                inner.settings.global_shortcut.clone()
+            };
 
             let autostart_checked = app.autolaunch().is_enabled().unwrap_or(false);
 
+            let summary_item = MenuItem::with_id(
+                app,
+                MENU_SUMMARY,
+                "Live Quota: Loading...",
+                false,
+                None::<&str>,
+            )?;
+            let sep0 = PredefinedMenuItem::separator(app)?;
             let open_item =
                 MenuItem::with_id(app, MENU_OPEN, "Open AI Arsenal", true, None::<&str>)?;
             let refresh_item =
@@ -376,12 +565,15 @@ pub fn run() {
             {
                 let mut inner = app_state.inner.blocking_lock();
                 inner.autostart_menu_item = Some(autostart_item.clone());
+                inner.tray_summary_item = Some(summary_item.clone());
             }
             app.manage(app_state);
 
             let menu = Menu::with_items(
                 app,
                 &[
+                    &summary_item,
+                    &sep0,
                     &open_item,
                     &refresh_item,
                     &sep1,
@@ -424,7 +616,13 @@ pub fn run() {
                             });
                         }
                     }
-                    MENU_QUIT => app.exit(0),
+                    MENU_QUIT => {
+                        let handle = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            shutdown_codex_client().await;
+                            handle.exit(0);
+                        });
+                    }
                     _ => {}
                 })
                 .on_tray_icon_event(|tray, event| {
@@ -435,13 +633,32 @@ pub fn run() {
                         ..
                     } = event
                     {
-                        toggle_flyout(tray.app_handle(), Some(rect));
+                        let handle = tray.app_handle().clone();
+                        tauri::async_runtime::spawn(async move {
+                            // Suppress bounce-reopen if clicking the tray icon just blurred & hid the flyout
+                            let recently_blur_hidden = {
+                                let state = handle.state::<AppState>();
+                                let mut guard = state.inner.lock().await;
+                                let hit = guard
+                                    .last_blur_hide_at
+                                    .map(|t| t.elapsed() < Duration::from_millis(260))
+                                    .unwrap_or(false);
+                                if hit {
+                                    guard.last_blur_hide_at = None;
+                                }
+                                hit
+                            };
+                            if !recently_blur_hidden {
+                                toggle_flyout(&handle, Some(rect));
+                            }
+                        });
                     }
                 })
                 .build(app)?;
 
-            // Auto-hide flyout on focus loss unless user pinned it
             if let Some(window) = app.get_webview_window("main") {
+                apply_windows11_rounded_corners(&window);
+
                 let win_handle = window.clone();
                 let app_handle = app.handle().clone();
                 window.on_window_event(move |event| {
@@ -449,18 +666,26 @@ pub fn run() {
                         let app_clone = app_handle.clone();
                         let win_clone = win_handle.clone();
                         tauri::async_runtime::spawn(async move {
-                            let pinned = {
+                            let should_hide = {
                                 let state = app_clone.state::<AppState>();
-                                let guard = state.inner.lock().await;
-                                guard.settings.pin_window
+                                let mut guard = state.inner.lock().await;
+                                if !guard.settings.pin_window {
+                                    guard.last_blur_hide_at = Some(Instant::now());
+                                    true
+                                } else {
+                                    false
+                                }
                             };
-                            if !pinned {
+                            if should_hide {
                                 let _ = win_clone.hide();
                             }
                         });
                     }
                 });
             }
+
+            // Register global shortcut (best-effort; never fail app boot if shortcut is taken)
+            let _ = register_global_shortcut(app.handle(), initial_shortcut.as_deref());
 
             let launched_minimized = std::env::args().any(|a| a == "--minimized");
             if !launched_minimized {
@@ -480,12 +705,20 @@ pub fn run() {
             update_manual_service_value,
             reorder_manual_services,
             delete_manual_service,
+            export_backup_json,
+            import_backup_json,
             set_claude_bridge,
             clear_usage_history,
             send_test_notification,
             hide_window,
             quit_app
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running AI Arsenal");
+        .build(tauri::generate_context!())
+        .expect("error while building AI Arsenal");
+
+    app.run(|_app_handle, event| {
+        if let RunEvent::Exit = event {
+            shutdown_codex_client_sync();
+        }
+    });
 }

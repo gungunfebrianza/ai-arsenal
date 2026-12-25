@@ -65,7 +65,7 @@ struct CreditsSnapshot {
 /// instead of cold-spawning a new process every minute. Automatically reconnects on EOF/error.
 struct PersistentCodexConn {
     binary: PathBuf,
-    _child: Child,
+    child: Child,
     stdin: ChildStdin,
     lines: Lines<BufReader<ChildStdout>>,
     next_id: u64,
@@ -75,6 +75,27 @@ static CODEX_CONN: OnceLock<Mutex<Option<PersistentCodexConn>>> = OnceLock::new(
 
 fn codex_conn_lock() -> &'static Mutex<Option<PersistentCodexConn>> {
     CODEX_CONN.get_or_init(|| Mutex::new(None))
+}
+
+/// Cleanly terminates any persistent `codex app-server` child process before app exit
+/// so no orphan background process survives `app.exit(0)`.
+pub async fn shutdown_codex_client() {
+    if let Some(lock) = CODEX_CONN.get() {
+        let mut guard = lock.lock().await;
+        if let Some(mut conn) = guard.take() {
+            let _ = conn.child.kill().await;
+        }
+    }
+}
+
+pub fn shutdown_codex_client_sync() {
+    if let Some(lock) = CODEX_CONN.get() {
+        if let Ok(mut guard) = lock.try_lock() {
+            if let Some(mut conn) = guard.take() {
+                let _ = conn.child.start_kill();
+            }
+        }
+    }
 }
 
 fn resolve_codex_binary(settings: &AppSettings) -> PathBuf {
@@ -185,7 +206,7 @@ async fn connect_codex(binary: &PathBuf) -> Result<PersistentCodexConn, String> 
 
             return Ok(PersistentCodexConn {
                 binary: binary.clone(),
-                _child: child,
+                child,
                 stdin,
                 lines,
                 next_id: 2,
@@ -524,7 +545,29 @@ impl UsageProvider for CodexProvider {
 mod tests {
     use super::*;
 
+    #[test]
+    fn parses_codex_rate_limits_fixture() {
+        let fixture = r#"{
+            "ordinaryUsageAllowed": true,
+            "rateLimits": {
+                "limitId": "codex",
+                "planType": "plus",
+                "primary": { "usedPercent": 15, "windowDurationMins": 300, "resetsAt": 1800000000 },
+                "secondary": { "usedPercent": 45, "windowDurationMins": 10080, "resetsAt": 1800500000 }
+            }
+        }"#;
+        let parsed: RateLimitsResponse = serde_json::from_str(fixture).unwrap();
+        let snap = parsed.rate_limits.unwrap();
+        let grp = snapshot_to_group("codex", &snap);
+        assert_eq!(grp.buckets.len(), 2);
+        assert_eq!(grp.buckets[0].id, "codex-5h");
+        assert!((grp.buckets[0].remaining_fraction - 0.85).abs() < 0.001);
+        assert_eq!(grp.buckets[1].id, "codex-weekly");
+        assert!((grp.buckets[1].remaining_fraction - 0.55).abs() < 0.001);
+    }
+
     #[tokio::test]
+    #[ignore = "Requires local Codex CLI login; run with cargo test -- --ignored"]
     async fn live_codex_rpc_fetch_returns_snapshot() {
         let snap1 = fetch_codex(&AppSettings::default()).await;
         assert_eq!(snap1.id, "codex");
@@ -535,8 +578,8 @@ mod tests {
         );
         assert!(!snap1.groups.is_empty(), "Expected Codex quota groups");
 
-        // Second call reuses the persistent connection
         let snap2 = fetch_codex(&AppSettings::default()).await;
         assert_eq!(snap2.status, "ok");
+        shutdown_codex_client().await;
     }
 }

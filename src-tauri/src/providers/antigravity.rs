@@ -362,12 +362,46 @@ mod tests {
         assert!((groups[0].buckets[1].remaining_fraction - 0.98).abs() < 0.001);
     }
 
+    #[test]
+    fn parses_agy_json_fixture() {
+        let fixture = r#"{
+            "status": "SUCCESS",
+            "command": {
+                "name": "usage",
+                "data": {
+                    "groups": [
+                        {
+                            "name": "Gemini Models",
+                            "buckets": [
+                                {"id": "gemini-weekly", "name": "Weekly Limit Remaining", "window": "weekly", "remaining_fraction": 0.92},
+                                {"id": "gemini-5h", "name": "Five Hour Limit Remaining", "window": "5h", "remaining_fraction": 0.81}
+                            ]
+                        }
+                    ]
+                }
+            }
+        }"#;
+        let parsed: AgyUsageResponse = serde_json::from_str(fixture).unwrap();
+        assert_eq!(parsed.status.as_deref(), Some("SUCCESS"));
+        let groups = parsed.command.unwrap().data.unwrap().groups.unwrap();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].buckets.as_ref().unwrap().len(), 2);
+    }
+
     #[tokio::test]
+    #[ignore = "Requires local Antigravity CLI login; run with cargo test -- --ignored"]
     async fn live_antigravity_cli_fetch_returns_snapshot() {
         let snap = fetch_antigravity(&AppSettings::default()).await;
         assert_eq!(snap.id, "antigravity");
-        assert_eq!(snap.status, "ok", "Expected ok status, got error: {:?}", snap.error);
-        assert!(!snap.groups.is_empty(), "Expected quota groups from agy usage");
+        assert_eq!(
+            snap.status, "ok",
+            "Expected ok status, got error: {:?}",
+            snap.error
+        );
+        assert!(
+            !snap.groups.is_empty(),
+            "Expected quota groups from agy usage"
+        );
     }
 }
 

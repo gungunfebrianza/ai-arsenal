@@ -70,8 +70,24 @@ impl AppStorage {
         };
         let tmp_path = path.with_extension("json.tmp");
         fs::write(&tmp_path, data).map_err(|e| e.to_string())?;
-        fs::rename(&tmp_path, path).map_err(|e| e.to_string())?;
-        Ok(())
+
+        // Retry briefly on Windows in case Defender/indexers transiently lock the target file
+        let mut last_err = None;
+        for attempt in 0..4 {
+            match fs::rename(&tmp_path, path) {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    last_err = Some(e);
+                    if attempt < 3 {
+                        std::thread::sleep(std::time::Duration::from_millis(15 * (attempt + 1)));
+                    }
+                }
+            }
+        }
+        let _ = fs::remove_file(&tmp_path);
+        Err(last_err
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "Failed to save file".to_string()))
     }
 
     pub fn load_settings(&self) -> AppSettings {

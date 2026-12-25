@@ -129,7 +129,30 @@ body,
   background: var(--bg-shell-grad);
   border: 1px solid var(--border-strong);
   overflow: hidden;
+}
+
+.app-shell.is-revealing {
   animation: flyoutReveal 0.15s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.error-toast {
+  position: relative;
+  z-index: 10;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin: 8px 14px 0;
+  padding: 7px 10px;
+  border-radius: 8px;
+  background: rgba(239, 68, 68, 0.14);
+  border: 1px solid rgba(239, 68, 68, 0.36);
+  color: var(--red);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.error-toast span {
+  flex: 1;
 }
 
 .ambient-glow {
@@ -1315,6 +1338,19 @@ body,
   border-radius: 99px;
   background: var(--bg-hover);
   color: var(--text-secondary);
+}
+
+.manual-alert-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  padding: 1px 5px;
+  border-radius: 99px;
+  background: rgba(245, 158, 11, 0.14);
+  color: var(--amber);
+  border: 1px solid rgba(245, 158, 11, 0.28);
 }
 
 .manual-subtitle {

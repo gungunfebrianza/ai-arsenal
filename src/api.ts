@@ -54,6 +54,16 @@ export async function deleteManualService(
   return invoke<DashboardPayload>("delete_manual_service", { id });
 }
 
+export async function exportBackupJson(): Promise<string> {
+  return invoke<string>("export_backup_json");
+}
+
+export async function importBackupJson(
+  jsonText: string,
+): Promise<DashboardPayload> {
+  return invoke<DashboardPayload>("import_backup_json", { jsonText });
+}
+
 export async function setClaudeBridge(
   enabled: boolean,
 ): Promise<DashboardPayload> {

@@ -52,6 +52,7 @@ export interface ManualService {
   maxValue: number;
   resetLabel: string | null;
   notes: string;
+  alertBelowPct: number | null;
   updatedAt: string;
 }
 
@@ -67,6 +68,7 @@ export interface ManualServiceInput {
   maxValue: number;
   resetLabel: string | null;
   notes: string;
+  alertBelowPct: number | null;
 }
 
 export interface BurnRateStats {
@@ -85,6 +87,7 @@ export interface AppSettings {
   trayMetric: string;
   pinWindow: boolean;
   theme: ThemeMode;
+  globalShortcut: string | null;
   agyPathOverride: string | null;
   codexPathOverride: string | null;
 }

@@ -1,12 +1,15 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   Bell,
+  Download,
+  Keyboard,
   Link2,
   Palette,
   Power,
   ShieldAlert,
   Sliders,
   Trash2,
+  Upload,
 } from "lucide-react";
 import type { AppSettings, ThemeMode } from "../types";
 import { ArsenalSlidebar } from "./ArsenalSlidebar";
@@ -19,9 +22,18 @@ interface SettingsTabProps {
   onToggleAutostart: (enabled: boolean) => Promise<void>;
   onToggleClaudeBridge: (enabled: boolean) => Promise<void>;
   onSendTestAlert: () => Promise<void>;
+  onExportBackup: () => Promise<string | null>;
+  onImportBackup: (jsonText: string) => Promise<boolean>;
   onClearHistory: () => Promise<void>;
   onQuit: () => Promise<void>;
 }
+
+const SHORTCUTS: { label: string; value: string | null }[] = [
+  { label: "Ctrl+Shift+A", value: "Ctrl+Shift+A" },
+  { label: "Alt+Shift+A", value: "Alt+Shift+A" },
+  { label: "Ctrl+Alt+A", value: "Ctrl+Alt+A" },
+  { label: "Off", value: null },
+];
 
 const THEMES: { id: ThemeMode; label: string }[] = [
   { id: "obsidian", label: "Obsidian" },
@@ -38,9 +50,12 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
   onToggleAutostart,
   onToggleClaudeBridge,
   onSendTestAlert,
+  onExportBackup,
+  onImportBackup,
   onClearHistory,
   onQuit,
 }) => {
+  const fileInputRef = useRef<HTMLInputElement>(null);
   const [agyPathDraft, setAgyPathDraft] = useState(
     settings.agyPathOverride ?? "",
   );
@@ -184,6 +199,34 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                 type="button"
                 className={`seg-pill ${settings.pollIntervalSecs === opt.val ? "is-active" : ""}`}
                 onClick={() => patch({ pollIntervalSecs: opt.val })}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="setting-row is-stacked">
+          <div className="setting-label-row">
+            <strong>
+              <Keyboard size={11} style={{ verticalAlign: "-1px", marginRight: 5 }} />
+              Global Toggle Hotkey
+            </strong>
+          </div>
+          <div className="segmented-pills is-four">
+            {SHORTCUTS.map((opt) => (
+              <button
+                key={opt.label}
+                type="button"
+                className={`seg-pill ${(settings.globalShortcut ?? null) === opt.value ? "is-active" : ""}`}
+                onClick={async () => {
+                  await patch({ globalShortcut: opt.value });
+                  flash(
+                    opt.value
+                      ? `Hotkey set to ${opt.value}`
+                      : "Global hotkey disabled",
+                  );
+                }}
               >
                 {opt.label}
               </button>
@@ -368,6 +411,51 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
               Save
             </button>
           </div>
+        </div>
+
+        <div className="danger-actions">
+          <button
+            type="button"
+            className="secondary-btn"
+            onClick={async () => {
+              const json = await onExportBackup();
+              if (!json) return;
+              const blob = new Blob([json], { type: "application/json" });
+              const url = URL.createObjectURL(blob);
+              const a = document.createElement("a");
+              a.href = url;
+              a.download = `ai-arsenal-backup-${new Date().toISOString().slice(0, 10)}.json`;
+              a.click();
+              URL.revokeObjectURL(url);
+              flash("Backup JSON exported");
+            }}
+          >
+            <Download size={13} />
+            <span>Export JSON</span>
+          </button>
+
+          <button
+            type="button"
+            className="secondary-btn"
+            onClick={() => fileInputRef.current?.click()}
+          >
+            <Upload size={13} />
+            <span>Import JSON</span>
+          </button>
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept="application/json,.json"
+            style={{ display: "none" }}
+            onChange={async (e) => {
+              const file = e.target.files?.[0];
+              e.target.value = "";
+              if (!file) return;
+              const text = await file.text();
+              const ok = await onImportBackup(text);
+              if (ok) flash("Backup restored");
+            }}
+          />
         </div>
 
         <div className="danger-actions">

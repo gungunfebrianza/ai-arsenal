@@ -60,6 +60,8 @@ pub struct ManualService {
     pub max_value: f64,
     pub reset_label: Option<String>,
     pub notes: String,
+    #[serde(default)]
+    pub alert_below_pct: Option<u32>,
     pub updated_at: String,
 }
 
@@ -77,6 +79,8 @@ pub struct ManualServiceInput {
     pub max_value: f64,
     pub reset_label: Option<String>,
     pub notes: String,
+    #[serde(default)]
+    pub alert_below_pct: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -101,6 +105,10 @@ fn default_theme() -> String {
     "obsidian".to_string()
 }
 
+fn default_global_shortcut() -> Option<String> {
+    Some("Ctrl+Shift+A".to_string())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
@@ -112,6 +120,8 @@ pub struct AppSettings {
     pub pin_window: bool,
     #[serde(default = "default_theme")]
     pub theme: String, // "obsidian" | "midnight" | "light" | "system"
+    #[serde(default = "default_global_shortcut")]
+    pub global_shortcut: Option<String>,
     pub agy_path_override: Option<String>,
     #[serde(default)]
     pub codex_path_override: Option<String>,
@@ -127,10 +137,20 @@ impl Default for AppSettings {
             tray_metric: "lowest_all".to_string(),
             pin_window: false,
             theme: default_theme(),
+            global_shortcut: default_global_shortcut(),
             agy_path_override: None,
             codex_path_override: None,
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupPayload {
+    pub version: u32,
+    pub exported_at: String,
+    pub settings: AppSettings,
+    pub manual_services: Vec<ManualService>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

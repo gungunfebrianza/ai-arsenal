@@ -1,7 +1,8 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
   ArrowDown,
   ArrowUp,
+  Bell,
   Bot,
   Cpu,
   Edit3,
@@ -162,6 +163,7 @@ const DEFAULT_FORM: ManualServiceInput = {
   maxValue: 100,
   resetLabel: "Monthly",
   notes: "",
+  alertBelowPct: 20,
 };
 
 export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
@@ -178,6 +180,19 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
   const [form, setForm] = useState<ManualServiceInput>(DEFAULT_FORM);
   const [saving, setSaving] = useState(false);
 
+  // Escape closes the drawer without hiding the flyout window
+  useEffect(() => {
+    if (!drawerOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setDrawerOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [drawerOpen]);
+
   const openCreate = (preset?: ServicePreset) => {
     if (preset) {
       setForm({
@@ -192,6 +207,7 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
         maxValue: preset.maxValue,
         resetLabel: preset.resetLabel,
         notes: "",
+        alertBelowPct: 20,
       });
     } else {
       setForm({ ...DEFAULT_FORM });
@@ -212,6 +228,7 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
       maxValue: svc.maxValue,
       resetLabel: svc.resetLabel,
       notes: svc.notes,
+      alertBelowPct: svc.alertBelowPct,
     });
     setDrawerOpen(true);
   };
@@ -249,6 +266,7 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
       maxValue: preset.maxValue,
       resetLabel: preset.resetLabel,
       notes: "",
+      alertBelowPct: 20,
     });
   };
 
@@ -371,6 +389,15 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
                     <h3>{svc.name}</h3>
                     {svc.resetLabel && (
                       <span className="manual-reset-tag">{svc.resetLabel}</span>
+                    )}
+                    {svc.alertBelowPct !== null && (
+                      <span
+                        className="manual-alert-tag"
+                        title={`Notifies when remaining balance drops to ${svc.alertBelowPct}% or lower`}
+                      >
+                        <Bell size={9} />
+                        {svc.alertBelowPct}%
+                      </span>
                     )}
                   </div>
                   {!compactView && (
@@ -639,15 +666,39 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
               </div>
             </div>
 
-            <label className="field">
-              <span>Notes (Optional)</span>
-              <input
-                type="text"
-                placeholder="Billing note or reminder..."
-                value={form.notes}
-                onChange={(e) => setForm({ ...form, notes: e.target.value })}
-              />
-            </label>
+            <div className="form-grid">
+              <label className="field">
+                <span>Low-Balance Alert (%)</span>
+                <input
+                  type="number"
+                  min={0}
+                  max={95}
+                  placeholder="Off (blank or 0)"
+                  value={form.alertBelowPct ?? ""}
+                  onChange={(e) => {
+                    const raw = e.target.value.trim();
+                    const parsed = raw ? parseInt(raw, 10) : 0;
+                    setForm({
+                      ...form,
+                      alertBelowPct:
+                        !Number.isNaN(parsed) && parsed > 0
+                          ? Math.min(95, parsed)
+                          : null,
+                    });
+                  }}
+                />
+              </label>
+
+              <label className="field">
+                <span>Notes (Optional)</span>
+                <input
+                  type="text"
+                  placeholder="Billing note or reminder..."
+                  value={form.notes}
+                  onChange={(e) => setForm({ ...form, notes: e.target.value })}
+                />
+              </label>
+            </div>
 
             <div className="drawer-footer">
               <button

@@ -618,11 +618,25 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    #[ignore = "Requires local ~/.claude directory; run with cargo test -- --ignored"]
     async fn live_claude_provider_reads_local_telemetry() {
         let snap = fetch_claude(&AppSettings::default()).await;
         assert_eq!(snap.id, "claude");
         assert_eq!(snap.status, "ok");
         assert!(!snap.metrics.is_empty());
+    }
+
+    #[test]
+    fn active_claude_window_calculates_remaining() {
+        let future = Utc::now() + Duration::hours(3);
+        let win = ClaudeRateWindow {
+            used_percentage: Some(32.5),
+            resets_at: Some(serde_json::json!(future.timestamp())),
+        };
+        let bucket = build_claude_bucket("claude-5h", "5h", "5h", &win, Utc::now()).unwrap();
+        assert!(!bucket.expired);
+        assert!((bucket.remaining_fraction - 0.675).abs() < 0.001);
+        assert!(bucket.reset_time.is_some());
     }
 
     #[test]
