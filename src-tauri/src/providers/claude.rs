@@ -115,6 +115,7 @@ struct ParsedTurn {
 #[derive(Debug, Default)]
 struct CachedJsonlFile {
     modified: Option<SystemTime>,
+    last_file_len: u64,
     byte_offset: u64,
     turns_by_id: HashMap<String, ParsedTurn>,
 }
@@ -233,32 +234,34 @@ fn collect_recent_jsonl_files(
 }
 
 /// Parses a single JSONL line and inserts/deduplicates it into `turns_by_id`.
+/// Returns `true` if the line was complete valid JSON (or safely skippable), `false` if truncated.
 fn ingest_jsonl_line(
     line: &str,
     line_offset: u64,
     turns_by_id: &mut HashMap<String, ParsedTurn>,
-) {
-    if !line.contains("\"assistant\"") || !line.contains("\"usage\"") {
-        return;
+) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return true;
     }
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
-        return;
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+        return false;
     };
     if v.get("type").and_then(|t| t.as_str()) != Some("assistant") {
-        return;
+        return true;
     }
     let Some(ts_str) = v.get("timestamp").and_then(|t| t.as_str()) else {
-        return;
+        return true;
     };
     let Ok(ts_parsed) = DateTime::parse_from_rfc3339(ts_str) else {
-        return;
+        return true;
     };
     let ts = ts_parsed.with_timezone(&Utc);
     let Some(msg) = v.get("message") else {
-        return;
+        return true;
     };
     let Some(usage) = msg.get("usage") else {
-        return;
+        return true;
     };
 
     let inp = usage
@@ -310,6 +313,8 @@ fn ingest_jsonl_line(
             }
         })
         .or_insert(incoming);
+
+    true
 }
 
 fn parse_jsonl_from_offset(
@@ -333,12 +338,22 @@ fn parse_jsonl_from_offset(
         match reader.read_line(&mut line) {
             Ok(0) => break,
             Ok(bytes_read) => {
-                if !line.ends_with('\n') {
-                    break;
-                }
                 let line_start = pos;
-                pos += bytes_read as u64;
-                ingest_jsonl_line(&line, line_start, turns_by_id);
+                let has_newline = line.ends_with('\n');
+                if has_newline {
+                    pos += bytes_read as u64;
+                    if line.contains("\"assistant\"") && line.contains("\"usage\"") {
+                        let _ = ingest_jsonl_line(&line, line_start, turns_by_id);
+                    }
+                } else {
+                    // Final line without trailing newline: consume if valid complete JSON,
+                    // otherwise hold offset back until writer finishes flushing the line.
+                    if ingest_jsonl_line(&line, line_start, turns_by_id) {
+                        pos += bytes_read as u64;
+                    } else {
+                        break;
+                    }
+                }
             }
             Err(_) => break,
         }
@@ -401,7 +416,7 @@ fn scan_local_claude_activity() -> LocalActivityStats {
     for (path, modified, file_len) in files {
         let entry = cache.entry(path.clone()).or_default();
 
-        let needs_read = entry.modified != modified || file_len != entry.byte_offset;
+        let needs_read = entry.modified != modified || file_len != entry.last_file_len;
         if needs_read {
             if file_len < entry.byte_offset {
                 entry.byte_offset = 0;
@@ -410,6 +425,7 @@ fn scan_local_claude_activity() -> LocalActivityStats {
             let new_offset =
                 parse_jsonl_from_offset(&path, entry.byte_offset, &mut entry.turns_by_id);
             entry.byte_offset = new_offset;
+            entry.last_file_len = file_len;
             entry.modified = modified;
             entry.turns_by_id.retain(|_, t| t.ts >= cutoff_7d);
         }
@@ -723,6 +739,32 @@ mod tests {
         assert_eq!(map.len(), 2, "Streaming chunks with same message.id must deduplicate");
         assert_eq!(map.get("msg_123").unwrap().tokens, 685);
         assert_eq!(map.get("msg_456").unwrap().tokens, 70);
+    }
+
+    #[test]
+    fn parses_final_jsonl_line_without_trailing_newline_and_holds_truncated() {
+        let tmp = std::env::temp_dir().join(format!(
+            "ai-arsenal-claude-tail-{}.jsonl",
+            uuid::Uuid::new_v4()
+        ));
+        let ts = Utc::now().to_rfc3339();
+        let complete_no_nl = format!(
+            r#"{{"type":"assistant","timestamp":"{}","message":{{"id":"msg_tail","usage":{{"input_tokens":10,"output_tokens":5}}}}}}"#,
+            ts
+        );
+        fs::write(&tmp, &complete_no_nl).unwrap();
+        let mut map = HashMap::new();
+        let off1 = parse_jsonl_from_offset(&tmp, 0, &mut map);
+        assert_eq!(off1, complete_no_nl.len() as u64);
+        assert_eq!(map.len(), 1);
+
+        // Append a genuinely truncated line — offset should stay at off1
+        let truncated = "\n{\"type\":\"assistant\",\"timestamp\":";
+        fs::write(&tmp, format!("{}{}", complete_no_nl, truncated)).unwrap();
+        let off2 = parse_jsonl_from_offset(&tmp, off1, &mut map);
+        assert_eq!(off2, off1 + 1); // only the '\n' advanced
+        assert_eq!(map.len(), 1);
+        let _ = fs::remove_file(&tmp);
     }
 
     #[test]

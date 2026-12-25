@@ -516,8 +516,8 @@ async fn export_backup_json(app: AppHandle) -> Result<String, String> {
 #[tauri::command]
 async fn export_backup_to_downloads(app: AppHandle) -> Result<String, String> {
     let json = export_backup_json(app.clone()).await?;
-    let date_tag = chrono::Local::now().format("%Y-%m-%d");
-    let filename = format!("ai-arsenal-backup-{}.json", date_tag);
+    let stamp = chrono::Local::now().format("%Y-%m-%d-%H%M%S");
+    let filename = format!("ai-arsenal-backup-{}.json", stamp);
 
     let target_dir = app
         .path()
@@ -527,7 +527,12 @@ async fn export_backup_to_downloads(app: AppHandle) -> Result<String, String> {
     std::fs::create_dir_all(&target_dir).map_err(|e| e.to_string())?;
 
     let target_path = target_dir.join(filename);
-    std::fs::write(&target_path, json).map_err(|e| e.to_string())?;
+    let tmp_path = target_path.with_extension("json.tmp");
+    std::fs::write(&tmp_path, json).map_err(|e| e.to_string())?;
+    if let Err(e) = std::fs::rename(&tmp_path, &target_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e.to_string());
+    }
     Ok(target_path.display().to_string())
 }
 
@@ -535,7 +540,7 @@ async fn export_backup_to_downloads(app: AppHandle) -> Result<String, String> {
 async fn import_backup_json(app: AppHandle, json_text: String) -> Result<DashboardPayload, String> {
     let backup: BackupPayload = serde_json::from_str(&json_text)
         .map_err(|e| format!("Invalid AI Arsenal backup JSON: {}", e))?;
-    let (cleaned_settings, cleaned_services) = sanitize_backup_payload(backup)?;
+    let (mut cleaned_settings, cleaned_services) = sanitize_backup_payload(backup)?;
 
     let state = app.state::<AppState>();
     let prev_shortcut = {
@@ -544,11 +549,16 @@ async fn import_backup_json(app: AppHandle, json_text: String) -> Result<Dashboa
     };
 
     if cleaned_settings.global_shortcut != prev_shortcut {
-        let _ = swap_global_shortcut(
+        if swap_global_shortcut(
             &app,
             prev_shortcut.as_deref(),
             cleaned_settings.global_shortcut.as_deref(),
-        );
+        )
+        .is_err()
+        {
+            // Keep persisted shortcut aligned with the restored OS hotkey
+            cleaned_settings.global_shortcut = prev_shortcut;
+        }
     }
 
     let (providers_snapshot, should_repoll, summary_item) = {

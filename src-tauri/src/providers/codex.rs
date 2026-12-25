@@ -121,6 +121,13 @@ impl PersistentCodexConn {
     }
 }
 
+impl Drop for PersistentCodexConn {
+    fn drop(&mut self) {
+        self.reader_task.abort();
+        let _ = self.child.start_kill();
+    }
+}
+
 static CODEX_CONN: OnceLock<Mutex<Option<PersistentCodexConn>>> = OnceLock::new();
 
 fn codex_conn_lock() -> &'static Mutex<Option<PersistentCodexConn>> {
