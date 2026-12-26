@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="docs/assets/hero-banner.png" alt="AI Arsenal — Native Windows System Tray Monitor" width="100%" />
+<img src="docs/assets/hero-banner.png" alt="AI Arsenal — Native Windows & macOS System Tray / Menu Bar Monitor" width="100%" />
 
 <br />
 
@@ -10,10 +10,11 @@
 ![Rust](https://img.shields.io/badge/Rust-Native%20Backend-F74C00?style=flat-square&logo=rust&logoColor=white)
 ![React 19](https://img.shields.io/badge/React-19%20%2B%20TS-61DAFB?style=flat-square&logo=react&logoColor=black)
 ![Windows 11](https://img.shields.io/badge/Windows-10%20%2F%2011-0078D6?style=flat-square&logo=windows&logoColor=white)
+![macOS](https://img.shields.io/badge/macOS-12%2B%20Apple%20Silicon%20%2F%20Intel-000000?style=flat-square&logo=apple&logoColor=white)
 ![Binary Size](https://img.shields.io/badge/Binary-~11.4%20MB-10B981?style=flat-square)
 ![Audit](https://img.shields.io/badge/npm%20audit-0%20vulnerabilities-10B981?style=flat-square)
 
-**A razor-sharp, native Windows system tray HUD for monitoring your live AI quotas — Antigravity, OpenAI Codex, Claude Code, and every custom AI credit pool in your stack.**
+**A razor-sharp, native Windows & macOS system tray / menu bar HUD for monitoring your live AI quotas — Antigravity, OpenAI Codex, Claude Code, and every custom AI credit pool in your stack.**
 
 [Live Demo](#-live-motion-preview) · [UI Showcase](#-ui-showcase) · [Features](#-key-features) · [Architecture](#-architecture) · [Quick Start](#-quick-start) · [Extending](#-add-your-own-live-provider)
 
@@ -79,7 +80,7 @@
 
 | Provider | Data Source | What It Tracks | Refresh Strategy |
 | :--- | :--- | :--- | :--- |
-| **Google Antigravity** | Official `agy usage --json` CLI (`CREATE_NO_WINDOW`) | **Gemini Models** (5h & weekly) + **Partner Models via Antigravity** (5h & weekly), exact reset countdowns, burn rate & sparklines | Concurrent background poll (configurable 30s–10m) |
+| **Google Antigravity** | Official `agy usage --json` CLI (auto-discovered on macOS & Windows) | **Gemini Models** (5h & weekly) + **Partner Models via Antigravity** (5h & weekly), exact reset countdowns, burn rate & sparklines | Concurrent background poll (configurable 30s–10m) |
 | **OpenAI Codex** | Persistent official `codex app-server --stdio` JSON-RPC (`account/rateLimits/read`) | ChatGPT plan tier, **5-hour** & **weekly** remaining %, reset countdowns, credits & access status | Persistent background stdout reader (`<50ms` reads, clean `Drop` shutdown) |
 | **Claude Code** | Incremental `~/.claude/projects/**/*.jsonl` scanner + non-invasive `statusline-toolkit` plugin | Deduplicated **5h & 7d** tokens/turns, **7-Day Activity Bars**, active model, context %, session cost, and exact **Anthropic 5h & 7d %** quota | Incremental byte-offset cache + `<1s` fast-path file watcher |
 
@@ -91,13 +92,14 @@ Track **Cursor Pro**, **OpenRouter Credits**, **Midjourney GPU Minutes**, **Deep
 - **Multiple Input Modes**: Drag, click + scroll wheel, keyboard arrows (`Home`/`End`/`Shift+Arrow`), quick `-10% / - / + / +10%` chips, click-to-type exact value, and instant **Refill/Reset** with shimmer feedback.
 - **Per-Service Low-Balance Alerts**: Optional custom notification threshold per manual service + Compact/Expanded view toggle and persisted reordering.
 
-### 3. Native Windows 10/11 Tray Craft
-- **Dynamic 64×64 High-DPI Tray Icon**: Pure Rust anti-aliased RGBA radial ring with bold `5×7` scaled percentage digits — emerald (`≥50%`), amber (`20–49%`), crimson (`<20%`).
-- **Windows 11 Hardware Rounded Corners**: Applies native `DwmSetWindowAttribute` (`DWMWCP_ROUND`) with smart top/bottom taskbar & multi-monitor negative-coordinate positioning.
-- **Zero Background CPU Waste**: Visibility-aware isolated 1-second clock (`useSyncExternalStore`) pauses completely when hidden in the tray.
-- **Global Hotkey & Quick Dismiss**: Press `Ctrl+Shift+A` (customizable in Settings) from any app to toggle AI Arsenal; press `Esc` to dismiss drawers or minimize back to the tray.
-- **Low-Quota Desktop Notifications**: Native Windows notifications with configurable warning/critical thresholds, hysteresis, and automatic reset after quota refresh.
-- **Start with Windows & Backups**: Bidirectional tray/Settings auto-start toggle, plus timestamped atomic **Save Backup** (to Downloads), **Copy JSON**, and validated **Import JSON** restore.
+### 3. Native Windows 10/11 & macOS Menu Bar Craft
+- **Dynamic 64×64 High-DPI Tray / Menu Bar Icon**: Pure Rust anti-aliased RGBA radial ring with bold `5×7` scaled percentage digits — emerald (`≥50%`), amber (`20–49%`), crimson (`<20%`), scaled crisply on Retina and high-DPI displays.
+- **Native Rounded Flyout & Multi-Space Positioning**: Hardware-accelerated Windows 11 `DwmSetWindowAttribute` (`DWMWCP_ROUND`) on Windows, and Dock-hidden `ActivationPolicy::Accessory` rounded popover anchored below the menu bar (visible across all Spaces) on macOS.
+- **Native Audio Alerts**: Zero-dependency synthesized chime/ping/radar PCM16 audio + OS system sounds via `winmm` on Windows and `afplay` on macOS.
+- **Zero Background CPU Waste**: Visibility-aware isolated 1-second clock (`useSyncExternalStore`) pauses completely when hidden.
+- **Global Hotkey & Quick Dismiss**: Press `Ctrl+Shift+A` (`⌃⇧A` on macOS, customizable in Settings) from any app to toggle AI Arsenal; press `Esc` to dismiss drawers or hide back to the tray / menu bar.
+- **Low-Quota Desktop Notifications**: Native Windows & macOS notifications with configurable warning/critical thresholds, hysteresis, and automatic reset after quota refresh.
+- **Start at Login & Backups**: Bidirectional auto-start toggle (Windows Registry / macOS `LaunchAgent`), plus timestamped atomic **Save Backup** (to Downloads), **Copy JSON**, and validated **Import JSON** restore.
 
 ---
 
@@ -114,8 +116,8 @@ flowchart LR
     subgraph Rust["Rust Native Core (src-tauri)"]
         PROV["UsageProvider Trait<br/>(Concurrent Poller + Fast-Path)"]
         STORE["Atomic Storage &amp; History<br/>(7d Burn-Rate + Sparklines)"]
-        TRAY["64×64 RGBA Tray Renderer<br/>+ Tray Menu + DWM Corners"]
-        ALERT["Threshold Alerts<br/>+ Global Hotkey"]
+        TRAY["64×64 RGBA Tray Renderer<br/>+ Menu Bar / Win11 Corners"]
+        ALERT["Threshold &amp; Reset Alerts<br/>+ Audio Engine &amp; Hotkey"]
     end
 
     subgraph UI["React 19 + TypeScript Flyout"]
@@ -140,8 +142,8 @@ flowchart LR
 
 | Action | Shortcut / Interaction |
 | :--- | :--- |
-| Toggle AI Arsenal from anywhere | `Ctrl + Shift + A` *(customizable in Settings)* |
-| Close drawer or minimize to tray | `Esc` |
+| Toggle AI Arsenal from anywhere | `Ctrl + Shift + A` (`⌃⇧A` on macOS, customizable in Settings) |
+| Close drawer or hide to tray / menu bar | `Esc` |
 | Pin flyout open (disable auto-hide on blur) | Click **Pin** icon in top bar |
 | Focus a single provider | Click its radial ring in the **Arsenal Pulse** strip |
 | Free-precision slidebar drag (bypass 25% snaps) | Hold `Shift` while dragging |
@@ -154,8 +156,8 @@ flowchart LR
 ## 🚀 Quick Start
 
 ### Prerequisites
-- **Windows 10 / 11** (WebView2 runtime — built into Windows 11)
-- **Node.js 20+** and **Rust / Cargo** (MSVC toolchain)
+- **macOS 12+** (Apple Silicon or Intel, Xcode Command Line Tools) **or** **Windows 10 / 11** (WebView2 runtime)
+- **Node.js 20+** and **Rust / Cargo**
 - Optional live providers (AI Arsenal works with any subset you have installed):
   - **Antigravity CLI**: `agy login` (verify with `agy usage --json`)
   - **OpenAI Codex CLI**: `codex login`
@@ -172,10 +174,15 @@ npm install
 # 2. Run in hot-reload development mode
 npm run tauri:dev
 
-# 3. Build standalone Windows executable (~11.4 MB)
-npx tauri build --no-bundle
+# 3a. Build native macOS .app bundle (Apple Silicon / Intel)
+npx tauri build --bundles app
+open "src-tauri/target/release/bundle/macos/AI Arsenal.app"
 
-# 4. Launch the compiled tray app (Git Bash / MSYS2)
+# Optional: install to /Applications on macOS
+cp -R "src-tauri/target/release/bundle/macos/AI Arsenal.app" /Applications/
+
+# 3b. Build standalone Windows executable (~11.4 MB)
+npx tauri build --no-bundle
 ./src-tauri/target/release/ai-arsenal.exe &
 ```
 
@@ -219,13 +226,13 @@ To add a new live AI monitor:
 ## 📁 Project Structure
 
 ```text
-arsenal/
-├── .github/workflows/ci.yml        # Automated Windows CI (Vitest + Rust + Tauri build)
+ai-arsenal/
+├── .github/workflows/ci.yml        # Automated Windows & macOS CI (Vitest + Rust + Tauri)
 ├── docs/assets/                    # Hero banner, UI screenshots & interactive motion GIF
 ├── scripts/
-│   ├── generate-icons.mjs          # Generates PNG & ICO tray/app icon assets
+│   ├── generate-icons.mjs          # Generates PNG, ICO & ICNS app icon assets
 │   └── capture-showcase.mjs        # Reproducible 2x screenshot & motion GIF capture
-├── src/                            # React 19 + TypeScript tray flyout
+├── src/                            # React 19 + TypeScript tray / menu bar flyout
 │   ├── components/
 │   │   ├── ArsenalSlidebar.tsx     # 24-cell glowing Plasma Slidebar
 │   │   ├── ClockText.tsx           # Visibility-aware isolated countdown clock
@@ -233,20 +240,25 @@ arsenal/
 │   │   ├── ManualServicesTab.tsx   # Custom AI tracker with presets, alerts & reorder
 │   │   ├── SettingsTab.tsx         # Themes, hotkeys, alerts, bridge & JSON backups
 │   │   └── Sparkline.tsx           # Memoized SVG area sparkline
-│   ├── utils/format.ts             # Formatters + Vitest suite (format.test.ts)
+│   ├── utils/
+│   │   ├── format.ts               # Formatters + Vitest suite (format.test.ts)
+│   │   └── platform.ts             # macOS / Windows runtime platform helpers
 │   ├── api.ts                      # Typed Tauri IPC bridge (+ browser demo preview)
 │   └── styles.css                  # Obsidian, Midnight & Light semantic theme tokens
 └── src-tauri/                      # Rust native backend (Tauri v2)
+    ├── tauri.conf.json             # Base Tauri v2 configuration (Windows & macOS)
+    ├── tauri.macos.conf.json       # macOS transparent rounded flyout window overrides
     └── src/
         ├── providers/
-        │   ├── mod.rs              # Extensible UsageProvider trait
+        │   ├── mod.rs              # UsageProvider trait & cross-platform CLI discovery
         │   ├── antigravity.rs      # Official `agy usage --json` monitor
         │   ├── codex.rs            # Persistent `codex app-server` JSON-RPC client
         │   └── claude.rs           # Incremental JSONL dedup + statusline bridge
-        ├── monitor.rs              # Single-flight poller, fast-path watcher & alerts
+        ├── monitor.rs              # Single-flight poller, reset reminders & fast-path watcher
+        ├── sound.rs                # Zero-dependency PCM16 synth (winmm / macOS afplay)
         ├── storage.rs              # Atomic JSON persistence & burn-rate engine
         ├── tray_icon.rs            # 64×64 high-DPI dynamic RGBA radial icon renderer
-        └── lib.rs                  # Tray menu, Win11 DWM corners, hotkey & IPC commands
+        └── lib.rs                  # Tray/menu bar, macOS Accessory policy, Win11 DWM & IPC
 ```
 
 ---

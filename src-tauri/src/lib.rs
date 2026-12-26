@@ -125,7 +125,8 @@ fn position_flyout_window(window: &WebviewWindow, tray_rect: Option<Rect>) {
     if let Some(monitor) = monitor {
         let work_area = monitor.work_area();
         let scale = monitor.scale_factor();
-        let margin = (10.0 * scale).round() as i32;
+        let margin_pt = if cfg!(target_os = "macos") { 6.0 } else { 10.0 };
+        let margin = (margin_pt * scale).round() as i32;
 
         let min_x = work_area.position.x + margin;
         let max_x =
@@ -140,10 +141,10 @@ fn position_flyout_window(window: &WebviewWindow, tray_rect: Option<Rect>) {
 
         let x = desired_x.clamp(min_x.min(max_x), max_x.max(min_x));
 
-        // Detect top-docked taskbar vs bottom-docked taskbar
+        // Detect top-docked taskbar / macOS menu bar vs bottom-docked taskbar
         let is_top_taskbar = anchor_point
             .map(|(_, ay)| ay < work_area.position.y + (work_area.size.height as i32) / 2)
-            .unwrap_or(false);
+            .unwrap_or(cfg!(target_os = "macos"));
 
         let y = if is_top_taskbar {
             min_y.min(max_y.max(min_y))
@@ -155,9 +156,17 @@ fn position_flyout_window(window: &WebviewWindow, tray_rect: Option<Rect>) {
     }
 }
 
+fn resolve_tray_rect(app: &AppHandle, tray_rect: Option<Rect>) -> Option<Rect> {
+    tray_rect.or_else(|| {
+        app.tray_by_id(TRAY_ID)
+            .and_then(|tray| tray.rect().ok().flatten())
+    })
+}
+
 fn show_flyout(app: &AppHandle, tray_rect: Option<Rect>) {
     if let Some(window) = app.get_webview_window("main") {
-        position_flyout_window(&window, tray_rect);
+        let resolved_rect = resolve_tray_rect(app, tray_rect);
+        position_flyout_window(&window, resolved_rect);
         let _ = window.show();
         let _ = window.unminimize();
         let _ = window.set_focus();
@@ -728,6 +737,12 @@ pub fn run() {
         ))
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .setup(|app| {
+            #[cfg(target_os = "macos")]
+            {
+                // Run as a pure menu bar utility without cluttering the macOS Dock
+                app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+            }
+
             let app_data_dir = app
                 .path()
                 .app_data_dir()
@@ -811,10 +826,15 @@ pub fn run() {
                 initial_reset_reminders_on,
                 None::<&str>,
             )?;
+            let autostart_label = if cfg!(target_os = "windows") {
+                "Start with Windows"
+            } else {
+                "Start at Login"
+            };
             let autostart_item = CheckMenuItem::with_id(
                 app,
                 MENU_AUTOSTART,
-                "Start with Windows",
+                autostart_label,
                 true,
                 autostart_checked,
                 None::<&str>,
@@ -1012,10 +1032,19 @@ pub fn run() {
             if let Some(window) = app.get_webview_window("main") {
                 apply_windows11_rounded_corners(&window);
 
+                #[cfg(target_os = "macos")]
+                {
+                    let _ = window.set_visible_on_all_workspaces(true);
+                }
+
                 let win_handle = window.clone();
                 let app_handle = app.handle().clone();
-                window.on_window_event(move |event| {
-                    if let WindowEvent::Focused(false) = event {
+                window.on_window_event(move |event| match event {
+                    WindowEvent::CloseRequested { api, .. } => {
+                        api.prevent_close();
+                        let _ = win_handle.hide();
+                    }
+                    WindowEvent::Focused(false) => {
                         let app_clone = app_handle.clone();
                         let win_clone = win_handle.clone();
                         tauri::async_runtime::spawn(async move {
@@ -1034,6 +1063,7 @@ pub fn run() {
                             }
                         });
                     }
+                    _ => {}
                 });
             }
 
@@ -1071,10 +1101,18 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building AI Arsenal");
 
-    app.run(|_app_handle, event| {
-        if let RunEvent::Exit = event {
+    app.run(|app_handle, event| match event {
+        RunEvent::Exit => {
             shutdown_codex_client_sync();
         }
+        #[cfg(target_os = "macos")]
+        RunEvent::Reopen {
+            has_visible_windows: false,
+            ..
+        } => {
+            show_flyout(app_handle, None);
+        }
+        _ => {}
     });
 }
 

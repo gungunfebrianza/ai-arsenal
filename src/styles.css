@@ -35,6 +35,11 @@
   --font-mono: "Cascadia Mono", "JetBrains Mono", Consolas, monospace;
 }
 
+:root.is-macos {
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif;
+  --font-mono: "SF Mono", "JetBrains Mono", ui-monospace, Menlo, monospace;
+}
+
 :root[data-theme="midnight"] {
   --bg-base: #070b1a;
   --bg-shell-grad: linear-gradient(180deg, #0f1733 0%, #090f24 48%, #060916 100%);
@@ -120,6 +125,23 @@ body,
   }
 }
 
+@keyframes flyoutRevealMac {
+  from {
+    opacity: 0.25;
+    transform: translateY(-6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+html.is-macos,
+html.is-macos body,
+html.is-macos #root {
+  background: transparent;
+}
+
 .app-shell {
   position: relative;
   display: flex;
@@ -131,8 +153,16 @@ body,
   overflow: hidden;
 }
 
+html.is-macos .app-shell {
+  border-radius: 12px;
+}
+
 .app-shell.is-revealing {
   animation: flyoutReveal 0.15s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+html.is-macos .app-shell.is-revealing {
+  animation: flyoutRevealMac 0.15s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .error-toast {

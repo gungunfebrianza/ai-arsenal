@@ -8,7 +8,7 @@ use serde::Deserialize;
 use tokio::process::Command;
 
 use crate::models::{AppSettings, ProviderSnapshot, QuotaBucket, QuotaGroup};
-use crate::providers::UsageProvider;
+use crate::providers::{configure_cli_command, resolve_cli_binary, user_home_dir, UsageProvider};
 
 pub struct AntigravityProvider;
 
@@ -48,36 +48,45 @@ struct AgyUsageBucket {
 }
 
 fn resolve_agy_binary(settings: &AppSettings) -> PathBuf {
-    if let Some(ref custom) = settings.agy_path_override {
-        let trimmed = custom.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed);
+    let mut candidates = Vec::new();
+
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+            candidates.push(
+                PathBuf::from(&local_app_data)
+                    .join("agy")
+                    .join("bin")
+                    .join("agy.exe"),
+            );
+        }
+        if let Ok(user_profile) = std::env::var("USERPROFILE") {
+            candidates.push(
+                PathBuf::from(&user_profile)
+                    .join(".gemini")
+                    .join("antigravity-cli")
+                    .join("bin")
+                    .join("agy.exe"),
+            );
         }
     }
 
-    // Standard Windows install locations
-    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
-        let candidate = PathBuf::from(&local_app_data)
-            .join("agy")
-            .join("bin")
-            .join("agy.exe");
-        if candidate.exists() {
-            return candidate;
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Some(home) = user_home_dir() {
+            candidates.push(
+                home.join(".gemini")
+                    .join("antigravity-cli")
+                    .join("bin")
+                    .join("agy"),
+            );
+            candidates.push(home.join(".local").join("bin").join("agy"));
         }
+        candidates.push(PathBuf::from("/opt/homebrew/bin/agy"));
+        candidates.push(PathBuf::from("/usr/local/bin/agy"));
     }
 
-    if let Ok(user_profile) = std::env::var("USERPROFILE") {
-        let candidate = PathBuf::from(&user_profile)
-            .join(".gemini")
-            .join("antigravity-cli")
-            .join("bin")
-            .join("agy.exe");
-        if candidate.exists() {
-            return candidate;
-        }
-    }
-
-    PathBuf::from("agy")
+    resolve_cli_binary(settings.agy_path_override.as_deref(), "agy", &candidates)
 }
 
 fn slugify(input: &str) -> String {
@@ -150,13 +159,7 @@ async fn fetch_antigravity(settings: &AppSettings) -> ProviderSnapshot {
     let mut cmd = Command::new(&binary);
     cmd.args(["usage", "--json"]);
     cmd.kill_on_drop(true);
-
-    #[cfg(target_os = "windows")]
-    {
-        // CREATE_NO_WINDOW prevents console window flashing when polling in background
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
+    configure_cli_command(&mut cmd);
 
     let output_result = tokio::time::timeout(Duration::from_secs(15), cmd.output()).await;
 

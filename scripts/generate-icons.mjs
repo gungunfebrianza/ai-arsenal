@@ -127,13 +127,31 @@ function encodeICO(entries) {
   return Buffer.concat([header, dir, ...entries.map((e) => e.png)]);
 }
 
+function encodeICNS(entries) {
+  const chunks = entries.map(({ type, png }) => {
+    const header = Buffer.alloc(8);
+    header.write(type, 0, 4, "ascii");
+    header.writeUInt32BE(8 + png.length, 4);
+    return Buffer.concat([header, png]);
+  });
+  const totalLen = 8 + chunks.reduce((sum, c) => sum + c.length, 0);
+  const fileHeader = Buffer.alloc(8);
+  fileHeader.write("icns", 0, 4, "ascii");
+  fileHeader.writeUInt32BE(totalLen, 4);
+  return Buffer.concat([fileHeader, ...chunks]);
+}
+
 const png32 = encodePNG(32, 32, renderIcon(32));
+const png64 = encodePNG(64, 64, renderIcon(64));
 const png128 = encodePNG(128, 128, renderIcon(128));
 const png256 = encodePNG(256, 256, renderIcon(256));
+const png512 = encodePNG(512, 512, renderIcon(512));
+const png1024 = encodePNG(1024, 1024, renderIcon(1024));
 
 fs.writeFileSync(path.join(outDir, "32x32.png"), png32);
 fs.writeFileSync(path.join(outDir, "128x128.png"), png128);
-fs.writeFileSync(path.join(outDir, "icon.png"), png256);
+fs.writeFileSync(path.join(outDir, "128x128@2x.png"), png256);
+fs.writeFileSync(path.join(outDir, "icon.png"), png512);
 fs.writeFileSync(
   path.join(outDir, "icon.ico"),
   encodeICO([
@@ -141,4 +159,18 @@ fs.writeFileSync(
     { size: 256, png: png256 },
   ]),
 );
-console.log("Generated icons in", outDir);
+fs.writeFileSync(
+  path.join(outDir, "icon.icns"),
+  encodeICNS([
+    { type: "icp4", png: png32 },
+    { type: "ic11", png: png64 },
+    { type: "ic07", png: png128 },
+    { type: "ic12", png: png128 },
+    { type: "ic08", png: png256 },
+    { type: "ic13", png: png256 },
+    { type: "ic09", png: png512 },
+    { type: "ic14", png: png512 },
+    { type: "ic10", png: png1024 },
+  ]),
+);
+console.log("Generated icons (PNG, ICO, ICNS) in", outDir);

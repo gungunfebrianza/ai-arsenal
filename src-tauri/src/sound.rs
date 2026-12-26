@@ -421,7 +421,76 @@ mod platform {
     }
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
+mod platform {
+    use std::path::Path;
+    use std::process::{Child, Command, Stdio};
+    use std::sync::{Mutex, OnceLock};
+
+    static ACTIVE_PLAYER: OnceLock<Mutex<Option<Child>>> = OnceLock::new();
+
+    fn player_slot() -> &'static Mutex<Option<Child>> {
+        ACTIVE_PLAYER.get_or_init(|| Mutex::new(None))
+    }
+
+    fn spawn_afplay(path: &Path) {
+        if !path.exists() {
+            return;
+        }
+        if let Ok(child) = Command::new("/usr/bin/afplay")
+            .arg(path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            let mut slot = player_slot().lock().unwrap_or_else(|e| e.into_inner());
+            *slot = Some(child);
+        }
+    }
+
+    pub fn play_wav_async(wav: &[u8]) {
+        if wav.is_empty() {
+            return;
+        }
+        let wav_path = std::env::temp_dir().join("ai-arsenal-notification.wav");
+        if std::fs::write(&wav_path, wav).is_ok() {
+            spawn_afplay(&wav_path);
+        }
+    }
+
+    pub fn play_system_alias_async(alias: &str) {
+        let candidates: &[&str] = match alias {
+            "SystemExclamation" => &[
+                "/System/Library/Sounds/Sosumi.aiff",
+                "/System/Library/Sounds/Funk.aiff",
+                "/System/Library/Sounds/Ping.aiff",
+            ],
+            _ => &[
+                "/System/Library/Sounds/Glass.aiff",
+                "/System/Library/Sounds/Pop.aiff",
+                "/System/Library/Sounds/Ping.aiff",
+            ],
+        };
+        for candidate in candidates {
+            let p = Path::new(candidate);
+            if p.exists() {
+                spawn_afplay(p);
+                return;
+            }
+        }
+    }
+
+    pub fn stop_sound() {
+        let mut slot = player_slot().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(mut child) = slot.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
 mod platform {
     pub fn play_wav_async(_wav: &[u8]) {}
     pub fn play_system_alias_async(_alias: &str) {}

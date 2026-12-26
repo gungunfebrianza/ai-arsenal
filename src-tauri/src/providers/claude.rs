@@ -13,7 +13,7 @@ use serde::Deserialize;
 use crate::models::{
     AppSettings, DailyActivityPoint, ProviderMetric, ProviderSnapshot, QuotaBucket, QuotaGroup,
 };
-use crate::providers::UsageProvider;
+use crate::providers::{user_home_dir, UsageProvider};
 
 pub struct ClaudeProvider;
 
@@ -127,10 +127,7 @@ fn jsonl_cache() -> &'static StdMutex<HashMap<PathBuf, CachedJsonlFile>> {
 }
 
 fn claude_home() -> Option<PathBuf> {
-    std::env::var("USERPROFILE")
-        .or_else(|_| std::env::var("HOME"))
-        .ok()
-        .map(|h| PathBuf::from(h).join(".claude"))
+    user_home_dir().map(|h| h.join(".claude"))
 }
 
 pub fn bridge_plugin_path() -> Option<PathBuf> {

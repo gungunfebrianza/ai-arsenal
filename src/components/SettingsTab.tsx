@@ -15,6 +15,7 @@ import {
   Volume2,
 } from "lucide-react";
 import type { AppSettings, NotificationSoundStyle, ThemeMode } from "../types";
+import { isMacOS } from "../utils/platform";
 import { ArsenalSlidebar } from "./ArsenalSlidebar";
 
 interface SettingsTabProps {
@@ -38,10 +39,17 @@ interface SettingsTabProps {
   onQuit: () => Promise<void>;
 }
 
-const SHORTCUTS: { label: string; value: string | null }[] = [
+const WINDOWS_SHORTCUTS: { label: string; value: string | null }[] = [
   { label: "Ctrl+Shift+A", value: "Ctrl+Shift+A" },
   { label: "Alt+Shift+A", value: "Alt+Shift+A" },
   { label: "Ctrl+Alt+A", value: "Ctrl+Alt+A" },
+  { label: "Off", value: null },
+];
+
+const MAC_SHORTCUTS: { label: string; value: string | null }[] = [
+  { label: "⌃⇧A", value: "Ctrl+Shift+A" },
+  { label: "⌥⇧A", value: "Alt+Shift+A" },
+  { label: "⌃⌥A", value: "Ctrl+Alt+A" },
   { label: "Off", value: null },
 ];
 
@@ -78,6 +86,8 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
   onQuit,
 }) => {
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const isMac = isMacOS();
+  const shortcuts = isMac ? MAC_SHORTCUTS : WINDOWS_SHORTCUTS;
   const [agyPathDraft, setAgyPathDraft] = useState(
     settings.agyPathOverride ?? "",
   );
@@ -141,13 +151,17 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
       <section className="settings-card">
         <div className="settings-card-head">
           <Sliders size={13} />
-          <h3>Tray & Behavior</h3>
+          <h3>{isMac ? "Menu Bar & Behavior" : "Tray & Behavior"}</h3>
         </div>
 
         <div className="setting-row">
           <div>
-            <strong>Start with Windows</strong>
-            <span>Launch minimized in system tray on sign-in</span>
+            <strong>{isMac ? "Start at Login" : "Start with Windows"}</strong>
+            <span>
+              {isMac
+                ? "Launch hidden in menu bar on sign-in"
+                : "Launch minimized in system tray on sign-in"}
+            </span>
           </div>
           <button
             type="button"
@@ -181,7 +195,9 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
 
         <div className="setting-row is-stacked">
           <div className="setting-label-row">
-            <strong>Tray Icon Badge Metric</strong>
+            <strong>
+              {isMac ? "Menu Bar Icon Metric" : "Tray Icon Badge Metric"}
+            </strong>
           </div>
           <select
             className="settings-select"
@@ -238,7 +254,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
             </strong>
           </div>
           <div className="segmented-pills is-four">
-            {SHORTCUTS.map((opt) => (
+            {shortcuts.map((opt) => (
               <button
                 key={opt.label}
                 type="button"
@@ -247,7 +263,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                   await patch({ globalShortcut: opt.value });
                   flash(
                     opt.value
-                      ? `Hotkey set to ${opt.value}`
+                      ? `Hotkey set to ${opt.label}`
                       : "Global hotkey disabled",
                   );
                 }}
@@ -300,8 +316,12 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
 
         <div className="setting-row">
           <div>
-            <strong>Enable Windows Notifications</strong>
-            <span>Desktop tray alerts for low quota &amp; reset reminders</span>
+            <strong>
+              {isMac
+                ? "Enable macOS Notifications"
+                : "Enable Windows Notifications"}
+            </strong>
+            <span>Desktop alerts for low quota &amp; reset reminders</span>
           </div>
           <button
             type="button"
@@ -568,13 +588,21 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
 
         <div className="setting-row is-stacked">
           <div className="setting-label-row">
-            <strong>Custom `agy.exe` Path (Optional)</strong>
+            <strong>
+              {isMac
+                ? "Custom `agy` Path (Optional)"
+                : "Custom `agy.exe` Path (Optional)"}
+            </strong>
           </div>
           <div className="path-input-row">
             <input
               type="text"
               className="settings-input"
-              placeholder="Auto-detected from PATH / LocalAppData"
+              placeholder={
+                isMac
+                  ? "Auto-detected (~/.local/bin, Homebrew, PATH)"
+                  : "Auto-detected from PATH / LocalAppData"
+              }
               value={agyPathDraft}
               onChange={(e) => setAgyPathDraft(e.target.value)}
             />
@@ -595,13 +623,21 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
 
         <div className="setting-row is-stacked">
           <div className="setting-label-row">
-            <strong>Custom `codex.exe` Path (Optional)</strong>
+            <strong>
+              {isMac
+                ? "Custom `codex` Path (Optional)"
+                : "Custom `codex.exe` Path (Optional)"}
+            </strong>
           </div>
           <div className="path-input-row">
             <input
               type="text"
               className="settings-input"
-              placeholder="Auto-detected from PATH / LocalAppData"
+              placeholder={
+                isMac
+                  ? "Auto-detected (~/.local/bin, Homebrew, PATH)"
+                  : "Auto-detected from PATH / LocalAppData"
+              }
               value={codexPathDraft}
               onChange={(e) => setCodexPathDraft(e.target.value)}
             />

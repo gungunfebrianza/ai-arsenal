@@ -15,7 +15,7 @@ use tokio::sync::{oneshot, Mutex};
 use tokio::task::JoinHandle;
 
 use crate::models::{AppSettings, ProviderMetric, ProviderSnapshot, QuotaBucket, QuotaGroup};
-use crate::providers::UsageProvider;
+use crate::providers::{configure_cli_command, resolve_cli_binary, user_home_dir, UsageProvider};
 
 pub struct CodexProvider;
 
@@ -156,36 +156,56 @@ pub fn shutdown_codex_client_sync() {
 }
 
 fn resolve_codex_binary(settings: &AppSettings) -> PathBuf {
-    if let Some(ref custom) = settings.codex_path_override {
-        let trimmed = custom.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed);
+    let mut candidates = Vec::new();
+
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+            candidates.push(
+                PathBuf::from(&local_app_data)
+                    .join("Programs")
+                    .join("OpenAI")
+                    .join("Codex")
+                    .join("bin")
+                    .join("codex.exe"),
+            );
+        }
+        if let Ok(user_profile) = std::env::var("USERPROFILE") {
+            candidates.push(
+                PathBuf::from(&user_profile)
+                    .join(".local")
+                    .join("bin")
+                    .join("codex.exe"),
+            );
         }
     }
 
-    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
-        let candidate = PathBuf::from(&local_app_data)
-            .join("Programs")
-            .join("OpenAI")
-            .join("Codex")
-            .join("bin")
-            .join("codex.exe");
-        if candidate.exists() {
-            return candidate;
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Some(home) = user_home_dir() {
+            candidates.push(home.join(".local").join("bin").join("codex"));
+            candidates.push(
+                home.join(".codex")
+                    .join("packages")
+                    .join("standalone")
+                    .join("current")
+                    .join("bin")
+                    .join("codex"),
+            );
+            candidates.push(home.join(".npm-global").join("bin").join("codex"));
+            candidates.push(home.join(".bun").join("bin").join("codex"));
         }
+        candidates.push(PathBuf::from("/opt/homebrew/bin/codex"));
+        candidates.push(PathBuf::from("/usr/local/bin/codex"));
+        #[cfg(target_os = "macos")]
+        candidates.push(PathBuf::from("/Applications/Codex.app/Contents/Resources/codex"));
     }
 
-    if let Ok(user_profile) = std::env::var("USERPROFILE") {
-        let candidate = PathBuf::from(&user_profile)
-            .join(".local")
-            .join("bin")
-            .join("codex.exe");
-        if candidate.exists() {
-            return candidate;
-        }
-    }
-
-    PathBuf::from("codex")
+    resolve_cli_binary(
+        settings.codex_path_override.as_deref(),
+        "codex",
+        &candidates,
+    )
 }
 
 async fn connect_codex(binary: &PathBuf) -> Result<PersistentCodexConn, String> {
@@ -195,12 +215,7 @@ async fn connect_codex(binary: &PathBuf) -> Result<PersistentCodexConn, String> 
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
-
-    #[cfg(target_os = "windows")]
-    {
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
+    configure_cli_command(&mut cmd);
 
     let mut child = cmd.spawn().map_err(|e| {
         format!(

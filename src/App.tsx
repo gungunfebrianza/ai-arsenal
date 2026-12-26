@@ -41,6 +41,7 @@ import { RelativeTimeText } from "./components/ClockText";
 import { LiveProvidersTab } from "./components/LiveProvidersTab";
 import { ManualServicesTab } from "./components/ManualServicesTab";
 import { SettingsTab } from "./components/SettingsTab";
+import { isMacOS } from "./utils/platform";
 
 type ActiveTab = "live" | "manual" | "settings";
 
@@ -88,6 +89,11 @@ export const App: React.FC = () => {
   const [errorToast, setErrorToast] = useState<string | null>(null);
   const [successToast, setSuccessToast] = useState<string | null>(null);
   const shellRef = useRef<HTMLDivElement>(null);
+  const isMac = isMacOS();
+
+  useEffect(() => {
+    document.documentElement.classList.toggle("is-macos", isMac);
+  }, [isMac]);
 
   const reportError = useCallback((err: unknown) => {
     setSuccessToast(null);
@@ -358,7 +364,11 @@ export const App: React.FC = () => {
             type="button"
             className="chrome-btn"
             onClick={() => hideWindow()}
-            title="Minimize to system tray (Esc)"
+            title={
+              isMac
+                ? "Hide to menu bar (Esc)"
+                : "Minimize to system tray (Esc)"
+            }
           >
             <Minus size={14} />
           </button>
