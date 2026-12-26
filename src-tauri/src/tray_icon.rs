@@ -79,8 +79,13 @@ fn blend_rgb(a: [u8; 3], b: [u8; 3], t: f32) -> [u8; 3] {
 }
 
 /// Renders a 64x64 anti-aliased RGBA system tray icon with a color-coded radial
-/// quota ring and crisp scaled percentage digits in the center.
-pub fn render_quota_tray_icon(fraction: Option<f64>, is_error: bool) -> Image<'static> {
+/// quota ring, crisp scaled percentage digits in the center, and an optional
+/// glowing top-right indicator dot when unused quota is expiring within 24 hours.
+pub fn render_quota_tray_icon(
+    fraction: Option<f64>,
+    is_error: bool,
+    has_reset_alert: bool,
+) -> Image<'static> {
     let size = ICON_SIZE as usize;
     let mut buf = vec![0u8; size * size * 4];
 
@@ -171,6 +176,52 @@ pub fn render_quota_tray_icon(fraction: Option<f64>, is_error: bool) -> Image<'s
     } else {
         draw_char_scaled(&mut buf, '-', 17, 22, 3, [148, 163, 184, 255]);
         draw_char_scaled(&mut buf, '-', 33, 22, 3, [148, 163, 184, 255]);
+    }
+
+    if has_reset_alert {
+        // Crisp anti-aliased amber/gold notification badge in the top-right corner
+        let dot_cx = 51.0_f32;
+        let dot_cy = 13.0_f32;
+        let halo_r = 10.2_f32;
+        let dot_r = 7.2_f32;
+        let dot_rgb: [u8; 3] = [251, 191, 36]; // warm amber-400
+        let halo_rgb: [u8; 3] = [11, 15, 24];
+
+        for y in 0..ICON_SIZE {
+            for x in 0..ICON_SIZE {
+                let d = ((x as f32 - dot_cx).powi(2) + (y as f32 - dot_cy).powi(2)).sqrt();
+                if d > halo_r + 1.0 {
+                    continue;
+                }
+                let idx = ((y * ICON_SIZE + x) * 4) as usize;
+                let halo_cov = ((halo_r + 1.0 - d) / 1.4).clamp(0.0, 1.0);
+                let dot_cov = ((dot_r + 0.8 - d) / 1.2).clamp(0.0, 1.0);
+                let badge_rgb = blend_rgb(halo_rgb, dot_rgb, dot_cov);
+
+                let dst_a = buf[idx + 3] as f32 / 255.0;
+                let out_a = halo_cov + dst_a * (1.0 - halo_cov);
+                if out_a > 0.001 {
+                    let out_rgb = [
+                        ((badge_rgb[0] as f32 * halo_cov
+                            + buf[idx] as f32 * dst_a * (1.0 - halo_cov))
+                            / out_a)
+                            .round() as u8,
+                        ((badge_rgb[1] as f32 * halo_cov
+                            + buf[idx + 1] as f32 * dst_a * (1.0 - halo_cov))
+                            / out_a)
+                            .round() as u8,
+                        ((badge_rgb[2] as f32 * halo_cov
+                            + buf[idx + 2] as f32 * dst_a * (1.0 - halo_cov))
+                            / out_a)
+                            .round() as u8,
+                    ];
+                    buf[idx] = out_rgb[0];
+                    buf[idx + 1] = out_rgb[1];
+                    buf[idx + 2] = out_rgb[2];
+                    buf[idx + 3] = (out_a.clamp(0.0, 1.0) * 255.0).round() as u8;
+                }
+            }
+        }
     }
 
     Image::new_owned(buf, ICON_SIZE, ICON_SIZE)

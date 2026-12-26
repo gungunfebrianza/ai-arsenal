@@ -5,6 +5,7 @@ import type {
   AppSettings,
   DashboardPayload,
   ManualServiceInput,
+  NotificationSoundStyle,
 } from "./types";
 
 export const EVENT_STATE_UPDATED = "arsenal://state-updated";
@@ -159,9 +160,24 @@ export async function clearUsageHistory(): Promise<DashboardPayload> {
   return invoke<DashboardPayload>("clear_usage_history");
 }
 
-export async function sendTestNotification(): Promise<void> {
+export async function playTestSound(options?: {
+  style?: NotificationSoundStyle;
+  volume?: number;
+  cue?: "test" | "reset" | "urgent" | "warn" | "critical";
+}): Promise<void> {
   if (isBrowserDemoMode()) return;
-  return invoke<void>("send_test_notification");
+  return invoke<void>("play_test_sound", {
+    style: options?.style ?? null,
+    volume: options?.volume ?? null,
+    cue: options?.cue ?? null,
+  });
+}
+
+export async function sendTestNotification(
+  kind?: "default" | "reset",
+): Promise<void> {
+  if (isBrowserDemoMode()) return;
+  return invoke<void>("send_test_notification", { kind: kind ?? null });
 }
 
 export async function hideWindow(): Promise<void> {

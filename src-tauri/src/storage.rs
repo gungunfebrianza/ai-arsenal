@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use chrono::{DateTime, Duration, Utc};
 
 use crate::models::{
-    AppSettings, BurnRateStats, HistorySample, ManualService, ProviderSnapshot,
+    AppSettings, BurnRateStats, HistorySample, ManualService, ProviderSnapshot, ResetReminderState,
 };
 
 const MAX_HISTORY_SAMPLES: usize = 3000;
@@ -34,7 +34,12 @@ impl AppStorage {
         if legacy_dir == new_dir || !legacy_dir.exists() {
             return;
         }
-        for name in ["settings.json", "manual_services.json", "history.json"] {
+        for name in [
+            "settings.json",
+            "manual_services.json",
+            "history.json",
+            "notification_state.json",
+        ] {
             let src = legacy_dir.join(name);
             let dst = new_dir.join(name);
             if src.exists() && !dst.exists() {
@@ -53,6 +58,10 @@ impl AppStorage {
 
     fn history_path(&self) -> PathBuf {
         self.base_dir.join("history.json")
+    }
+
+    fn notification_state_path(&self) -> PathBuf {
+        self.base_dir.join("notification_state.json")
     }
 
     fn write_json_atomic<T: serde::Serialize>(
@@ -198,6 +207,20 @@ impl AppStorage {
 
     pub fn clear_history(&self) -> Result<(), String> {
         Self::write_json_atomic(&self.history_path(), &Vec::<HistorySample>::new(), false)
+    }
+
+    pub fn load_reset_reminder_state(&self) -> HashMap<String, ResetReminderState> {
+        fs::read_to_string(self.notification_state_path())
+            .ok()
+            .and_then(|s| serde_json::from_str::<HashMap<String, ResetReminderState>>(&s).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save_reset_reminder_state(
+        &self,
+        state: &HashMap<String, ResetReminderState>,
+    ) -> Result<(), String> {
+        Self::write_json_atomic(&self.notification_state_path(), state, false)
     }
 }
 

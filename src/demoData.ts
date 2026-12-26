@@ -31,6 +31,11 @@ export function createDemoPayload(): DashboardPayload {
     settings: {
       pollIntervalSecs: 60,
       notificationsEnabled: true,
+      notificationSoundEnabled: true,
+      notificationSoundStyle: "chime",
+      notificationSoundVolume: 75,
+      resetRemindersEnabled: true,
+      resetReminderMinRemainingPct: 1,
       warnThresholdPct: 20,
       criticalThresholdPct: 10,
       trayMetric: "lowest_all",
@@ -40,6 +45,7 @@ export function createDemoPayload(): DashboardPayload {
       agyPathOverride: null,
       codexPathOverride: null,
     },
+    expiringQuotas: [],
     providers: [
       {
         id: "antigravity",

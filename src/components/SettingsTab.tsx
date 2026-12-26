@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import {
   Bell,
+  BellRing,
   Copy,
   Download,
   Keyboard,
@@ -11,8 +12,9 @@ import {
   Sliders,
   Trash2,
   Upload,
+  Volume2,
 } from "lucide-react";
-import type { AppSettings, ThemeMode } from "../types";
+import type { AppSettings, NotificationSoundStyle, ThemeMode } from "../types";
 import { ArsenalSlidebar } from "./ArsenalSlidebar";
 
 interface SettingsTabProps {
@@ -22,7 +24,12 @@ interface SettingsTabProps {
   onUpdateSettings: (next: AppSettings) => Promise<void>;
   onToggleAutostart: (enabled: boolean) => Promise<void>;
   onToggleClaudeBridge: (enabled: boolean) => Promise<void>;
-  onSendTestAlert: () => Promise<void>;
+  onPlayTestSound: (options?: {
+    style?: NotificationSoundStyle;
+    volume?: number;
+    cue?: "test" | "reset" | "urgent" | "warn" | "critical";
+  }) => Promise<void>;
+  onSendTestAlert: (kind?: "default" | "reset") => Promise<void>;
   onSaveBackupFile: () => Promise<string | null>;
   onCopyBackupJson: () => Promise<string | null>;
   onImportBackup: (jsonText: string) => Promise<boolean>;
@@ -45,6 +52,15 @@ const THEMES: { id: ThemeMode; label: string }[] = [
   { id: "system", label: "System" },
 ];
 
+const SOUND_STYLES: { id: NotificationSoundStyle; label: string }[] = [
+  { id: "chime", label: "Chime" },
+  { id: "ping", label: "Ping" },
+  { id: "radar", label: "Radar" },
+  { id: "system", label: "System" },
+];
+
+const MIN_UNUSED_OPTIONS = [1, 5, 10, 25];
+
 export const SettingsTab: React.FC<SettingsTabProps> = ({
   settings,
   autostartEnabled,
@@ -52,6 +68,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
   onUpdateSettings,
   onToggleAutostart,
   onToggleClaudeBridge,
+  onPlayTestSound,
   onSendTestAlert,
   onSaveBackupFile,
   onCopyBackupJson,
@@ -69,11 +86,18 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
   );
   const [warnDraft, setWarnDraft] = useState(settings.warnThresholdPct);
   const [critDraft, setCritDraft] = useState(settings.criticalThresholdPct);
+  const [volumeDraft, setVolumeDraft] = useState(
+    settings.notificationSoundVolume ?? 75,
+  );
 
   useEffect(() => {
     setWarnDraft(settings.warnThresholdPct);
     setCritDraft(settings.criticalThresholdPct);
   }, [settings.warnThresholdPct, settings.criticalThresholdPct]);
+
+  useEffect(() => {
+    setVolumeDraft(settings.notificationSoundVolume ?? 75);
+  }, [settings.notificationSoundVolume]);
 
   useEffect(() => {
     setAgyPathDraft(settings.agyPathOverride ?? "");
@@ -271,13 +295,13 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
       <section className="settings-card">
         <div className="settings-card-head">
           <Bell size={13} />
-          <h3>Low-Quota Desktop Alerts</h3>
+          <h3>Notifications &amp; Sound</h3>
         </div>
 
         <div className="setting-row">
           <div>
             <strong>Enable Windows Notifications</strong>
-            <span>Notify when any live quota drops below thresholds</span>
+            <span>Desktop tray alerts for low quota &amp; reset reminders</span>
           </div>
           <button
             type="button"
@@ -292,6 +316,152 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
           </button>
         </div>
 
+        {!settings.notificationsEnabled && (
+          <div className="notif-paused-hint">
+            Desktop notifications are off. Tray alert badges and scheduled reset
+            reminders are paused until re-enabled.
+          </div>
+        )}
+
+        <div className="setting-row">
+          <div>
+            <strong>Notification Sound</strong>
+            <span>Play audible tone with alerts (works when minimized)</span>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={settings.notificationSoundEnabled}
+            className={`toggle-switch ${settings.notificationSoundEnabled ? "is-on" : ""}`}
+            onClick={async () => {
+              const nextOn = !settings.notificationSoundEnabled;
+              await patch({ notificationSoundEnabled: nextOn });
+              if (nextOn) {
+                await onPlayTestSound({
+                  style: settings.notificationSoundStyle,
+                  volume: volumeDraft,
+                  cue: "test",
+                });
+              }
+            }}
+          >
+            <span className="toggle-knob" />
+          </button>
+        </div>
+
+        {settings.notificationSoundEnabled && (
+          <>
+            <div className="setting-row is-stacked">
+              <div className="setting-label-row">
+                <strong>Sound Style</strong>
+                <span className="mono-accent is-emerald">
+                  {settings.notificationSoundStyle}
+                </span>
+              </div>
+              <div className="segmented-pills is-four">
+                {SOUND_STYLES.map((st) => (
+                  <button
+                    key={st.id}
+                    type="button"
+                    className={`seg-pill ${settings.notificationSoundStyle === st.id ? "is-active" : ""}`}
+                    onClick={async () => {
+                      await patch({ notificationSoundStyle: st.id });
+                      await onPlayTestSound({
+                        style: st.id,
+                        volume: volumeDraft,
+                        cue: "reset",
+                      });
+                    }}
+                  >
+                    {st.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {settings.notificationSoundStyle !== "system" && (
+              <div className="setting-row is-stacked">
+                <div className="setting-label-row">
+                  <strong>Sound Volume</strong>
+                  <span className="mono-accent is-emerald">{volumeDraft}%</span>
+                </div>
+                <ArsenalSlidebar
+                  value={volumeDraft}
+                  min={10}
+                  max={100}
+                  unit="percent"
+                  accentColor="#10b981"
+                  compact
+                  hideSteppers
+                  disableHealthColors
+                  onChange={(v) => setVolumeDraft(Math.max(10, Math.round(v)))}
+                  onCommit={async (v) => {
+                    const nextVol = Math.max(10, Math.round(v));
+                    await patch({ notificationSoundVolume: nextVol });
+                    await onPlayTestSound({
+                      style: settings.notificationSoundStyle,
+                      volume: nextVol,
+                      cue: "test",
+                    });
+                  }}
+                />
+              </div>
+            )}
+          </>
+        )}
+
+        <div className="setting-divider" />
+
+        <div className="setting-row">
+          <div>
+            <strong>Unused Quota Reset Reminders</strong>
+            <span>
+              Notify 1 day before, 12h before, &amp; every hour in the last 12h
+              while any coding agent still has usage
+            </span>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={settings.resetRemindersEnabled}
+            className={`toggle-switch ${settings.resetRemindersEnabled ? "is-on" : ""}`}
+            onClick={() =>
+              patch({
+                resetRemindersEnabled: !settings.resetRemindersEnabled,
+              })
+            }
+          >
+            <span className="toggle-knob" />
+          </button>
+        </div>
+
+        {settings.resetRemindersEnabled && (
+          <div className="setting-row is-stacked">
+            <div className="setting-label-row">
+              <strong>Minimum Unused Quota to Remind</strong>
+              <span className="mono-accent is-amber">
+                &ge; {settings.resetReminderMinRemainingPct}% left
+              </span>
+            </div>
+            <div className="segmented-pills is-four">
+              {MIN_UNUSED_OPTIONS.map((pct) => (
+                <button
+                  key={pct}
+                  type="button"
+                  className={`seg-pill ${settings.resetReminderMinRemainingPct === pct ? "is-active" : ""}`}
+                  onClick={() =>
+                    patch({ resetReminderMinRemainingPct: pct })
+                  }
+                >
+                  {pct}%+
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+
+        <div className="setting-divider" />
+
         <div className="setting-row is-stacked">
           <div className="setting-label-row">
             <strong>Warning Alert Threshold</strong>
@@ -301,11 +471,13 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
           </div>
           <ArsenalSlidebar
             value={warnDraft}
+            min={5}
             max={90}
             unit="percent"
             accentColor="#f59e0b"
             compact
             hideSteppers
+            disableHealthColors
             onChange={(v) => {
               const nextWarn = Math.max(5, Math.round(v));
               setWarnDraft(nextWarn);
@@ -328,11 +500,13 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
           </div>
           <ArsenalSlidebar
             value={critDraft}
+            min={1}
             max={Math.max(5, warnDraft)}
             unit="percent"
             accentColor="#ef4444"
             compact
             hideSteppers
+            disableHealthColors
             onChange={(v) => setCritDraft(Math.max(1, Math.round(v)))}
             onCommit={(v) =>
               patch({ criticalThresholdPct: Math.max(1, Math.round(v)) })
@@ -340,17 +514,50 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
           />
         </div>
 
-        <button
-          type="button"
-          className="secondary-btn"
-          onClick={async () => {
-            await onSendTestAlert();
-            flash("Test notification sent");
-          }}
-        >
-          <ShieldAlert size={13} />
-          <span>Send Test Notification</span>
-        </button>
+        <div className="notif-test-grid">
+          <button
+            type="button"
+            className="secondary-btn"
+            onClick={async () => {
+              await onPlayTestSound({
+                style: settings.notificationSoundStyle,
+                volume: volumeDraft,
+                cue: "reset",
+              });
+              flash("Played sound preview");
+            }}
+            title="Preview the selected notification sound"
+          >
+            <Volume2 size={13} />
+            <span>Test Sound</span>
+          </button>
+
+          <button
+            type="button"
+            className="secondary-btn"
+            onClick={async () => {
+              await onSendTestAlert("reset");
+              flash("Reset reminder preview sent");
+            }}
+            title="Preview the 12h/hourly unused-quota reset notification"
+          >
+            <BellRing size={13} />
+            <span>Reset Alert</span>
+          </button>
+
+          <button
+            type="button"
+            className="secondary-btn"
+            onClick={async () => {
+              await onSendTestAlert("default");
+              flash("Test notification sent");
+            }}
+            title="Send a standard test tray notification"
+          >
+            <ShieldAlert size={13} />
+            <span>Test Alert</span>
+          </button>
+        </div>
       </section>
 
       <section className="settings-card">
@@ -413,7 +620,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
           </div>
         </div>
 
-        <div className="backup-actions-grid">
+        <div className="notif-test-grid">
           <button
             type="button"
             className="secondary-btn"

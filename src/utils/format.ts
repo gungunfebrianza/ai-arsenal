@@ -21,6 +21,26 @@ export function formatCountdown(isoTime: string | null, nowMs: number): string {
   return `${mins}m ${String(secs).padStart(2, "0")}s`;
 }
 
+export function formatCountdownCompact(isoTime: string | null, nowMs: number): string {
+  if (!isoTime) return "—";
+  const target = Date.parse(isoTime);
+  if (Number.isNaN(target)) return "Scheduled";
+  const diffSec = Math.max(0, Math.floor((target - nowMs) / 1000));
+  if (diffSec === 0) return "now";
+
+  const days = Math.floor(diffSec / 86400);
+  const hours = Math.floor((diffSec % 86400) / 3600);
+  const mins = Math.floor((diffSec % 3600) / 60);
+
+  if (days > 0) {
+    return hours > 0 ? `${days}d ${hours}h` : `${days}d`;
+  }
+  if (hours > 0) {
+    return mins > 0 ? `${hours}h ${mins}m` : `${hours}h`;
+  }
+  return `${Math.max(1, mins)}m`;
+}
+
 export function formatLocalResetClock(isoTime: string | null): string | undefined {
   if (!isoTime) return undefined;
   const ts = Date.parse(isoTime);

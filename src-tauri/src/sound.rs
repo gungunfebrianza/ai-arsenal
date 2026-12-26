@@ -1,0 +1,469 @@
+use std::f32::consts::TAU;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+
+const SAMPLE_RATE: u32 = 44_100;
+static PLAY_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SoundCue {
+    ResetReminder,
+    ResetUrgent,
+    LowQuotaWarn,
+    LowQuotaCritical,
+    Test,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct NoteSpec {
+    start_ms: u32,
+    duration_ms: u32,
+    freq_hz: f32,
+    gain: f32,
+    overtone_mix: f32,
+}
+
+static AUDIO_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+fn audio_lock() -> &'static Mutex<()> {
+    AUDIO_LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn notes_for(style: &str, cue: SoundCue) -> Vec<NoteSpec> {
+    match style {
+        "ping" => match cue {
+            SoundCue::ResetUrgent | SoundCue::LowQuotaCritical => vec![
+                NoteSpec {
+                    start_ms: 0,
+                    duration_ms: 240,
+                    freq_hz: 1174.66, // D6
+                    gain: 0.72,
+                    overtone_mix: 0.14,
+                },
+                NoteSpec {
+                    start_ms: 170,
+                    duration_ms: 340,
+                    freq_hz: 1479.98, // F#6
+                    gain: 0.78,
+                    overtone_mix: 0.16,
+                },
+            ],
+            SoundCue::LowQuotaWarn => vec![NoteSpec {
+                start_ms: 0,
+                duration_ms: 360,
+                freq_hz: 880.0, // A5
+                gain: 0.72,
+                overtone_mix: 0.14,
+            }],
+            SoundCue::ResetReminder | SoundCue::Test => vec![NoteSpec {
+                start_ms: 0,
+                duration_ms: 390,
+                freq_hz: 1174.66, // D6
+                gain: 0.75,
+                overtone_mix: 0.18,
+            }],
+        },
+        "radar" => match cue {
+            SoundCue::ResetUrgent | SoundCue::LowQuotaCritical => vec![
+                NoteSpec {
+                    start_ms: 0,
+                    duration_ms: 130,
+                    freq_hz: 987.77, // B5
+                    gain: 0.72,
+                    overtone_mix: 0.08,
+                },
+                NoteSpec {
+                    start_ms: 155,
+                    duration_ms: 130,
+                    freq_hz: 987.77, // B5
+                    gain: 0.76,
+                    overtone_mix: 0.08,
+                },
+                NoteSpec {
+                    start_ms: 310,
+                    duration_ms: 260,
+                    freq_hz: 1318.51, // E6
+                    gain: 0.82,
+                    overtone_mix: 0.10,
+                },
+            ],
+            SoundCue::LowQuotaWarn => vec![
+                NoteSpec {
+                    start_ms: 0,
+                    duration_ms: 160,
+                    freq_hz: 698.46, // F5
+                    gain: 0.72,
+                    overtone_mix: 0.08,
+                },
+                NoteSpec {
+                    start_ms: 170,
+                    duration_ms: 240,
+                    freq_hz: 587.33, // D5
+                    gain: 0.72,
+                    overtone_mix: 0.08,
+                },
+            ],
+            SoundCue::ResetReminder | SoundCue::Test => vec![
+                NoteSpec {
+                    start_ms: 0,
+                    duration_ms: 160,
+                    freq_hz: 783.99, // G5
+                    gain: 0.70,
+                    overtone_mix: 0.08,
+                },
+                NoteSpec {
+                    start_ms: 165,
+                    duration_ms: 280,
+                    freq_hz: 987.77, // B5
+                    gain: 0.76,
+                    overtone_mix: 0.10,
+                },
+            ],
+        },
+        // Default: "chime" — warm harmonic bell chord
+        _ => match cue {
+            SoundCue::ResetUrgent => vec![
+                NoteSpec {
+                    start_ms: 0,
+                    duration_ms: 210,
+                    freq_hz: 659.25, // E5
+                    gain: 0.62,
+                    overtone_mix: 0.24,
+                },
+                NoteSpec {
+                    start_ms: 120,
+                    duration_ms: 220,
+                    freq_hz: 783.99, // G5
+                    gain: 0.66,
+                    overtone_mix: 0.24,
+                },
+                NoteSpec {
+                    start_ms: 240,
+                    duration_ms: 240,
+                    freq_hz: 987.77, // B5
+                    gain: 0.70,
+                    overtone_mix: 0.24,
+                },
+                NoteSpec {
+                    start_ms: 360,
+                    duration_ms: 340,
+                    freq_hz: 1318.51, // E6
+                    gain: 0.76,
+                    overtone_mix: 0.22,
+                },
+            ],
+            SoundCue::LowQuotaCritical => vec![
+                NoteSpec {
+                    start_ms: 0,
+                    duration_ms: 170,
+                    freq_hz: 1046.50, // C6
+                    gain: 0.72,
+                    overtone_mix: 0.22,
+                },
+                NoteSpec {
+                    start_ms: 160,
+                    duration_ms: 170,
+                    freq_hz: 783.99, // G5
+                    gain: 0.68,
+                    overtone_mix: 0.22,
+                },
+                NoteSpec {
+                    start_ms: 330,
+                    duration_ms: 290,
+                    freq_hz: 1046.50, // C6
+                    gain: 0.78,
+                    overtone_mix: 0.24,
+                },
+            ],
+            SoundCue::LowQuotaWarn => vec![
+                NoteSpec {
+                    start_ms: 0,
+                    duration_ms: 220,
+                    freq_hz: 880.0, // A5
+                    gain: 0.68,
+                    overtone_mix: 0.22,
+                },
+                NoteSpec {
+                    start_ms: 175,
+                    duration_ms: 300,
+                    freq_hz: 698.46, // F5
+                    gain: 0.68,
+                    overtone_mix: 0.22,
+                },
+            ],
+            SoundCue::ResetReminder => vec![
+                NoteSpec {
+                    start_ms: 0,
+                    duration_ms: 260,
+                    freq_hz: 523.25, // C5
+                    gain: 0.65,
+                    overtone_mix: 0.25,
+                },
+                NoteSpec {
+                    start_ms: 135,
+                    duration_ms: 280,
+                    freq_hz: 783.99, // G5
+                    gain: 0.68,
+                    overtone_mix: 0.25,
+                },
+                NoteSpec {
+                    start_ms: 270,
+                    duration_ms: 340,
+                    freq_hz: 1046.50, // C6
+                    gain: 0.72,
+                    overtone_mix: 0.22,
+                },
+            ],
+            SoundCue::Test => vec![
+                NoteSpec {
+                    start_ms: 0,
+                    duration_ms: 240,
+                    freq_hz: 523.25, // C5
+                    gain: 0.64,
+                    overtone_mix: 0.24,
+                },
+                NoteSpec {
+                    start_ms: 120,
+                    duration_ms: 250,
+                    freq_hz: 659.25, // E5
+                    gain: 0.66,
+                    overtone_mix: 0.24,
+                },
+                NoteSpec {
+                    start_ms: 240,
+                    duration_ms: 330,
+                    freq_hz: 783.99, // G5
+                    gain: 0.70,
+                    overtone_mix: 0.24,
+                },
+            ],
+        },
+    }
+}
+
+/// Synthesizes a 16-bit mono PCM RIFF/WAVE audio buffer in memory.
+pub fn build_wav_pcm16(style: &str, cue: SoundCue, volume_pct: u8) -> Vec<u8> {
+    let notes = notes_for(style, cue);
+    let total_ms = notes
+        .iter()
+        .map(|n| n.start_ms + n.duration_ms)
+        .max()
+        .unwrap_or(200)
+        + 30;
+    let total_samples = ((total_ms as u64 * SAMPLE_RATE as u64) / 1000) as usize;
+    let mut mix = vec![0.0_f32; total_samples];
+
+    let vol = (volume_pct.clamp(10, 100) as f32) / 100.0;
+
+    for note in notes {
+        let start_idx = ((note.start_ms as u64 * SAMPLE_RATE as u64) / 1000) as usize;
+        let len_samples = ((note.duration_ms as u64 * SAMPLE_RATE as u64) / 1000) as usize;
+        if len_samples == 0 {
+            continue;
+        }
+        let attack_samples = ((10_u64 * SAMPLE_RATE as u64) / 1000).max(1) as f32;
+        let release_samples = ((25_u64 * SAMPLE_RATE as u64) / 1000).max(1) as f32;
+
+        for i in 0..len_samples {
+            let idx = start_idx + i;
+            if idx >= total_samples {
+                break;
+            }
+            let t = i as f32 / SAMPLE_RATE as f32;
+            let progress = i as f32 / len_samples as f32;
+
+            // Raised-cosine soft attack + smooth exponential decay + tail fade-out
+            let attack = if (i as f32) < attack_samples {
+                0.5 * (1.0 - ((i as f32 / attack_samples) * std::f32::consts::PI).cos())
+            } else {
+                1.0
+            };
+            let decay = (-4.2 * progress).exp();
+            let tail_rem = (len_samples - 1 - i) as f32;
+            let release = if tail_rem < release_samples {
+                (tail_rem / release_samples).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+
+            let env = attack * decay * release;
+            let fundamental = (TAU * note.freq_hz * t).sin();
+            let h2 = (TAU * note.freq_hz * 2.0 * t).sin() * note.overtone_mix;
+            let h3 = (TAU * note.freq_hz * 3.0 * t).sin() * (note.overtone_mix * 0.25);
+
+            mix[idx] += (fundamental + h2 + h3) * env * note.gain * vol * 0.55;
+        }
+    }
+
+    let data_bytes = (total_samples * 2) as u32;
+    let riff_size = 36 + data_bytes;
+    let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+
+    // RIFF header
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&riff_size.to_le_bytes());
+    wav.extend_from_slice(b"WAVE");
+    // fmt chunk
+    wav.extend_from_slice(b"fmt ");
+    wav.extend_from_slice(&16_u32.to_le_bytes()); // PCM chunk size
+    wav.extend_from_slice(&1_u16.to_le_bytes()); // AudioFormat = 1 (PCM)
+    wav.extend_from_slice(&1_u16.to_le_bytes()); // NumChannels = 1 (mono)
+    wav.extend_from_slice(&SAMPLE_RATE.to_le_bytes());
+    wav.extend_from_slice(&(SAMPLE_RATE * 2).to_le_bytes()); // ByteRate
+    wav.extend_from_slice(&2_u16.to_le_bytes()); // BlockAlign
+    wav.extend_from_slice(&16_u16.to_le_bytes()); // BitsPerSample
+    // data chunk
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_bytes.to_le_bytes());
+
+    for sample in mix {
+        let clamped = sample.clamp(-0.98, 0.98);
+        let pcm = (clamped * i16::MAX as f32).round() as i16;
+        wav.extend_from_slice(&pcm.to_le_bytes());
+    }
+
+    wav
+}
+
+#[cfg(target_os = "windows")]
+mod platform {
+    use std::ffi::c_void;
+
+    const SND_SYNC: u32 = 0x0000;
+    const SND_NODEFAULT: u32 = 0x0002;
+    const SND_MEMORY: u32 = 0x0004;
+    const SND_ALIAS: u32 = 0x0001_0000;
+
+    #[link(name = "winmm")]
+    extern "system" {
+        fn PlaySoundW(psz_sound: *const c_void, hmod: isize, fdw_sound: u32) -> i32;
+    }
+
+    pub fn play_wav_sync(wav: &[u8]) {
+        if wav.is_empty() {
+            return;
+        }
+        unsafe {
+            let _ = PlaySoundW(
+                wav.as_ptr().cast::<c_void>(),
+                0,
+                SND_MEMORY | SND_SYNC | SND_NODEFAULT,
+            );
+        }
+    }
+
+    pub fn play_system_alias_sync(alias: &str) {
+        let wide: Vec<u16> = alias.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            let _ = PlaySoundW(
+                wide.as_ptr().cast::<c_void>(),
+                0,
+                SND_ALIAS | SND_SYNC | SND_NODEFAULT,
+            );
+        }
+    }
+
+    pub fn stop_sound() {
+        unsafe {
+            let _ = PlaySoundW(std::ptr::null(), 0, 0);
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+mod platform {
+    pub fn play_wav_sync(_wav: &[u8]) {}
+    pub fn play_system_alias_sync(_alias: &str) {}
+    pub fn stop_sound() {}
+}
+
+/// Plays a notification sound asynchronously on a background OS thread so it never
+/// blocks Tokio tasks and works even when the tray flyout window is hidden.
+/// Rapidly triggered previews cancel any superseded playback immediately.
+pub fn play_notification_sound(style: &str, cue: SoundCue, volume_pct: u8) {
+    let generation = PLAY_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+    platform::stop_sound();
+
+    let style_owned = style.to_string();
+    let _ = std::thread::Builder::new()
+        .name("arsenal-sound".into())
+        .spawn(move || {
+            if PLAY_GENERATION.load(Ordering::SeqCst) != generation {
+                return;
+            }
+            let _guard = audio_lock().lock().unwrap_or_else(|e| e.into_inner());
+            if PLAY_GENERATION.load(Ordering::SeqCst) != generation {
+                return;
+            }
+            if style_owned == "system" {
+                let alias = match cue {
+                    SoundCue::ResetUrgent | SoundCue::LowQuotaCritical => "SystemExclamation",
+                    _ => "SystemNotification",
+                };
+                platform::play_system_alias_sync(alias);
+            } else {
+                let wav = build_wav_pcm16(&style_owned, cue, volume_pct);
+                if PLAY_GENERATION.load(Ordering::SeqCst) != generation {
+                    return;
+                }
+                platform::play_wav_sync(&wav);
+            }
+        });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builds_valid_riff_wave_buffer() {
+        let wav = build_wav_pcm16("chime", SoundCue::ResetReminder, 75);
+        assert!(wav.len() > 44);
+        assert_eq!(&wav[0..4], b"RIFF");
+        assert_eq!(&wav[8..12], b"WAVE");
+        assert_eq!(&wav[12..16], b"fmt ");
+        assert_eq!(&wav[36..40], b"data");
+
+        let data_len = u32::from_le_bytes([wav[40], wav[41], wav[42], wav[43]]) as usize;
+        assert_eq!(wav.len(), 44 + data_len);
+
+        // Verify audio is non-silent
+        let peak = wav[44..]
+            .chunks_exact(2)
+            .map(|c| i16::from_le_bytes([c[0], c[1]]).unsigned_abs())
+            .max()
+            .unwrap_or(0);
+        assert!(peak > 1000, "Expected audible waveform, peak={}", peak);
+    }
+
+    #[test]
+    fn volume_scales_peak_amplitude_monotonically() {
+        let quiet = build_wav_pcm16("ping", SoundCue::Test, 20);
+        let loud = build_wav_pcm16("ping", SoundCue::Test, 90);
+
+        let peak = |buf: &[u8]| -> u16 {
+            buf[44..]
+                .chunks_exact(2)
+                .map(|c| i16::from_le_bytes([c[0], c[1]]).unsigned_abs())
+                .max()
+                .unwrap_or(0)
+        };
+        assert!(peak(&loud) > peak(&quiet) * 3);
+    }
+
+    #[test]
+    fn all_styles_and_cues_produce_non_empty_wav() {
+        for style in ["chime", "ping", "radar", "unknown_fallback"] {
+            for cue in [
+                SoundCue::ResetReminder,
+                SoundCue::ResetUrgent,
+                SoundCue::LowQuotaWarn,
+                SoundCue::LowQuotaCritical,
+                SoundCue::Test,
+            ] {
+                let wav = build_wav_pcm16(style, cue, 60);
+                assert!(wav.len() > 1000, "style={} cue={:?}", style, cue);
+            }
+        }
+    }
+}

@@ -120,11 +120,58 @@ fn default_global_shortcut() -> Option<String> {
     Some("Ctrl+Shift+A".to_string())
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn default_sound_style() -> String {
+    "chime".to_string()
+}
+
+fn default_sound_volume() -> u8 {
+    75
+}
+
+fn default_reset_reminder_min_pct() -> u32 {
+    1
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ResetReminderState {
+    pub reset_epoch_secs: i64,
+    pub last_milestone_hour: u8,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ExpiringQuotaInfo {
+    pub provider_id: String,
+    pub provider_name: String,
+    pub group_name: String,
+    pub bucket_id: String,
+    pub bucket_name: String,
+    pub remaining_pct: u32,
+    pub reset_time: String,
+    pub secs_until_reset: i64,
+    pub milestone_hour: u8,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
     pub poll_interval_secs: u64,
     pub notifications_enabled: bool,
+    #[serde(default = "default_true")]
+    pub notification_sound_enabled: bool,
+    #[serde(default = "default_sound_style")]
+    pub notification_sound_style: String, // "chime" | "ping" | "radar" | "system"
+    #[serde(default = "default_sound_volume")]
+    pub notification_sound_volume: u8,
+    #[serde(default = "default_true")]
+    pub reset_reminders_enabled: bool,
+    #[serde(default = "default_reset_reminder_min_pct")]
+    pub reset_reminder_min_remaining_pct: u32,
     pub warn_threshold_pct: u32,
     pub critical_threshold_pct: u32,
     pub tray_metric: String,
@@ -143,6 +190,11 @@ impl Default for AppSettings {
         Self {
             poll_interval_secs: 60,
             notifications_enabled: true,
+            notification_sound_enabled: default_true(),
+            notification_sound_style: default_sound_style(),
+            notification_sound_volume: default_sound_volume(),
+            reset_reminders_enabled: default_true(),
+            reset_reminder_min_remaining_pct: default_reset_reminder_min_pct(),
             warn_threshold_pct: 20,
             critical_threshold_pct: 10,
             tray_metric: "lowest_all".to_string(),
@@ -170,6 +222,7 @@ pub struct DashboardPayload {
     pub providers: Vec<ProviderSnapshot>,
     pub manual_services: Vec<ManualService>,
     pub burn_rates: Vec<BurnRateStats>,
+    pub expiring_quotas: Vec<ExpiringQuotaInfo>,
     pub settings: AppSettings,
     pub autostart_enabled: bool,
     pub claude_bridge_installed: bool,

@@ -20,6 +20,7 @@ import {
   hideWindow,
   importBackupJson,
   onDashboardUpdated,
+  playTestSound,
   quitApp,
   refreshNow,
   reorderManualServices,
@@ -34,6 +35,7 @@ import type {
   AppSettings,
   DashboardPayload,
   ManualServiceInput,
+  NotificationSoundStyle,
 } from "./types";
 import { RelativeTimeText } from "./components/ClockText";
 import { LiveProvidersTab } from "./components/LiveProvidersTab";
@@ -45,6 +47,11 @@ type ActiveTab = "live" | "manual" | "settings";
 const DEFAULT_SETTINGS: AppSettings = {
   pollIntervalSecs: 60,
   notificationsEnabled: true,
+  notificationSoundEnabled: true,
+  notificationSoundStyle: "chime",
+  notificationSoundVolume: 75,
+  resetRemindersEnabled: true,
+  resetReminderMinRemainingPct: 1,
   warnThresholdPct: 20,
   criticalThresholdPct: 10,
   trayMetric: "lowest_all",
@@ -71,6 +78,7 @@ export const App: React.FC = () => {
     providers: [],
     manualServices: [],
     burnRates: [],
+    expiringQuotas: [],
     settings: DEFAULT_SETTINGS,
     autostartEnabled: false,
     claudeBridgeInstalled: false,
@@ -279,13 +287,31 @@ export const App: React.FC = () => {
     [reportError],
   );
 
-  const handleSendTestAlert = useCallback(async () => {
-    try {
-      await sendTestNotification();
-    } catch (err) {
-      reportError(err);
-    }
-  }, [reportError]);
+  const handlePlayTestSound = useCallback(
+    async (options?: {
+      style?: NotificationSoundStyle;
+      volume?: number;
+      cue?: "test" | "reset" | "urgent" | "warn" | "critical";
+    }) => {
+      try {
+        await playTestSound(options);
+      } catch (err) {
+        reportError(err);
+      }
+    },
+    [reportError],
+  );
+
+  const handleSendTestAlert = useCallback(
+    async (kind?: "default" | "reset") => {
+      try {
+        await sendTestNotification(kind);
+      } catch (err) {
+        reportError(err);
+      }
+    },
+    [reportError],
+  );
 
   const isHealthy = data.providers.some((p) => p.status === "ok");
 
@@ -404,6 +430,11 @@ export const App: React.FC = () => {
           <LiveProvidersTab
             providers={data.providers}
             burnRates={data.burnRates}
+            expiringQuotas={data.expiringQuotas}
+            resetWatchActive={
+              data.settings.notificationsEnabled &&
+              data.settings.resetRemindersEnabled
+            }
             claudeBridgeInstalled={data.claudeBridgeInstalled}
             refreshing={refreshing}
             onRefresh={handleRefresh}
@@ -430,6 +461,7 @@ export const App: React.FC = () => {
             onUpdateSettings={handleUpdateSettings}
             onToggleAutostart={handleToggleAutostart}
             onToggleClaudeBridge={handleToggleClaudeBridge}
+            onPlayTestSound={handlePlayTestSound}
             onSendTestAlert={handleSendTestAlert}
             onSaveBackupFile={handleSaveBackupFile}
             onCopyBackupJson={handleExportBackup}

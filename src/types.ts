@@ -1,4 +1,5 @@
 export type ThemeMode = "obsidian" | "midnight" | "light" | "system";
+export type NotificationSoundStyle = "chime" | "ping" | "radar" | "system";
 
 export interface QuotaBucket {
   id: string;
@@ -87,9 +88,26 @@ export interface BurnRateStats {
   sampleCount: number;
 }
 
+export interface ExpiringQuotaInfo {
+  providerId: string;
+  providerName: string;
+  groupName: string;
+  bucketId: string;
+  bucketName: string;
+  remainingPct: number;
+  resetTime: string;
+  secsUntilReset: number;
+  milestoneHour: number;
+}
+
 export interface AppSettings {
   pollIntervalSecs: number;
   notificationsEnabled: boolean;
+  notificationSoundEnabled: boolean;
+  notificationSoundStyle: NotificationSoundStyle;
+  notificationSoundVolume: number;
+  resetRemindersEnabled: boolean;
+  resetReminderMinRemainingPct: number;
   warnThresholdPct: number;
   criticalThresholdPct: number;
   trayMetric: string;
@@ -104,6 +122,7 @@ export interface DashboardPayload {
   providers: ProviderSnapshot[];
   manualServices: ManualService[];
   burnRates: BurnRateStats[];
+  expiringQuotas: ExpiringQuotaInfo[];
   settings: AppSettings;
   autostartEnabled: boolean;
   claudeBridgeInstalled: boolean;

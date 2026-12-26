@@ -1,6 +1,7 @@
 import React, { useSyncExternalStore } from "react";
 import {
   formatCountdown,
+  formatCountdownCompact,
   formatLocalResetClock,
   formatRelativeTime,
 } from "../utils/format";
@@ -58,24 +59,33 @@ function getSnapshot() {
   return currentNow;
 }
 
+export function useWallClockMs(): number {
+  return useSyncExternalStore(subscribe, getSnapshot);
+}
+
 export const CountdownText: React.FC<{
   isoTime: string | null;
   expired?: boolean;
+  compact?: boolean;
   fallback?: string;
-}> = React.memo(({ isoTime, expired, fallback = "Full capacity — idle" }) => {
-  const nowMs = useSyncExternalStore(subscribe, getSnapshot);
-  if (expired) {
-    return <span>Reset passed · awaiting next prompt</span>;
-  }
-  if (!isoTime) {
-    return <span>{fallback}</span>;
-  }
-  return (
-    <span title={formatLocalResetClock(isoTime)}>
-      Resets in {formatCountdown(isoTime, nowMs)}
-    </span>
-  );
-});
+}> = React.memo(
+  ({ isoTime, expired, compact = false, fallback = "Full capacity — idle" }) => {
+    const nowMs = useSyncExternalStore(subscribe, getSnapshot);
+    if (expired) {
+      return <span>{compact ? "Reset" : "Reset passed · awaiting next prompt"}</span>;
+    }
+    if (!isoTime) {
+      return <span>{fallback}</span>;
+    }
+    return (
+      <span title={formatLocalResetClock(isoTime)}>
+        {compact
+          ? formatCountdownCompact(isoTime, nowMs)
+          : `Resets in ${formatCountdown(isoTime, nowMs)}`}
+      </span>
+    );
+  },
+);
 
 export const RelativeTimeText: React.FC<{
   isoTime: string | null;

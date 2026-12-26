@@ -1757,12 +1757,153 @@ body,
   font-weight: 700;
 }
 
+.mono-accent.is-emerald {
+  color: var(--emerald);
+}
+
 .mono-accent.is-amber {
   color: var(--amber);
 }
 
 .mono-accent.is-red {
   color: var(--red);
+}
+
+.setting-divider {
+  height: 1px;
+  background: var(--border-subtle);
+  margin: 1px 0;
+}
+
+.notif-paused-hint {
+  padding: 6px 9px;
+  border-radius: 7px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-muted);
+  font-size: 10.5px;
+  line-height: 1.4;
+}
+
+.notif-test-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 6px;
+}
+
+.notif-test-grid .secondary-btn {
+  padding: 0 8px;
+  font-size: 11px;
+}
+
+/* Expiring Unused Quota Banner & Badge */
+.expiring-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 9px 10px;
+  border-radius: 10px;
+  background: rgba(245, 158, 11, 0.09);
+  border: 1px solid rgba(245, 158, 11, 0.32);
+}
+
+.expiring-banner.is-hourly {
+  background: linear-gradient(
+    135deg,
+    rgba(245, 158, 11, 0.14) 0%,
+    rgba(239, 68, 68, 0.08) 100%
+  );
+  border-color: rgba(245, 158, 11, 0.48);
+}
+
+.expiring-banner-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--amber);
+  font-size: 11px;
+  letter-spacing: 0.02em;
+}
+
+.expiring-banner-head strong {
+  font-weight: 700;
+}
+
+.expiring-chip-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.expiring-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: 7px;
+  border: 1px solid rgba(245, 158, 11, 0.3);
+  background: var(--bg-card);
+  color: var(--text-primary);
+  font-size: 10.5px;
+  cursor: pointer;
+  transition: all 0.14s ease;
+}
+
+.expiring-chip:hover,
+.expiring-chip.is-selected {
+  border-color: var(--amber);
+  transform: translateY(-1px);
+}
+
+.expiring-chip.is-selected {
+  background: rgba(245, 158, 11, 0.16);
+}
+
+.expiring-chip-name {
+  font-weight: 700;
+  color: var(--text-heading);
+}
+
+.expiring-chip-pct {
+  font-family: var(--font-mono);
+  font-weight: 700;
+  color: var(--emerald);
+}
+
+.expiring-chip-time {
+  font-family: var(--font-mono);
+  color: var(--amber);
+}
+
+.bucket-card.is-expiring-soon {
+  border-color: rgba(245, 158, 11, 0.36);
+}
+
+.bucket-pill-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.bucket-reset-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 6px;
+  border-radius: 99px;
+  font-family: var(--font-mono);
+  font-size: 8.5px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  background: rgba(245, 158, 11, 0.14);
+  color: var(--amber);
+  border: 1px solid rgba(245, 158, 11, 0.34);
+}
+
+.bucket-reset-badge.is-hourly {
+  background: rgba(245, 158, 11, 0.22);
+  border-color: rgba(245, 158, 11, 0.52);
 }
 
 .toggle-switch {

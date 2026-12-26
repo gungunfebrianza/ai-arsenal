@@ -3,6 +3,7 @@ import {
   Activity,
   AlertTriangle,
   BarChart3,
+  BellRing,
   Bot,
   Clock,
   Flame,
@@ -17,16 +18,19 @@ import {
 import type {
   BurnRateStats,
   DailyActivityPoint,
+  ExpiringQuotaInfo,
   ProviderSnapshot,
   QuotaBucket,
 } from "../types";
 import { formatHoursShort, getHealthColor } from "../utils/format";
-import { CountdownText } from "./ClockText";
+import { CountdownText, useWallClockMs } from "./ClockText";
 import { Sparkline } from "./Sparkline";
 
 interface LiveProvidersTabProps {
   providers: ProviderSnapshot[];
   burnRates: BurnRateStats[];
+  expiringQuotas: ExpiringQuotaInfo[];
+  resetWatchActive: boolean;
   claudeBridgeInstalled: boolean;
   refreshing: boolean;
   onRefresh: () => void;
@@ -165,7 +169,8 @@ const DailyActivityBars: React.FC<{
 const BucketCard: React.FC<{
   bucket: QuotaBucket;
   stats?: BurnRateStats;
-}> = React.memo(({ bucket, stats }) => {
+  expiring?: ExpiringQuotaInfo;
+}> = React.memo(({ bucket, stats, expiring }) => {
   const pct = Math.max(0, Math.min(100, bucket.remainingFraction * 100));
   const color = getHealthColor(bucket.remainingFraction);
   const litCount = Math.round(bucket.remainingFraction * SEGMENTS);
@@ -178,12 +183,27 @@ const BucketCard: React.FC<{
 
   return (
     <div
-      className={`bucket-card ${bucket.expired ? "is-expired" : ""}`}
+      className={`bucket-card ${bucket.expired ? "is-expired" : ""} ${expiring ? "is-expiring-soon" : ""}`}
       style={{ "--bucket-accent": color } as React.CSSProperties}
     >
       <div className="bucket-top">
         <div className="bucket-meta">
-          <span className="bucket-window-pill">{windowLabel}</span>
+          <div className="bucket-pill-row">
+            <span className="bucket-window-pill">{windowLabel}</span>
+            {expiring && (
+              <span
+                className={`bucket-reset-badge ${expiring.milestoneHour <= 12 ? "is-hourly" : ""}`}
+                title="Unused quota expiring soon — tray reminders active"
+              >
+                <BellRing size={9} />
+                <span>
+                  {expiring.milestoneHour <= 12
+                    ? "HOURLY ALERT"
+                    : "USE BEFORE RESET"}
+                </span>
+              </span>
+            )}
+          </div>
           <span className="bucket-name">{bucket.name}</span>
         </div>
         <div className="bucket-pct" style={{ color }}>
@@ -255,9 +275,69 @@ const BucketCard: React.FC<{
   );
 });
 
+const ExpiringResetBanner: React.FC<{
+  items: ExpiringQuotaInfo[];
+  filterId: string;
+  onToggleFilter: (providerId: string) => void;
+}> = React.memo(({ items, filterId, onToggleFilter }) => {
+  const nowMs = useWallClockMs();
+  const liveItems = items.filter((item) => {
+    const ts = Date.parse(item.resetTime);
+    return Number.isNaN(ts) || ts > nowMs;
+  });
+  if (liveItems.length === 0) return null;
+
+  const hasHourlyUrgency = liveItems.some((e) => e.milestoneHour <= 12);
+
+  return (
+    <div
+      className={`expiring-banner ${hasHourlyUrgency ? "is-hourly" : ""}`}
+      role="status"
+    >
+      <div className="expiring-banner-head">
+        <BellRing size={12} />
+        <strong>
+          {hasHourlyUrgency
+            ? "Use Before Reset · Hourly Reminders Active"
+            : "Unused Quota · Reset Within 24h"}
+        </strong>
+      </div>
+      <div className="expiring-chip-list">
+        {liveItems.map((item) => {
+          const shortName =
+            item.providerId === "antigravity"
+              ? "AGY"
+              : item.providerId === "codex"
+                ? "Codex"
+                : item.providerId === "claude"
+                  ? "Claude"
+                  : item.providerName;
+          return (
+            <button
+              key={item.bucketId}
+              type="button"
+              className={`expiring-chip ${filterId === item.providerId ? "is-selected" : ""}`}
+              onClick={() => onToggleFilter(item.providerId)}
+              title={`Focus ${item.providerName} — ${item.groupName}`}
+            >
+              <span className="expiring-chip-name">{shortName}</span>
+              <span className="expiring-chip-pct">{item.remainingPct}%</span>
+              <span className="expiring-chip-time">
+                <CountdownText isoTime={item.resetTime} expired={false} compact />
+              </span>
+            </button>
+          );
+        })}
+      </div>
+    </div>
+  );
+});
+
 export const LiveProvidersTab: React.FC<LiveProvidersTabProps> = ({
   providers,
   burnRates,
+  expiringQuotas,
+  resetWatchActive,
   claudeBridgeInstalled,
   refreshing,
   onRefresh,
@@ -270,6 +350,16 @@ export const LiveProvidersTab: React.FC<LiveProvidersTabProps> = ({
     () => new Map(burnRates.map((b) => [b.bucketId, b])),
     [burnRates],
   );
+
+  const expiringMap = useMemo(
+    () =>
+      new Map(
+        (resetWatchActive ? expiringQuotas : []).map((e) => [e.bucketId, e]),
+      ),
+    [expiringQuotas, resetWatchActive],
+  );
+
+  const activeExpiring = resetWatchActive ? expiringQuotas : [];
 
   if (providers.length === 0) {
     return (
@@ -341,6 +431,16 @@ export const LiveProvidersTab: React.FC<LiveProvidersTabProps> = ({
           );
         })}
       </div>
+
+      {activeExpiring.length > 0 && (
+        <ExpiringResetBanner
+          items={activeExpiring}
+          filterId={filterId}
+          onToggleFilter={(pid) =>
+            setFilterId((prev) => (prev === pid ? "all" : pid))
+          }
+        />
+      )}
 
       {filterId !== "all" && (
         <div className="filter-active-bar">
@@ -463,6 +563,7 @@ export const LiveProvidersTab: React.FC<LiveProvidersTabProps> = ({
                         key={bucket.id}
                         bucket={bucket}
                         stats={burnMap.get(bucket.id)}
+                        expiring={expiringMap.get(bucket.id)}
                       />
                     ))}
                   </div>

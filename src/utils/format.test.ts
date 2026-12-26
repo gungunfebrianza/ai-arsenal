@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   formatCountdown,
+  formatCountdownCompact,
   formatHoursShort,
   formatRelativeTime,
   formatUnitDelta,
@@ -16,6 +17,10 @@ describe("format utilities", () => {
     expect(formatCountdown("2026-12-26T00:12:05Z", base)).toBe("12m 05s");
     expect(formatCountdown("2026-12-26T04:05:09Z", base)).toBe("4h 05m 09s");
     expect(formatCountdown("2026-12-28T03:20:00Z", base)).toBe("2d 3h 20m");
+
+    expect(formatCountdownCompact("2026-12-26T11:42:10Z", base)).toBe("11h 42m");
+    expect(formatCountdownCompact("2026-12-26T00:12:05Z", base)).toBe("12m");
+    expect(formatCountdownCompact("2026-12-25T23:59:00Z", base)).toBe("now");
   });
 
   it("formats relative timestamps cleanly", () => {

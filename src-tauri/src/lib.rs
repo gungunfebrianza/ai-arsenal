@@ -1,6 +1,7 @@
 mod models;
 mod monitor;
 mod providers;
+mod sound;
 mod storage;
 mod tray_icon;
 
@@ -14,24 +15,29 @@ use tauri::{
 };
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
-use tauri_plugin_notification::NotificationExt;
+use tauri_plugin_notification::{Action, ActionType, NotificationExt};
 use uuid::Uuid;
 
 use crate::models::{
     AppSettings, BackupPayload, DashboardPayload, ManualService, ManualServiceInput,
 };
 use crate::monitor::{
-    check_manual_service_alert, poll_once, poll_single_provider, spawn_background_poller,
-    update_tray_appearance, AppState, EVENT_STATE_UPDATED, TRAY_ID,
+    check_manual_service_alert, dispatch_notification, poll_once, poll_single_provider,
+    spawn_background_poller, update_tray_appearance, AppState, TrayMenuHandles,
+    ACTION_TYPE_QUOTA_ALERT, EVENT_STATE_UPDATED, TRAY_ID,
 };
 use crate::providers::claude::{install_bridge_plugin, remove_bridge_plugin};
 use crate::providers::codex::{shutdown_codex_client, shutdown_codex_client_sync};
+use crate::sound::{play_notification_sound, SoundCue};
 use crate::storage::AppStorage;
 use crate::tray_icon::render_quota_tray_icon;
 
 const MENU_SUMMARY: &str = "summary";
+const MENU_RESET_WATCH: &str = "reset_watch";
 const MENU_OPEN: &str = "open";
 const MENU_REFRESH: &str = "refresh";
+const MENU_SOUND: &str = "sound";
+const MENU_RESET_REMINDERS: &str = "reset_reminders";
 const MENU_AUTOSTART: &str = "autostart";
 const MENU_QUIT: &str = "quit";
 
@@ -205,6 +211,15 @@ fn clean_settings(mut settings: AppSettings) -> AppSettings {
     settings.critical_threshold_pct = settings
         .critical_threshold_pct
         .clamp(1, settings.warn_threshold_pct);
+    settings.notification_sound_volume = settings.notification_sound_volume.clamp(10, 100);
+    settings.reset_reminder_min_remaining_pct =
+        settings.reset_reminder_min_remaining_pct.clamp(1, 95);
+    if !matches!(
+        settings.notification_sound_style.as_str(),
+        "chime" | "ping" | "radar" | "system"
+    ) {
+        settings.notification_sound_style = "chime".to_string();
+    }
     if !matches!(
         settings.theme.as_str(),
         "obsidian" | "midnight" | "light" | "system"
@@ -312,7 +327,7 @@ async fn update_settings(
         )?;
     }
 
-    let (providers_snapshot, should_repoll, summary_item) = {
+    let (providers_snapshot, should_repoll, tray_handles) = {
         let mut guard = state.inner.lock().await;
         let needs_poll = cleaned.poll_interval_secs != guard.settings.poll_interval_secs
             || cleaned.agy_path_override != guard.settings.agy_path_override
@@ -323,11 +338,11 @@ async fn update_settings(
         (
             guard.providers.clone(),
             needs_poll,
-            guard.tray_summary_item.clone(),
+            guard.tray_handles.clone(),
         )
     };
 
-    update_tray_appearance(&app, &providers_snapshot, &cleaned, summary_item.as_ref());
+    update_tray_appearance(&app, &providers_snapshot, &cleaned, &tray_handles);
     if should_repoll {
         state.poll_trigger.notify_one();
     }
@@ -417,8 +432,8 @@ async fn upsert_manual_service(
         guard.storage.save_manual_services(&services_clone)?;
 
         if let Some(ref svc) = saved_svc {
-            let notif_on = guard.settings.notifications_enabled;
-            check_manual_service_alert(&app, svc, notif_on, &mut guard.alert_levels_sent);
+            let settings_clone = guard.settings.clone();
+            check_manual_service_alert(&app, svc, &settings_clone, &mut guard.alert_levels_sent);
         }
     }
 
@@ -448,8 +463,8 @@ async fn update_manual_service_value(
         guard.storage.save_manual_services(&services_clone)?;
 
         if let Some(ref svc) = updated {
-            let notif_on = guard.settings.notifications_enabled;
-            check_manual_service_alert(&app, svc, notif_on, &mut guard.alert_levels_sent);
+            let settings_clone = guard.settings.clone();
+            check_manual_service_alert(&app, svc, &settings_clone, &mut guard.alert_levels_sent);
         }
     }
 
@@ -561,7 +576,7 @@ async fn import_backup_json(app: AppHandle, json_text: String) -> Result<Dashboa
         }
     }
 
-    let (providers_snapshot, should_repoll, summary_item) = {
+    let (providers_snapshot, should_repoll, tray_handles) = {
         let mut guard = state.inner.lock().await;
         let needs_poll = cleaned_settings.poll_interval_secs != guard.settings.poll_interval_secs
             || cleaned_settings.agy_path_override != guard.settings.agy_path_override
@@ -574,7 +589,7 @@ async fn import_backup_json(app: AppHandle, json_text: String) -> Result<Dashboa
         (
             guard.providers.clone(),
             needs_poll,
-            guard.tray_summary_item.clone(),
+            guard.tray_handles.clone(),
         )
     };
 
@@ -582,7 +597,7 @@ async fn import_backup_json(app: AppHandle, json_text: String) -> Result<Dashboa
         &app,
         &providers_snapshot,
         &cleaned_settings,
-        summary_item.as_ref(),
+        &tray_handles,
     );
     if should_repoll {
         state.poll_trigger.notify_one();
@@ -618,13 +633,59 @@ async fn clear_usage_history(app: AppHandle) -> Result<DashboardPayload, String>
 }
 
 #[tauri::command]
-async fn send_test_notification(app: AppHandle) -> Result<(), String> {
-    app.notification()
-        .builder()
-        .title("AI Arsenal Alert Test")
-        .body("Low-quota notifications are active and ready.")
-        .show()
-        .map_err(|e| e.to_string())
+async fn play_test_sound(
+    app: AppHandle,
+    style: Option<String>,
+    volume: Option<u8>,
+    cue: Option<String>,
+) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    let (default_style, default_vol) = {
+        let guard = state.inner.lock().await;
+        (
+            guard.settings.notification_sound_style.clone(),
+            guard.settings.notification_sound_volume,
+        )
+    };
+    let resolved_style = style.unwrap_or(default_style);
+    let resolved_vol = volume.unwrap_or(default_vol).clamp(10, 100);
+    let resolved_cue = match cue.as_deref() {
+        Some("reset") => SoundCue::ResetReminder,
+        Some("urgent") => SoundCue::ResetUrgent,
+        Some("warn") => SoundCue::LowQuotaWarn,
+        Some("critical") => SoundCue::LowQuotaCritical,
+        _ => SoundCue::Test,
+    };
+
+    play_notification_sound(&resolved_style, resolved_cue, resolved_vol);
+    Ok(())
+}
+
+#[tauri::command]
+async fn send_test_notification(app: AppHandle, kind: Option<String>) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    let settings = {
+        let guard = state.inner.lock().await;
+        guard.settings.clone()
+    };
+
+    if kind.as_deref() == Some("reset") {
+        dispatch_notification(
+            &app,
+            "12 Hours Before Reset: AI Arsenal Preview",
+            "Coding agents still have unused weekly quota · hourly reminders active for the final 12h. Click to inspect.",
+            Some(SoundCue::ResetReminder),
+            &settings,
+        )
+    } else {
+        dispatch_notification(
+            &app,
+            "AI Arsenal Alert Test",
+            "Tray notifications, reset reminders, and sound alerts are active and ready.",
+            Some(SoundCue::Test),
+            &settings,
+        )
+    }
 }
 
 #[tauri::command]
@@ -659,10 +720,30 @@ pub fn run() {
                 .expect("failed to resolve app data dir");
             let storage = AppStorage::new(app_data_dir);
             let app_state = AppState::new(storage);
-            let initial_shortcut = {
+            let (initial_shortcut, initial_sound_on, initial_reset_reminders_on) = {
                 let inner = app_state.inner.blocking_lock();
-                inner.settings.global_shortcut.clone()
+                (
+                    inner.settings.global_shortcut.clone(),
+                    inner.settings.notification_sound_enabled,
+                    inner.settings.reset_reminders_enabled,
+                )
             };
+
+            let _ = app.notification().register_action_types(vec![
+                ActionType::builder(ACTION_TYPE_QUOTA_ALERT)
+                    .actions(vec![Action::builder("open", "Open AI Arsenal").build()])
+                    .build(),
+            ]);
+
+            let handle_for_notif = app.handle().clone();
+            let _ = app.notification().on_action(move |performed| {
+                if performed.action_id() == "tap" || performed.action_id() == "open" {
+                    let main_handle = handle_for_notif.clone();
+                    let _ = handle_for_notif.run_on_main_thread(move || {
+                        show_flyout(&main_handle, None);
+                    });
+                }
+            });
 
             let autostart_checked = app.autolaunch().is_enabled().unwrap_or(false);
 
@@ -673,12 +754,35 @@ pub fn run() {
                 false,
                 None::<&str>,
             )?;
+            let reset_watch_item = MenuItem::with_id(
+                app,
+                MENU_RESET_WATCH,
+                "Reset Watch: Checking...",
+                false,
+                None::<&str>,
+            )?;
             let sep0 = PredefinedMenuItem::separator(app)?;
             let open_item =
                 MenuItem::with_id(app, MENU_OPEN, "Open AI Arsenal", true, None::<&str>)?;
             let refresh_item =
                 MenuItem::with_id(app, MENU_REFRESH, "Refresh Now", true, None::<&str>)?;
             let sep1 = PredefinedMenuItem::separator(app)?;
+            let sound_item = CheckMenuItem::with_id(
+                app,
+                MENU_SOUND,
+                "Notification Sound",
+                true,
+                initial_sound_on,
+                None::<&str>,
+            )?;
+            let reset_reminders_item = CheckMenuItem::with_id(
+                app,
+                MENU_RESET_REMINDERS,
+                "Reset Reminders (24h / 12h / Hourly)",
+                true,
+                initial_reset_reminders_on,
+                None::<&str>,
+            )?;
             let autostart_item = CheckMenuItem::with_id(
                 app,
                 MENU_AUTOSTART,
@@ -694,7 +798,12 @@ pub fn run() {
             {
                 let mut inner = app_state.inner.blocking_lock();
                 inner.autostart_menu_item = Some(autostart_item.clone());
-                inner.tray_summary_item = Some(summary_item.clone());
+                inner.tray_handles = TrayMenuHandles {
+                    summary_item: Some(summary_item.clone()),
+                    reset_item: Some(reset_watch_item.clone()),
+                    sound_item: Some(sound_item.clone()),
+                    reset_reminders_item: Some(reset_reminders_item.clone()),
+                };
             }
             app.manage(app_state);
 
@@ -702,10 +811,13 @@ pub fn run() {
                 app,
                 &[
                     &summary_item,
+                    &reset_watch_item,
                     &sep0,
                     &open_item,
                     &refresh_item,
                     &sep1,
+                    &sound_item,
+                    &reset_reminders_item,
                     &autostart_item,
                     &sep2,
                     &quit_item,
@@ -715,7 +827,7 @@ pub fn run() {
             let autostart_item_handle = autostart_item.clone();
 
             TrayIconBuilder::with_id(TRAY_ID)
-                .icon(render_quota_tray_icon(None, false))
+                .icon(render_quota_tray_icon(None, false, false))
                 .tooltip("AI Arsenal — Monitoring Antigravity, Codex & Claude")
                 .menu(&menu)
                 .show_menu_on_left_click(false)
@@ -725,6 +837,50 @@ pub fn run() {
                         let handle = app.clone();
                         tauri::async_runtime::spawn(async move {
                             let _ = poll_once(&handle).await;
+                        });
+                    }
+                    MENU_SOUND => {
+                        let handle = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let state = handle.state::<AppState>();
+                            let (providers_snapshot, updated_settings, tray_handles) = {
+                                let mut guard = state.inner.lock().await;
+                                guard.settings.notification_sound_enabled =
+                                    !guard.settings.notification_sound_enabled;
+                                let next = guard.settings.clone();
+                                let _ = guard.storage.save_settings(&next);
+                                (guard.providers.clone(), next, guard.tray_handles.clone())
+                            };
+                            update_tray_appearance(
+                                &handle,
+                                &providers_snapshot,
+                                &updated_settings,
+                                &tray_handles,
+                            );
+                            let payload = state.build_payload(&handle).await;
+                            let _ = handle.emit(EVENT_STATE_UPDATED, &payload);
+                        });
+                    }
+                    MENU_RESET_REMINDERS => {
+                        let handle = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let state = handle.state::<AppState>();
+                            let (providers_snapshot, updated_settings, tray_handles) = {
+                                let mut guard = state.inner.lock().await;
+                                guard.settings.reset_reminders_enabled =
+                                    !guard.settings.reset_reminders_enabled;
+                                let next = guard.settings.clone();
+                                let _ = guard.storage.save_settings(&next);
+                                (guard.providers.clone(), next, guard.tray_handles.clone())
+                            };
+                            update_tray_appearance(
+                                &handle,
+                                &providers_snapshot,
+                                &updated_settings,
+                                &tray_handles,
+                            );
+                            let payload = state.build_payload(&handle).await;
+                            let _ = handle.emit(EVENT_STATE_UPDATED, &payload);
                         });
                     }
                     MENU_AUTOSTART => {
@@ -839,6 +995,7 @@ pub fn run() {
             import_backup_json,
             set_claude_bridge,
             clear_usage_history,
+            play_test_sound,
             send_test_notification,
             hide_window,
             quit_app
@@ -906,6 +1063,9 @@ mod tests {
         assert_eq!(settings.poll_interval_secs, 15);
         assert_eq!(settings.critical_threshold_pct, 10);
         assert_eq!(settings.theme, "obsidian");
+        assert_eq!(settings.notification_sound_style, "chime");
+        assert_eq!(settings.notification_sound_volume, 75);
+        assert!(settings.reset_reminders_enabled);
         assert_eq!(services.len(), 2);
         assert_ne!(services[0].id, services[1].id);
         assert_eq!(services[0].name, "Cursor");
@@ -914,5 +1074,19 @@ mod tests {
         assert!((services[0].max_value - 1.0).abs() < 0.001);
         assert!((services[0].current_value - 1.0).abs() < 0.001);
         assert_eq!(services[0].alert_below_pct, Some(95));
+    }
+
+    #[test]
+    fn clean_settings_sanitizes_sound_and_reset_reminder_options() {
+        let dirty = AppSettings {
+            notification_sound_style: "invalid-style".to_string(),
+            notification_sound_volume: 0,
+            reset_reminder_min_remaining_pct: 250,
+            ..AppSettings::default()
+        };
+        let cleaned = clean_settings(dirty);
+        assert_eq!(cleaned.notification_sound_style, "chime");
+        assert_eq!(cleaned.notification_sound_volume, 10);
+        assert_eq!(cleaned.reset_reminder_min_remaining_pct, 95);
     }
 }

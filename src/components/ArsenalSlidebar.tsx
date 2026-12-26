@@ -8,6 +8,7 @@ import {
 
 interface ArsenalSlidebarProps {
   value: number;
+  min?: number;
   max: number;
   unit: ManualUnit;
   displayMode?: ManualDisplayMode;
@@ -15,6 +16,7 @@ interface ArsenalSlidebarProps {
   step?: number;
   compact?: boolean;
   hideSteppers?: boolean;
+  disableHealthColors?: boolean;
   /** Increment to trigger a brief visual shimmer pulse (e.g. after Refill/Reset) */
   pulseKey?: number;
   onChange: (nextValue: number) => void;
@@ -28,6 +30,7 @@ const MILESTONES = [0, 0.25, 0.5, 0.75, 1];
 export const ArsenalSlidebar: React.FC<ArsenalSlidebarProps> = React.memo(
   ({
     value,
+    min = 0,
     max,
     unit,
     displayMode = "remaining",
@@ -35,18 +38,21 @@ export const ArsenalSlidebar: React.FC<ArsenalSlidebarProps> = React.memo(
     step,
     compact = false,
     hideSteppers = false,
+    disableHealthColors = false,
     pulseKey = 0,
     onChange,
     onCommit,
   }) => {
     const safeMax = Math.max(1, max);
-    const clamped = Math.max(0, Math.min(safeMax, value));
+    const safeMin = Math.max(0, Math.min(min, safeMax));
+    const clamped = Math.max(safeMin, Math.min(safeMax, value));
     const ratio = clamped / safeMax;
 
     // Health ratio: in "remaining" mode high = healthy; in "used" mode high = warning
     const healthRatio = displayMode === "remaining" ? ratio : 1 - ratio;
-    const isLowHealth = healthRatio < 0.2;
-    const isWarnHealth = healthRatio >= 0.2 && healthRatio < 0.35;
+    const isLowHealth = !disableHealthColors && healthRatio < 0.2;
+    const isWarnHealth =
+      !disableHealthColors && healthRatio >= 0.2 && healthRatio < 0.35;
     const baseAccent = accentColor ?? getHealthColor(healthRatio);
     const activeColor = isLowHealth ? "#ef4444" : baseAccent;
 
@@ -88,9 +94,9 @@ export const ArsenalSlidebar: React.FC<ArsenalSlidebarProps> = React.memo(
         const snapped = Math.round(raw / computedStep) * computedStep;
         const precision = unit === "usd" ? 100 : 1;
         const rounded = Math.round(snapped * precision) / precision;
-        return Math.max(0, Math.min(safeMax, rounded));
+        return Math.max(safeMin, Math.min(safeMax, rounded));
       },
-      [computedStep, safeMax, unit],
+      [computedStep, safeMax, safeMin, unit],
     );
 
     // Non-passive native wheel listener: only adjusts when focused OR Shift/Alt is held,
@@ -181,8 +187,8 @@ export const ArsenalSlidebar: React.FC<ArsenalSlidebarProps> = React.memo(
       if (e.key === "ArrowRight" || e.key === "ArrowUp") delta = computedStep * big;
       if (e.key === "ArrowLeft" || e.key === "ArrowDown") delta = -computedStep * big;
       if (e.key === "Home") {
-        onChange(0);
-        onCommit?.(0);
+        onChange(safeMin);
+        onCommit?.(safeMin);
         e.preventDefault();
         return;
       }
@@ -217,7 +223,7 @@ export const ArsenalSlidebar: React.FC<ArsenalSlidebarProps> = React.memo(
     const commitManualInput = () => {
       const parsed = parseFloat(draftNumber);
       if (!Number.isNaN(parsed)) {
-        const next = Math.max(0, Math.min(safeMax, parsed));
+        const next = Math.max(safeMin, Math.min(safeMax, parsed));
         onChange(next);
         onCommit?.(next);
       }
@@ -246,7 +252,7 @@ export const ArsenalSlidebar: React.FC<ArsenalSlidebarProps> = React.memo(
           ref={trackRef}
           role="slider"
           tabIndex={0}
-          aria-valuemin={0}
+          aria-valuemin={safeMin}
           aria-valuemax={safeMax}
           aria-valuenow={clamped}
           className="sb-rail-wrap"
