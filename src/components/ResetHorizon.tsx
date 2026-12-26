@@ -1,11 +1,8 @@
 import React, { useMemo, useState } from "react";
 import { Clock } from "lucide-react";
 import type { ProviderSnapshot } from "../types";
-import {
-  formatCountdownCompact,
-  formatLocalResetClock,
-} from "../utils/format";
-import { useMinuteClockMs } from "./ClockText";
+import { formatLocalResetClock } from "../utils/format";
+import { CountdownText, useMinuteClockMs } from "./ClockText";
 
 interface ResetHorizonProps {
   providers: ProviderSnapshot[];
@@ -127,9 +124,13 @@ export const ResetHorizon: React.FC<ResetHorizonProps> = React.memo(
               {activeNode.remainingPct}%
             </span>
             <span className="horizon-readout-time">
-              {hoveredId
-                ? formatLocalResetClock(activeNode.resetTime)
-                : `in ${formatCountdownCompact(activeNode.resetTime, nowMs)}`}
+              {hoveredId ? (
+                formatLocalResetClock(activeNode.resetTime)
+              ) : (
+                <>
+                  in <CountdownText isoTime={activeNode.resetTime} compact />
+                </>
+              )}
             </span>
           </span>
         </div>

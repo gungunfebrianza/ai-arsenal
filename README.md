@@ -11,7 +11,7 @@
 ![React 19](https://img.shields.io/badge/React-19%20%2B%20TS-61DAFB?style=flat-square&logo=react&logoColor=black)
 ![Windows 11](https://img.shields.io/badge/Windows-10%20%2F%2011-0078D6?style=flat-square&logo=windows&logoColor=white)
 ![macOS](https://img.shields.io/badge/macOS-12%2B%20Apple%20Silicon%20%2F%20Intel-000000?style=flat-square&logo=apple&logoColor=white)
-![Binary Size](https://img.shields.io/badge/Binary-~11.4%20MB-10B981?style=flat-square)
+![macOS Bundle](https://img.shields.io/badge/macOS%20App-~5.7%20MB-10B981?style=flat-square)
 ![Audit](https://img.shields.io/badge/npm%20audit-0%20vulnerabilities-10B981?style=flat-square)
 
 **A razor-sharp, native Windows & macOS system tray / menu bar HUD for monitoring your live AI quotas — Antigravity, OpenAI Codex, Claude Code, and every custom AI credit pool in your stack.**
@@ -76,30 +76,36 @@
 
 ## ✨ Key Features
 
-### 1. Live Multi-Provider Telemetry (Zero Hacks, Official Interfaces Only)
+### 1. Live Multi-Provider Telemetry & Mission Control HUD (Zero Hacks, Official Interfaces Only)
 
 | Provider | Data Source | What It Tracks | Refresh Strategy |
 | :--- | :--- | :--- | :--- |
-| **Google Antigravity** | Official `agy usage --json` CLI (auto-discovered on macOS & Windows) | **Gemini Models** (5h & weekly) + **Partner Models via Antigravity** (5h & weekly), exact reset countdowns, burn rate & sparklines | Concurrent background poll (configurable 30s–10m) |
-| **OpenAI Codex** | Persistent official `codex app-server --stdio` JSON-RPC (`account/rateLimits/read`) | ChatGPT plan tier, **5-hour** & **weekly** remaining %, reset countdowns, credits & access status | Persistent background stdout reader (`<50ms` reads, clean `Drop` shutdown) |
-| **Claude Code** | Incremental `~/.claude/projects/**/*.jsonl` scanner + non-invasive `statusline-toolkit` plugin | Deduplicated **5h & 7d** tokens/turns, **7-Day Activity Bars**, active model, context %, session cost, and exact **Anthropic 5h & 7d %** quota | Incremental byte-offset cache + `<1s` fast-path file watcher |
+| **Google Antigravity** | Official `agy usage --json` CLI (auto-discovered on macOS & Windows) | **Gemini Models** (5h & weekly) + **Partner Models via Antigravity** (5h & weekly), exact reset countdowns, burn rate & predictive sparklines | Concurrent background poll (configurable 30s–10m) |
+| **OpenAI Codex** | Persistent official `codex app-server --stdio` JSON-RPC (`account/rateLimits/read`) | ChatGPT plan tier, **5-hour** & **weekly** remaining %, reset countdowns, credits & access status | Persistent background stdout/stderr reader (`<50ms` reads, clean `Drop` shutdown) |
+| **Claude Code** | Incremental `~/.claude/projects/**/*.jsonl` scanner + PID-safe `statusline-toolkit` plugin | Deduplicated **5h & 7d** tokens/turns, interactive **7-Day Activity Bars**, active model, context %, session cost, and exact **Anthropic 5h & 7d %** quota | Incremental byte-offset cache + zero-polling OS FSEvents watcher (`<200ms`) |
+
+- **Zero-Scroll Bento / Detailed HUD**: Switch between a side-by-side 2-column Bento layout (fitting all 3 live agents above the fold) and Detailed view.
+- **Tactical Agent Advisor**: Live routing pill highlighting unused expiring weekly quotas (`BURN FIRST`), hot burn rates (`SWITCH TO`), or highest healthy reserve (`OPTIMAL`).
+- **Reset Horizon Timeline**: Logarithmic `Now → 5h → 24h → 7d` visual radar plotting every active reset window with instant local-time hover readouts.
+- **Predictive Sparklines**: Auto-scaled trend lines with dashed depletion forecasts (`DEPLETES EARLY` indicator when burn rate outpaces reset).
 
 ### 2. Unique 24-Cell Plasma Slidebar (`My Arsenal`)
 Track **Cursor Pro**, **OpenRouter Credits**, **Midjourney GPU Minutes**, **DeepSeek API**, **Perplexity**, or any custom AI pool (`%`, `Credits`, `USD ($)`, or `Requests`):
-- **Tactile Energy Rail**: 24 illuminated LED cells with magnetic 25% milestone snaps (hold `Shift` for free precision).
+- **Tactile Energy Rail**: 24 illuminated LED cells with magnetic 25% milestone snaps (hold `Shift` for free precision) and debounced MacBook trackpad commits.
 - **Floating Telemetry Pill**: Tracks the thumb while dragging and displays the live value plus real-time delta (`-120 req`, `+$4.50`), edge-clamped so it never clips.
 - **Adaptive Health Glow**: Preserves your service's brand accent normally, then switches to a pulsing crimson warning glow when remaining balance drops below `20%`.
-- **Multiple Input Modes**: Drag, click + scroll wheel, keyboard arrows (`Home`/`End`/`Shift+Arrow`), quick `-10% / - / + / +10%` chips, click-to-type exact value, and instant **Refill/Reset** with shimmer feedback.
-- **Per-Service Low-Balance Alerts**: Optional custom notification threshold per manual service + Compact/Expanded view toggle and persisted reordering.
+- **Clean Card Ergonomics**: Pool summary strip (prepaid USD + low-balance count), grip-handle drag-and-drop reordering, hover-revealed glass action capsules, quick `-10% / - / + / +10%` chips, click-to-type exact value, and instant **Refill/Reset** with shimmer feedback.
+- **Per-Service Low-Balance Alerts**: Optional custom notification threshold per manual service + Compact/Expanded view toggle.
 
 ### 3. Native Windows 10/11 & macOS Menu Bar Craft
-- **Dynamic 64×64 High-DPI Tray / Menu Bar Icon**: Pure Rust anti-aliased RGBA radial ring with bold `5×7` scaled percentage digits — emerald (`≥50%`), amber (`20–49%`), crimson (`<20%`), scaled crisply on Retina and high-DPI displays.
-- **Native Rounded Flyout & Multi-Space Positioning**: Hardware-accelerated Windows 11 `DwmSetWindowAttribute` (`DWMWCP_ROUND`) on Windows, and Dock-hidden `ActivationPolicy::Accessory` rounded popover anchored below the menu bar (visible across all Spaces) on macOS.
-- **Native Audio Alerts**: Zero-dependency synthesized chime/ping/radar PCM16 audio + OS system sounds via `winmm` on Windows and `afplay` on macOS.
-- **Zero Background CPU Waste**: Visibility-aware isolated 1-second clock (`useSyncExternalStore`) pauses completely when hidden.
-- **Global Hotkey & Quick Dismiss**: Press `Ctrl+Shift+A` (`⌃⇧A` on macOS, customizable in Settings) from any app to toggle AI Arsenal; press `Esc` to dismiss drawers or hide back to the tray / menu bar.
-- **Low-Quota Desktop Notifications**: Native Windows & macOS notifications with configurable warning/critical thresholds, hysteresis, and automatic reset after quota refresh.
-- **Start at Login & Backups**: Bidirectional auto-start toggle (Windows Registry / macOS `LaunchAgent`), plus timestamped atomic **Save Backup** (to Downloads), **Copy JSON**, and validated **Import JSON** restore.
+- **5 Built-In Themes**: **Obsidian**, **Midnight**, **Frosted Glass** (macOS translucency), **Light**, and **System**.
+- **Dynamic 64×64 High-DPI Tray / Menu Bar Icon**: Pure Rust anti-aliased RGBA radial ring with bold `5×7` scaled percentage digits — emerald (`≥50%`), amber (`20–49%`), crimson (`<20%`), memoized to skip redundant redraws.
+- **Native Rounded Flyout & Mixed-DPI Multi-Monitor Support**: Hardware-accelerated Windows 11 `DwmSetWindowAttribute` (`DWMWCP_ROUND`) on Windows, and Dock-hidden `ActivationPolicy::Accessory` rounded popover anchored below the menu bar (visible across all Spaces, Retina + 1× display aware) on macOS.
+- **Segmented Settings Studio & Live CLI Diagnostics**: 3 zero-scroll sub-tabs (`General`, `Alerts & Sound`, `CLIs & Data`) with a 7-bar acoustic visualizer, live detected CLI path badges + 1-click Re-scan, and crash-safe `sync_all()` + rolling `.bak` storage recovery.
+- **Native Audio Alerts**: Zero-dependency synthesized chime/ping/radar PCM16 audio + OS system sounds via `winmm` on Windows and `afplay -v` on macOS.
+- **Zero Background CPU Waste**: Visibility-aware clock (`useSyncExternalStore` + native `arsenal://visibility` events) pauses completely when hidden in the tray / menu bar, and native FSEvents eliminates idle disk polling.
+- **Low-Quota & Reset Reminders**: Native Windows & macOS notifications with configurable warning/critical thresholds plus 24h / 12h / hourly unused-quota reset reminders.
+- **Start at Login & Backups**: Bidirectional auto-start toggle (Windows Registry / macOS `LaunchAgent`), plus crash-safe atomic **Save Backup** (to Downloads), **Copy JSON**, and rollback-safe **Import JSON** restore.
 
 ---
 
@@ -143,11 +149,12 @@ flowchart LR
 | Action | Shortcut / Interaction |
 | :--- | :--- |
 | Toggle AI Arsenal from anywhere | `Ctrl + Shift + A` (`⌃⇧A` on macOS, customizable in Settings) |
+| Switch tabs | `⌘1` / `⌘2` / `⌘3` or `⌘,` (`Ctrl+1/2/3` on Windows) |
+| Refresh now / Pin flyout | `⌘R` / `⌘P` (`Ctrl+R` / `Ctrl+P` on Windows) |
+| Focus Antigravity / Codex / Claude / All | `1` / `2` / `3` / `0` on Live Quota (or click Pulse ring) |
 | Close drawer or hide to tray / menu bar | `Esc` |
-| Pin flyout open (disable auto-hide on blur) | Click **Pin** icon in top bar |
-| Focus a single provider | Click its radial ring in the **Arsenal Pulse** strip |
 | Free-precision slidebar drag (bypass 25% snaps) | Hold `Shift` while dragging |
-| Fine-tune slidebar via scroll wheel | Click/focus rail (or hold `Shift`/`Alt`) + scroll |
+| Fine-tune slidebar via scroll wheel / trackpad | Click/focus rail (or hold `Shift`/`Alt`) + scroll |
 | Keyboard scrub on slidebar | `←` / `→` (`Shift` for 5×), `Home` (0%), `End` (100%) |
 | Type exact numeric value | Click the numeric readout under any slidebar |
 
@@ -234,12 +241,14 @@ ai-arsenal/
 │   └── capture-showcase.mjs        # Reproducible 2x screenshot & motion GIF capture
 ├── src/                            # React 19 + TypeScript tray / menu bar flyout
 │   ├── components/
-│   │   ├── ArsenalSlidebar.tsx     # 24-cell glowing Plasma Slidebar
-│   │   ├── ClockText.tsx           # Visibility-aware isolated countdown clock
-│   │   ├── LiveProvidersTab.tsx    # Arsenal Pulse, quota cards & 7-Day Activity bars
-│   │   ├── ManualServicesTab.tsx   # Custom AI tracker with presets, alerts & reorder
-│   │   ├── SettingsTab.tsx         # Themes, hotkeys, alerts, bridge & JSON backups
-│   │   └── Sparkline.tsx           # Memoized SVG area sparkline
+│   │   ├── ArsenalSlidebar.tsx     # 24-cell glowing Plasma Slidebar (debounced trackpad)
+│   │   ├── ClockText.tsx           # Visibility-aware 1s & 60s quantized clock hooks
+│   │   ├── LiveProvidersTab.tsx    # Bento/Detailed HUD, Pulse strip & 7-Day inspector
+│   │   ├── ManualServicesTab.tsx   # Custom AI tracker with drag-reorder & hover capsules
+│   │   ├── ResetHorizon.tsx        # Logarithmic Now → 5h → 24h → 7d reset radar
+│   │   ├── SettingsTab.tsx         # 3-tab Settings Studio, acoustic visualizer & CLI status
+│   │   ├── Sparkline.tsx           # Auto-scaled SVG sparkline + depletion forecast
+│   │   └── TacticalAdvisor.tsx     # Live optimal coding-agent routing pill
 │   ├── utils/
 │   │   ├── format.ts               # Formatters + Vitest suite (format.test.ts)
 │   │   └── platform.ts             # macOS / Windows runtime platform helpers

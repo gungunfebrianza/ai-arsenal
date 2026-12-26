@@ -495,6 +495,10 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
                     className="drag-grip-btn"
                     title="Drag card to reorder (or press ↑ / ↓)"
                     aria-label={`Reorder ${svc.name}`}
+                    onMouseEnter={() => setArmedDragId(svc.id)}
+                    onMouseLeave={() => {
+                      if (!draggingId) setArmedDragId(null);
+                    }}
                     onPointerDown={() => setArmedDragId(svc.id)}
                     onKeyDown={(e) => {
                       if (e.key === "ArrowUp") {

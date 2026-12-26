@@ -5,8 +5,8 @@ import type {
   ExpiringQuotaInfo,
   ProviderSnapshot,
 } from "../types";
-import { formatCountdownCompact, formatHoursShort } from "../utils/format";
-import { useMinuteClockMs } from "./ClockText";
+import { formatHoursShort } from "../utils/format";
+import { CountdownText, useMinuteClockMs } from "./ClockText";
 
 interface TacticalAdvisorProps {
   providers: ProviderSnapshot[];
@@ -21,6 +21,7 @@ interface Advice {
   badge: string;
   headline: string;
   detail: string;
+  countdownIso?: string;
   targetProviderId: string | null;
 }
 
@@ -71,12 +72,12 @@ export const TacticalAdvisor: React.FC<TacticalAdvisorProps> = React.memo(
 
       if (liveExpiring.length > 0) {
         const top = liveExpiring[0];
-        const leftStr = formatCountdownCompact(top.resetTime, nowMs);
         return {
           tone: "amber",
           badge: "BURN FIRST",
           headline: `${shortName(top.providerId, top.providerName)} ${top.remainingPct}%`,
-          detail: `Unused quota resets in ${leftStr}`,
+          detail: "Unused quota resets in ",
+          countdownIso: top.resetTime,
           targetProviderId: top.providerId,
         };
       }
@@ -193,7 +194,12 @@ export const TacticalAdvisor: React.FC<TacticalAdvisorProps> = React.memo(
         <span className="advisor-copy">
           <strong>{advice.headline}</strong>
           <span className="advisor-sep">·</span>
-          <span className="advisor-detail">{advice.detail}</span>
+          <span className="advisor-detail">
+            {advice.detail}
+            {advice.countdownIso && (
+              <CountdownText isoTime={advice.countdownIso} compact />
+            )}
+          </span>
         </span>
         {clickable && <ArrowRight size={11} className="advisor-arrow" />}
       </button>
