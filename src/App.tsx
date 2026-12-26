@@ -6,6 +6,8 @@ import {
   ClipboardCopy,
   Command,
   LayoutGrid,
+  Maximize2,
+  Minimize2,
   Minus,
   Pin,
   PinOff,
@@ -34,6 +36,7 @@ import {
   sendTestNotification,
   setAutostart,
   setClaudeBridge,
+  setMiniMode,
   setWindowTheme,
   updateManualServiceValue,
   updateSettings,
@@ -79,6 +82,9 @@ const DEFAULT_SETTINGS: AppSettings = {
   globalShortcut: "Ctrl+Shift+A",
   agyPathOverride: null,
   codexPathOverride: null,
+  deepseekApiKey: null,
+  openrouterApiKey: null,
+  windowsAcrylic: false,
 };
 
 function formatIpcError(err: unknown): string {
@@ -117,8 +123,14 @@ export const App: React.FC = () => {
   });
   const [refreshing, setRefreshing] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [miniMode, setMiniModeState] = useState(false);
+  const [previewTheme, setPreviewTheme] = useState<ThemeMode | null>(null);
+  const [focusedManualId, setFocusedManualId] = useState<string | null>(null);
   const [windowVisible, setWindowVisible] = useState(true);
-  const [deletedUndo, setDeletedUndo] = useState<ManualService | null>(null);
+  const [deletedUndo, setDeletedUndo] = useState<{
+    svc: ManualService;
+    index: number;
+  } | null>(null);
   const [errorToast, setErrorToast] = useState<string | null>(null);
   const [successToast, setSuccessToast] = useState<string | null>(null);
   const shellRef = useRef<HTMLDivElement>(null);
@@ -164,22 +176,24 @@ export const App: React.FC = () => {
     return () => window.clearTimeout(t);
   }, [deletedUndo]);
 
-  // Sync theme token to root element & native Windows 11 DWM chrome
+  // Sync theme token (or live hover preview) to root element & native Windows 11 DWM chrome
   useEffect(() => {
-    const mode = data.settings.theme ?? "obsidian";
+    const mode = previewTheme ?? data.settings.theme ?? "obsidian";
     const mq = window.matchMedia("(prefers-color-scheme: light)");
     const apply = () => {
       const resolved =
         mode === "system" ? (mq.matches ? "light" : "obsidian") : mode;
       document.documentElement.dataset.theme = resolved;
-      setWindowTheme(resolved).catch(() => {});
+      setWindowTheme(resolved, data.settings.windowsAcrylic ?? false).catch(
+        () => {},
+      );
     };
     apply();
     if (mode === "system") {
       mq.addEventListener("change", apply);
       return () => mq.removeEventListener("change", apply);
     }
-  }, [data.settings.theme]);
+  }, [data.settings.theme, data.settings.windowsAcrylic, previewTheme]);
 
   // Re-trigger flyout reveal animation & deterministically pause/resume 1s clock
   // via both DOM visibilitychange and native Tauri window visibility events (macOS WKWebView)
@@ -308,6 +322,24 @@ export const App: React.FC = () => {
     });
   }, [data.settings, handleUpdateSettings]);
 
+  const handleToggleMiniMode = useCallback(() => {
+    setMiniModeState((prev) => {
+      const next = !prev;
+      if (next) setTab("live");
+      setMiniMode(next).catch(() => {});
+      return next;
+    });
+  }, []);
+
+  const handleFocusManualService = useCallback((id: string) => {
+    if (miniMode) {
+      setMiniModeState(false);
+      setMiniMode(false).catch(() => {});
+    }
+    setTab("manual");
+    setFocusedManualId(id);
+  }, [miniMode]);
+
   const handleSetTheme = useCallback(
     async (theme: ThemeMode) => {
       await handleUpdateSettings({ ...data.settings, theme });
@@ -395,6 +427,11 @@ export const App: React.FC = () => {
           handleTogglePin();
           return;
         }
+        if (e.key.toLowerCase() === "m") {
+          e.preventDefault();
+          handleToggleMiniMode();
+          return;
+        }
         if (e.shiftKey && e.key.toLowerCase() === "c") {
           e.preventDefault();
           handleCopyFleetStatus();
@@ -429,6 +466,7 @@ export const App: React.FC = () => {
     data.providers,
     handleCopyFleetStatus,
     handleRefresh,
+    handleToggleMiniMode,
     handleTogglePin,
     isMac,
     paletteOpen,
@@ -464,19 +502,19 @@ export const App: React.FC = () => {
   );
 
   const handleDeleteManual = useCallback(
-    async (svc: ManualService) => {
+    async (svc: ManualService, index: number) => {
       await runPayloadAction(() => deleteManualService(svc.id));
-      setDeletedUndo(svc);
+      setDeletedUndo({ svc, index });
     },
     [runPayloadAction],
   );
 
   const handleUndoDelete = useCallback(async () => {
     if (!deletedUndo) return;
-    const restore = deletedUndo;
+    const { svc: restore, index } = deletedUndo;
     setDeletedUndo(null);
-    await runPayloadAction(() =>
-      upsertManualService({
+    try {
+      const afterCreate = await upsertManualService({
         id: null,
         name: restore.name,
         subtitle: restore.subtitle,
@@ -489,12 +527,35 @@ export const App: React.FC = () => {
         resetLabel: restore.resetLabel,
         resetAt: restore.resetAt,
         remindBeforeReset: restore.remindBeforeReset,
+        reminderLeadHours: restore.reminderLeadHours ?? 24,
+        dashboardUrl: restore.dashboardUrl ?? null,
+        staleCheckinDays: restore.staleCheckinDays ?? null,
+        autoRenewPrompt: restore.autoRenewPrompt ?? true,
         notes: restore.notes,
         alertBelowPct: restore.alertBelowPct,
-      }),
-    );
-    reportSuccess(`Restored ${restore.name}`);
-  }, [deletedUndo, reportSuccess, runPayloadAction]);
+      });
+      // Re-insert restored item at its original slot if it wasn't at the end
+      const created =
+        afterCreate.manualServices[afterCreate.manualServices.length - 1];
+      if (
+        created &&
+        index >= 0 &&
+        index < afterCreate.manualServices.length - 1
+      ) {
+        const ids = afterCreate.manualServices
+          .map((s) => s.id)
+          .filter((id) => id !== created.id);
+        ids.splice(index, 0, created.id);
+        const reordered = await reorderManualServices(ids);
+        applyPayload(reordered);
+      } else {
+        applyPayload(afterCreate);
+      }
+      reportSuccess(`Restored ${restore.name}`);
+    } catch (err) {
+      reportError(err);
+    }
+  }, [applyPayload, deletedUndo, reportError, reportSuccess]);
 
   const handleClearHistory = useCallback(
     () => runPayloadAction(() => clearUsageHistory()),
@@ -616,10 +677,12 @@ export const App: React.FC = () => {
     isHealthy,
   ]);
 
+  const tabIdx = tab === "live" ? 0 : tab === "manual" ? 1 : 2;
+
   return (
     <div
       ref={shellRef}
-      className={`app-shell is-revealing ${windowVisible ? "" : "is-window-hidden"}`}
+      className={`app-shell is-revealing ${windowVisible ? "" : "is-window-hidden"} ${miniMode ? "is-mini-mode" : ""}`}
     >
       <div
         className="fleet-spectrum-bar"
@@ -665,17 +728,21 @@ export const App: React.FC = () => {
           </button>
           <button
             type="button"
-            className="chrome-btn"
-            onClick={handleCopyFleetStatus}
+            className={`chrome-btn ${miniMode ? "is-active-soft" : ""}`}
+            onClick={handleToggleMiniMode}
             title={
-              isMac
-                ? "Copy fleet status snapshot (⌘⇧C)"
-                : "Copy fleet status snapshot (Ctrl+Shift+C)"
+              miniMode
+                ? isMac
+                  ? "Expand to Full HUD (⌘M)"
+                  : "Expand to Full HUD (Ctrl+M)"
+                : isMac
+                  ? "Compact Mini HUD (⌘M)"
+                  : "Compact Mini HUD (Ctrl+M)"
             }
           >
-            <ClipboardCopy size={13} />
+            {miniMode ? <Maximize2 size={13} /> : <Minimize2 size={13} />}
           </button>
-          {tab === "live" && (
+          {!miniMode && tab === "live" && (
             <button
               type="button"
               className={`chrome-btn ${hudDensity === "bento" ? "is-active-soft" : ""}`}
@@ -733,38 +800,45 @@ export const App: React.FC = () => {
         </div>
       </header>
 
-      <nav className="nav-tabs" aria-label="AI Arsenal sections">
-        <button
-          type="button"
-          className={`nav-tab ${tab === "live" ? "is-active" : ""}`}
-          onClick={() => setTab("live")}
-          title={isMac ? "Live Quota (⌘1)" : "Live Quota (Ctrl+1)"}
+      {!miniMode && (
+        <nav
+          className="nav-tabs"
+          aria-label="AI Arsenal sections"
+          style={{ "--active-tab-idx": tabIdx } as React.CSSProperties}
         >
-          <Activity size={13} />
-          <span>Live Quota</span>
-        </button>
-        <button
-          type="button"
-          className={`nav-tab ${tab === "manual" ? "is-active" : ""}`}
-          onClick={() => setTab("manual")}
-          title={isMac ? "My Arsenal (⌘2)" : "My Arsenal (Ctrl+2)"}
-        >
-          <SlidersHorizontal size={13} />
-          <span>My Arsenal</span>
-          {data.manualServices.length > 0 && (
-            <span className="tab-count">{data.manualServices.length}</span>
-          )}
-        </button>
-        <button
-          type="button"
-          className={`nav-tab ${tab === "settings" ? "is-active" : ""}`}
-          onClick={() => setTab("settings")}
-          title={isMac ? "Settings (⌘,)" : "Settings (Ctrl+3)"}
-        >
-          <Settings size={13} />
-          <span>Settings</span>
-        </button>
-      </nav>
+          <span className="nav-tab-glider" aria-hidden="true" />
+          <button
+            type="button"
+            className={`nav-tab ${tab === "live" ? "is-active" : ""}`}
+            onClick={() => setTab("live")}
+            title={isMac ? "Live Quota (⌘1)" : "Live Quota (Ctrl+1)"}
+          >
+            <Activity size={13} />
+            <span>Live Quota</span>
+          </button>
+          <button
+            type="button"
+            className={`nav-tab ${tab === "manual" ? "is-active" : ""}`}
+            onClick={() => setTab("manual")}
+            title={isMac ? "AI Credit Vault (⌘2)" : "AI Credit Vault (Ctrl+2)"}
+          >
+            <SlidersHorizontal size={13} />
+            <span>My Arsenal</span>
+            {data.manualServices.length > 0 && (
+              <span className="tab-count">{data.manualServices.length}</span>
+            )}
+          </button>
+          <button
+            type="button"
+            className={`nav-tab ${tab === "settings" ? "is-active" : ""}`}
+            onClick={() => setTab("settings")}
+            title={isMac ? "Settings (⌘,)" : "Settings (Ctrl+3)"}
+          >
+            <Settings size={13} />
+            <span>Settings</span>
+          </button>
+        </nav>
+      )}
 
       {errorToast && (
         <div className="error-toast" role="alert">
@@ -798,7 +872,7 @@ export const App: React.FC = () => {
 
       {deletedUndo && (
         <div className="undo-toast" role="status">
-          <span>Removed {deletedUndo.name}</span>
+          <span>Removed {deletedUndo.svc.name}</span>
           <button
             type="button"
             className="undo-toast-btn"
@@ -819,7 +893,7 @@ export const App: React.FC = () => {
       )}
 
       <main className="main-scroll">
-        {tab === "live" && (
+        {(miniMode || tab === "live") && (
           <LiveProvidersTab
             providers={data.providers}
             manualServices={data.manualServices}
@@ -832,17 +906,26 @@ export const App: React.FC = () => {
             claudeBridgeInstalled={data.claudeBridgeInstalled}
             refreshing={refreshing}
             density={hudDensity}
+            miniMode={miniMode}
             filterId={providerFilterId}
             onFilterChange={setProviderFilterId}
             onRefresh={handleRefresh}
             onToggleClaudeBridge={handleToggleClaudeBridge}
-            onJumpToManual={() => setTab("manual")}
+            onJumpToManual={() => {
+              if (miniMode) {
+                setMiniModeState(false);
+                setMiniMode(false).catch(() => {});
+              }
+              setTab("manual");
+            }}
           />
         )}
 
-        {tab === "manual" && (
+        {!miniMode && tab === "manual" && (
           <ManualServicesTab
             services={data.manualServices}
+            focusedServiceId={focusedManualId}
+            onClearFocusedService={() => setFocusedManualId(null)}
             onUpsert={handleUpsertManual}
             onUpdateValue={handleUpdateManualVal}
             onReorder={handleReorderManual}
@@ -850,7 +933,7 @@ export const App: React.FC = () => {
           />
         )}
 
-        {tab === "settings" && (
+        {!miniMode && tab === "settings" && (
           <SettingsTab
             settings={data.settings}
             autostartEnabled={data.autostartEnabled}
@@ -858,6 +941,7 @@ export const App: React.FC = () => {
             cliDiagnostics={data.cliDiagnostics}
             rescanning={refreshing}
             onUpdateSettings={handleUpdateSettings}
+            onPreviewTheme={setPreviewTheme}
             onToggleAutostart={handleToggleAutostart}
             onToggleClaudeBridge={handleToggleClaudeBridge}
             onRescanClis={handleRefresh}
@@ -873,28 +957,38 @@ export const App: React.FC = () => {
         )}
       </main>
 
-      <footer className="hud-footer">
-        <button
-          type="button"
-          className="hud-footer-cmd"
-          onClick={() => setPaletteOpen(true)}
-          title="Open Command Palette"
-        >
-          <kbd>{isMac ? "⌘K" : "Ctrl+K"}</kbd>
-          <span>Commands</span>
-        </button>
-        <span className="hud-footer-hints">
-          {tab === "live" && (
-            <>
-              <kbd>1-3</kbd> Focus
-              <span className="hud-footer-dot">·</span>
-            </>
-          )}
-          <kbd>{isMac ? "⌘R" : "Ctrl+R"}</kbd> Sync
-          <span className="hud-footer-dot">·</span>
-          <kbd>Esc</kbd> Hide
-        </span>
-      </footer>
+      {!miniMode && (
+        <footer className="hud-footer">
+          <button
+            type="button"
+            className="hud-footer-cmd"
+            onClick={() => setPaletteOpen(true)}
+            title="Open Command Palette"
+          >
+            <kbd>{isMac ? "⌘K" : "Ctrl+K"}</kbd>
+            <span>Commands</span>
+          </button>
+          <span className="hud-footer-hints">
+            <button
+              type="button"
+              className="hud-footer-copy"
+              onClick={handleCopyFleetStatus}
+              title={
+                isMac
+                  ? "Copy fleet status snapshot (⌘⇧C)"
+                  : "Copy fleet status snapshot (Ctrl+Shift+C)"
+              }
+            >
+              <ClipboardCopy size={10} />
+              <span>Copy</span>
+            </button>
+            <span className="hud-footer-dot">·</span>
+            <kbd>{isMac ? "⌘M" : "Ctrl+M"}</kbd> Mini
+            <span className="hud-footer-dot">·</span>
+            <kbd>Esc</kbd> Hide
+          </span>
+        </footer>
+      )}
 
       <CommandPalette
         open={paletteOpen}
@@ -903,14 +997,24 @@ export const App: React.FC = () => {
         manualServices={data.manualServices}
         settings={data.settings}
         hudDensity={hudDensity}
+        miniMode={miniMode}
         onClose={() => setPaletteOpen(false)}
-        onSelectTab={setTab}
+        onSelectTab={(nextTab) => {
+          if (miniMode) {
+            setMiniModeState(false);
+            setMiniMode(false).catch(() => {});
+          }
+          setTab(nextTab);
+        }}
         onFocusProvider={setProviderFilterId}
+        onFocusManualService={handleFocusManualService}
         onToggleDensity={toggleHudDensity}
+        onToggleMiniMode={handleToggleMiniMode}
         onRefresh={handleRefresh}
         onTogglePin={handleTogglePin}
         onCopyFleetStatus={handleCopyFleetStatus}
         onSetTheme={handleSetTheme}
+        onPreviewTheme={setPreviewTheme}
         onToggleNotifications={handleToggleNotifications}
         onToggleSound={handleToggleSound}
       />

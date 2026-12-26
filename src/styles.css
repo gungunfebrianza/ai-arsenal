@@ -268,13 +268,6 @@ html.is-macos:root[data-theme="glass"] .app-shell {
 
 :root[data-theme="cyber"] .nav-tab.is-active {
   color: #f472b6;
-  background: linear-gradient(
-    180deg,
-    rgba(236, 72, 153, 0.24) 0%,
-    rgba(168, 85, 247, 0.12) 100%
-  );
-  border-color: rgba(236, 72, 153, 0.48);
-  box-shadow: 0 0 14px rgba(236, 72, 153, 0.2);
 }
 
 :root[data-theme="cyber"] .primary-pill-btn {
@@ -510,7 +503,7 @@ html.is-macos .app-shell.is-revealing {
   background: rgba(6, 182, 212, 0.1);
 }
 
-/* Nav Tabs */
+/* Nav Tabs with Animated Sliding Glider */
 .nav-tabs {
   position: relative;
   z-index: 2;
@@ -522,7 +515,38 @@ html.is-macos .app-shell.is-revealing {
   background: var(--bg-nav);
 }
 
+.nav-tab-glider {
+  position: absolute;
+  top: 9px;
+  bottom: 9px;
+  left: 14px;
+  width: calc((100% - 28px - 12px) / 3);
+  border-radius: 8px;
+  background: linear-gradient(
+    180deg,
+    rgba(16, 185, 129, 0.18) 0%,
+    rgba(16, 185, 129, 0.08) 100%
+  );
+  border: 1px solid rgba(16, 185, 129, 0.38);
+  transform: translateX(calc(var(--active-tab-idx, 0) * (100% + 6px)));
+  transition: transform 0.24s cubic-bezier(0.22, 1, 0.36, 1);
+  pointer-events: none;
+  z-index: 0;
+}
+
+:root[data-theme="cyber"] .nav-tab-glider {
+  background: linear-gradient(
+    180deg,
+    rgba(236, 72, 153, 0.24) 0%,
+    rgba(168, 85, 247, 0.12) 100%
+  );
+  border-color: rgba(236, 72, 153, 0.48);
+  box-shadow: 0 0 14px rgba(236, 72, 153, 0.22);
+}
+
 .nav-tab {
+  position: relative;
+  z-index: 1;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -535,22 +559,16 @@ html.is-macos .app-shell.is-revealing {
   font-size: 12px;
   font-weight: 600;
   cursor: pointer;
-  transition: all 0.16s ease;
+  transition: color 0.16s ease, background-color 0.16s ease;
 }
 
-.nav-tab:hover {
+.nav-tab:hover:not(.is-active) {
   color: var(--text-primary);
   background: var(--bg-hover);
 }
 
 .nav-tab.is-active {
   color: var(--emerald);
-  background: linear-gradient(
-    180deg,
-    rgba(16, 185, 129, 0.18) 0%,
-    rgba(16, 185, 129, 0.08) 100%
-  );
-  border-color: rgba(16, 185, 129, 0.36);
 }
 
 .tab-count {
@@ -591,7 +609,7 @@ html.is-macos .app-shell.is-revealing {
    ========================================================= */
 .pulse-strip {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  grid-template-columns: repeat(auto-fit, minmax(118px, 1fr));
   gap: 7px;
 }
 
@@ -2837,6 +2855,7 @@ html.is-macos .app-shell.is-revealing {
    Segmented Settings Studio, Acoustic Visualizer & CLI Status
    ========================================================= */
 .settings-subnav {
+  position: relative;
   display: grid;
   grid-template-columns: repeat(3, 1fr);
   gap: 5px;
@@ -2846,7 +2865,24 @@ html.is-macos .app-shell.is-revealing {
   border: 1px solid var(--border-subtle);
 }
 
+.settings-subnav-glider {
+  position: absolute;
+  top: 3px;
+  bottom: 3px;
+  left: 3px;
+  width: calc((100% - 6px - 10px) / 3);
+  border-radius: 6px;
+  background: rgba(16, 185, 129, 0.15);
+  border: 1px solid rgba(16, 185, 129, 0.36);
+  transform: translateX(calc(var(--active-sub-idx, 0) * (100% + 5px)));
+  transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+  pointer-events: none;
+  z-index: 0;
+}
+
 .settings-subtab {
+  position: relative;
+  z-index: 1;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -2859,18 +2895,16 @@ html.is-macos .app-shell.is-revealing {
   font-size: 11px;
   font-weight: 600;
   cursor: pointer;
-  transition: all 0.14s ease;
+  transition: color 0.14s ease, background-color 0.14s ease;
 }
 
-.settings-subtab:hover {
+.settings-subtab:hover:not(.is-active) {
   color: var(--text-primary);
   background: var(--bg-hover);
 }
 
 .settings-subtab.is-active {
   color: var(--emerald);
-  background: rgba(16, 185, 129, 0.14);
-  border-color: rgba(16, 185, 129, 0.34);
 }
 
 .subtab-dot-count {
@@ -3500,4 +3534,176 @@ html.is-macos .app-shell.is-revealing {
   align-items: center;
   gap: 4px;
   flex-wrap: wrap;
+}
+
+.reminder-lead-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  font-size: 10px;
+  color: var(--text-secondary);
+  padding-top: 2px;
+}
+
+/* Vault Mini-Glance Bar on Live Quota Tab */
+.vault-glance-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-card);
+  color: var(--text-primary);
+  cursor: pointer;
+  transition: all 0.14s ease;
+}
+
+.vault-glance-bar:hover {
+  border-color: var(--border-strong);
+  transform: translateY(-1px);
+}
+
+.vault-glance-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 6px;
+  border-radius: 6px;
+  background: rgba(139, 92, 246, 0.16);
+  color: #a78bfa;
+  font-family: var(--font-mono);
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  flex-shrink: 0;
+}
+
+.vault-glance-metrics {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-secondary);
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+.vault-glance-metrics strong {
+  color: var(--text-heading);
+}
+
+.vault-glance-count {
+  margin-left: auto;
+  font-size: 9.5px;
+  color: var(--text-muted);
+}
+
+/* Auto-Renew Prompt, Stale Badge, Spend Input & Card Highlight */
+.renew-prompt-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 9px;
+  border-radius: 8px;
+  background: rgba(16, 185, 129, 0.12);
+  border: 1px solid rgba(16, 185, 129, 0.34);
+  font-size: 10.5px;
+  color: var(--text-primary);
+}
+
+.renew-prompt-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid rgba(16, 185, 129, 0.5);
+  background: rgba(16, 185, 129, 0.22);
+  color: var(--emerald);
+  font-size: 10px;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.manual-stale-tag {
+  font-family: var(--font-mono);
+  font-size: 9px;
+  font-weight: 700;
+  padding: 1px 5px;
+  border-radius: 99px;
+  background: rgba(139, 92, 246, 0.16);
+  color: #a78bfa;
+  border: 1px solid rgba(139, 92, 246, 0.34);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.manual-spent-inline {
+  font-family: var(--font-mono);
+  color: var(--text-secondary);
+}
+
+.manual-card.is-highlighted {
+  border-color: var(--emerald);
+  box-shadow: 0 0 0 2px rgba(16, 185, 129, 0.35), 0 0 20px rgba(16, 185, 129, 0.22);
+}
+
+.sb-spend-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.sb-spend-sign {
+  font-family: var(--font-mono);
+  font-weight: 700;
+  font-size: 12px;
+  color: var(--amber);
+}
+
+.sb-inline-input.is-spend {
+  width: 72px;
+  border-color: var(--amber);
+}
+
+.sb-chip.is-spend-btn {
+  color: var(--amber);
+  border-color: rgba(245, 158, 11, 0.32);
+  background: rgba(245, 158, 11, 0.1);
+}
+
+.hud-footer-copy {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 10px;
+  font-weight: 600;
+  cursor: pointer;
+  padding: 1px 4px;
+  border-radius: 4px;
+}
+
+.hud-footer-copy:hover {
+  background: var(--bg-hover);
+  color: var(--text-heading);
+}
+
+.app-shell.is-mini-mode .main-scroll {
+  padding: 8px 12px 10px;
+  overflow: hidden;
+}
+
+.app-shell.is-mini-mode .tab-stack {
+  gap: 7px;
 }

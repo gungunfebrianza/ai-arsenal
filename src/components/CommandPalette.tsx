@@ -6,6 +6,8 @@ import {
   ClipboardCopy,
   Command,
   LayoutGrid,
+  Minimize2,
+  Maximize2,
   Palette,
   Pin,
   RefreshCw,
@@ -16,6 +18,7 @@ import {
   Sparkles,
   Volume2,
   VolumeX,
+  Wallet,
   X,
 } from "lucide-react";
 import type {
@@ -24,14 +27,16 @@ import type {
   ProviderSnapshot,
   ThemeMode,
 } from "../types";
+import { formatUnitValue } from "../utils/format";
 import type { HudDensity } from "./LiveProvidersTab";
 
 export interface PaletteCommand {
   id: string;
   label: string;
-  group: "Navigate" | "Actions" | "Theme" | "Providers";
+  group: "Navigate" | "Actions" | "Theme" | "Providers" | "Vault";
   hint?: string;
   keywords?: string;
+  previewTheme?: ThemeMode;
   icon: React.ReactNode;
   run: () => void;
 }
@@ -43,14 +48,18 @@ interface CommandPaletteProps {
   manualServices: ManualService[];
   settings: AppSettings;
   hudDensity: HudDensity;
+  miniMode: boolean;
   onClose: () => void;
   onSelectTab: (tab: "live" | "manual" | "settings") => void;
   onFocusProvider: (id: string) => void;
+  onFocusManualService: (id: string) => void;
   onToggleDensity: () => void;
+  onToggleMiniMode: () => void;
   onRefresh: () => void;
   onTogglePin: () => void;
   onCopyFleetStatus: () => void;
   onSetTheme: (theme: ThemeMode) => void;
+  onPreviewTheme: (theme: ThemeMode | null) => void;
   onToggleNotifications: () => void;
   onToggleSound: () => void;
 }
@@ -72,28 +81,35 @@ export const CommandPalette: React.FC<CommandPaletteProps> = React.memo(
     manualServices,
     settings,
     hudDensity,
+    miniMode,
     onClose,
     onSelectTab,
     onFocusProvider,
+    onFocusManualService,
     onToggleDensity,
+    onToggleMiniMode,
     onRefresh,
     onTogglePin,
     onCopyFleetStatus,
     onSetTheme,
+    onPreviewTheme,
     onToggleNotifications,
     onToggleSound,
   }) => {
     const [query, setQuery] = useState("");
     const [activeIdx, setActiveIdx] = useState(0);
     const inputRef = useRef<HTMLInputElement>(null);
+    const itemRefs = useRef<(HTMLButtonElement | null)[]>([]);
 
     useEffect(() => {
       if (open) {
         setQuery("");
         setActiveIdx(0);
         window.requestAnimationFrame(() => inputRef.current?.focus());
+      } else {
+        onPreviewTheme(null);
       }
-    }, [open]);
+    }, [open, onPreviewTheme]);
 
     const commands = useMemo<PaletteCommand[]>(() => {
       const mod = isMac ? "⌘" : "Ctrl+";
@@ -115,6 +131,17 @@ export const CommandPalette: React.FC<CommandPaletteProps> = React.memo(
           keywords: "clipboard share report summary export",
           icon: <ClipboardCopy size={13} />,
           run: onCopyFleetStatus,
+        },
+        {
+          id: "toggle-mini",
+          label: miniMode
+            ? "Expand to Full HUD Mode"
+            : "Switch to Compact Mini HUD Mode",
+          group: "Actions",
+          hint: `${mod}M`,
+          keywords: "mini compact widget strip corner",
+          icon: miniMode ? <Maximize2 size={13} /> : <Minimize2 size={13} />,
+          run: onToggleMiniMode,
         },
         {
           id: "toggle-density",
@@ -182,10 +209,10 @@ export const CommandPalette: React.FC<CommandPaletteProps> = React.memo(
         },
         {
           id: "tab-manual",
-          label: `Go to My Arsenal (${manualServices.length})`,
+          label: `Go to AI Credit Vault (${manualServices.length})`,
           group: "Navigate",
           hint: `${mod}2`,
-          keywords: "manual services custom slider credits cursor openrouter",
+          keywords: "manual services vault flow higgsfield credits balances",
           icon: <SlidersHorizontal size={13} />,
           run: () => onSelectTab("manual"),
         },
@@ -194,7 +221,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = React.memo(
           label: "Go to Settings Studio",
           group: "Navigate",
           hint: isMac ? "⌘," : "Ctrl+3",
-          keywords: "preferences config hotkey backup cli",
+          keywords: "preferences config hotkey backup cli api key acrylic",
           icon: <Settings size={13} />,
           run: () => onSelectTab("settings"),
         },
@@ -217,7 +244,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = React.memo(
           id: `focus-${p.id}`,
           label: `Focus ${p.name}`,
           group: "Providers",
-          hint: String(idx + 1),
+          hint: idx < 3 ? String(idx + 1) : undefined,
           keywords: `${p.id} ${p.name} filter agent`,
           icon: <Sparkles size={13} style={{ color: p.accentColor }} />,
           run: () => {
@@ -227,13 +254,26 @@ export const CommandPalette: React.FC<CommandPaletteProps> = React.memo(
         });
       });
 
+      manualServices.forEach((svc) => {
+        list.push({
+          id: `vault-${svc.id}`,
+          label: `Vault: ${svc.name}`,
+          group: "Vault",
+          hint: formatUnitValue(svc.currentValue, svc.unit),
+          keywords: `${svc.name} ${svc.subtitle} ${svc.unit} credit balance`,
+          icon: <Wallet size={13} style={{ color: svc.accentColor }} />,
+          run: () => onFocusManualService(svc.id),
+        });
+      });
+
       THEME_LABELS.forEach((t) => {
         list.push({
           id: `theme-${t.id}`,
           label: `Theme: ${t.label}`,
           group: "Theme",
           hint: settings.theme === t.id ? "Active" : undefined,
-          keywords: `appearance color dark light glass ${t.id}`,
+          keywords: `appearance skin color dark light glass cyber ${t.id}`,
+          previewTheme: t.id,
           icon: <Palette size={13} />,
           run: () => onSetTheme(t.id),
         });
@@ -243,13 +283,16 @@ export const CommandPalette: React.FC<CommandPaletteProps> = React.memo(
     }, [
       hudDensity,
       isMac,
-      manualServices.length,
+      manualServices,
+      miniMode,
       onCopyFleetStatus,
+      onFocusManualService,
       onFocusProvider,
       onRefresh,
       onSelectTab,
       onSetTheme,
       onToggleDensity,
+      onToggleMiniMode,
       onToggleNotifications,
       onTogglePin,
       onToggleSound,
@@ -273,6 +316,15 @@ export const CommandPalette: React.FC<CommandPaletteProps> = React.memo(
       setActiveIdx(0);
     }, [query]);
 
+    // Auto-scroll highlighted item into view & trigger live hover theme preview
+    useEffect(() => {
+      if (!open) return;
+      const el = itemRefs.current[activeIdx];
+      el?.scrollIntoView({ block: "nearest" });
+      const activeCmd = filtered[activeIdx];
+      onPreviewTheme(activeCmd?.previewTheme ?? null);
+    }, [activeIdx, filtered, onPreviewTheme, open]);
+
     useEffect(() => {
       if (!open) return;
       const onKey = (e: KeyboardEvent) => {
@@ -282,16 +334,21 @@ export const CommandPalette: React.FC<CommandPaletteProps> = React.memo(
           onClose();
         } else if (e.key === "ArrowDown") {
           e.preventDefault();
-          setActiveIdx((i) => (filtered.length > 0 ? (i + 1) % filtered.length : 0));
+          setActiveIdx((i) =>
+            filtered.length > 0 ? (i + 1) % filtered.length : 0,
+          );
         } else if (e.key === "ArrowUp") {
           e.preventDefault();
           setActiveIdx((i) =>
-            filtered.length > 0 ? (i - 1 + filtered.length) % filtered.length : 0,
+            filtered.length > 0
+              ? (i - 1 + filtered.length) % filtered.length
+              : 0,
           );
         } else if (e.key === "Enter") {
           e.preventDefault();
           const chosen = filtered[activeIdx];
           if (chosen) {
+            onPreviewTheme(null);
             onClose();
             chosen.run();
           }
@@ -299,7 +356,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = React.memo(
       };
       window.addEventListener("keydown", onKey, true);
       return () => window.removeEventListener("keydown", onKey, true);
-    }, [activeIdx, filtered, onClose, open]);
+    }, [activeIdx, filtered, onClose, onPreviewTheme, open]);
 
     if (!open) return null;
 
@@ -311,14 +368,18 @@ export const CommandPalette: React.FC<CommandPaletteProps> = React.memo(
         aria-modal="true"
         aria-label="Command palette"
       >
-        <div className="palette-sheet" onClick={(e) => e.stopPropagation()}>
+        <div
+          className="palette-sheet"
+          onClick={(e) => e.stopPropagation()}
+          onMouseLeave={() => onPreviewTheme(null)}
+        >
           <div className="palette-input-row">
             <Search size={13} className="palette-search-icon" />
             <input
               ref={inputRef}
               type="text"
               className="palette-input"
-              placeholder="Type a command, provider, or theme..."
+              placeholder="Jump to Flow, DeepSeek, theme, or action..."
               value={query}
               onChange={(e) => setQuery(e.target.value)}
             />
@@ -342,12 +403,16 @@ export const CommandPalette: React.FC<CommandPaletteProps> = React.memo(
               filtered.map((cmd, idx) => (
                 <button
                   key={cmd.id}
+                  ref={(el) => {
+                    itemRefs.current[idx] = el;
+                  }}
                   type="button"
                   role="option"
                   aria-selected={idx === activeIdx}
                   className={`palette-item ${idx === activeIdx ? "is-active" : ""}`}
                   onMouseEnter={() => setActiveIdx(idx)}
                   onClick={() => {
+                    onPreviewTheme(null);
                     onClose();
                     cmd.run();
                   }}

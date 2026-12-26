@@ -57,6 +57,10 @@ pub struct ProviderSnapshot {
     pub updated_at: String,
 }
 
+fn default_reminder_lead_hours() -> u8 {
+    24
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ManualService {
@@ -74,6 +78,18 @@ pub struct ManualService {
     pub reset_at: Option<String>,
     #[serde(default = "default_true")]
     pub remind_before_reset: bool,
+    #[serde(default = "default_reminder_lead_hours")]
+    pub reminder_lead_hours: u8,
+    #[serde(default)]
+    pub dashboard_url: Option<String>,
+    #[serde(default)]
+    pub stale_checkin_days: Option<u16>,
+    #[serde(default = "default_true")]
+    pub auto_renew_prompt: bool,
+    #[serde(default)]
+    pub spent_this_month: f64,
+    #[serde(default)]
+    pub spent_month_key: Option<String>,
     pub notes: String,
     #[serde(default)]
     pub alert_below_pct: Option<u32>,
@@ -97,6 +113,14 @@ pub struct ManualServiceInput {
     pub reset_at: Option<String>,
     #[serde(default = "default_true")]
     pub remind_before_reset: bool,
+    #[serde(default = "default_reminder_lead_hours")]
+    pub reminder_lead_hours: u8,
+    #[serde(default)]
+    pub dashboard_url: Option<String>,
+    #[serde(default)]
+    pub stale_checkin_days: Option<u16>,
+    #[serde(default = "default_true")]
+    pub auto_renew_prompt: bool,
     pub notes: String,
     #[serde(default)]
     pub alert_below_pct: Option<u32>,
@@ -191,6 +215,12 @@ pub struct AppSettings {
     pub agy_path_override: Option<String>,
     #[serde(default)]
     pub codex_path_override: Option<String>,
+    #[serde(default)]
+    pub deepseek_api_key: Option<String>,
+    #[serde(default)]
+    pub openrouter_api_key: Option<String>,
+    #[serde(default)]
+    pub windows_acrylic: bool,
 }
 
 impl Default for AppSettings {
@@ -211,6 +241,9 @@ impl Default for AppSettings {
             global_shortcut: default_global_shortcut(),
             agy_path_override: None,
             codex_path_override: None,
+            deepseek_api_key: None,
+            openrouter_api_key: None,
+            windows_acrylic: false,
         }
     }
 }

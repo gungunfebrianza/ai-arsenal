@@ -14,7 +14,8 @@ use tauri::menu::Submenu;
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{
-    AppHandle, Emitter, Manager, PhysicalPosition, Rect, RunEvent, WebviewWindow, WindowEvent,
+    AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, Rect, RunEvent, WebviewWindow,
+    WindowEvent,
 };
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
@@ -25,10 +26,10 @@ use crate::models::{
     AppSettings, BackupPayload, DashboardPayload, ManualService, ManualServiceInput,
 };
 use crate::monitor::{
-    check_manual_service_alert, dispatch_notification, poll_once, poll_single_provider,
-    spawn_background_poller, sync_on_flyout_open, update_tray_appearance, AppState,
-    TrayMenuHandles, ACTION_TYPE_QUOTA_ALERT, EVENT_STATE_UPDATED, EVENT_VISIBILITY_CHANGED,
-    TRAY_ID,
+    check_manual_service_alert, dispatch_notification, evaluate_manual_reminders_now, poll_once,
+    poll_single_provider, spawn_background_poller, sync_on_flyout_open, update_tray_appearance,
+    AppState, TrayMenuHandles, ACTION_TYPE_QUOTA_ALERT, EVENT_STATE_UPDATED,
+    EVENT_VISIBILITY_CHANGED, TRAY_ID,
 };
 use crate::providers::claude::{install_bridge_plugin, remove_bridge_plugin};
 use crate::providers::codex::{shutdown_codex_client, shutdown_codex_client_sync};
@@ -47,11 +48,12 @@ const MENU_RESET_REMINDERS: &str = "reset_reminders";
 const MENU_AUTOSTART: &str = "autostart";
 const MENU_QUIT: &str = "quit";
 
-/// Applies hardware-accelerated Windows 11 rounded corners (`DWMWCP_ROUND = 2`)
-/// and native DWM dark/light chrome + subtle theme-matched border color to our
-/// frameless tray flyout HWND. Safely no-ops on older Windows versions.
+/// Applies hardware-accelerated Windows 11 rounded corners (`DWMWCP_ROUND = 2`),
+/// native DWM dark/light chrome, theme-matched border color, and optional Windows 11
+/// Acrylic backdrop (`DWMSBT_TRANSIENTWINDOW = 3`) to our frameless tray flyout HWND.
+/// Safely no-ops on older Windows versions.
 #[cfg(target_os = "windows")]
-fn apply_windows11_theme_chrome(window: &WebviewWindow, resolved_theme: &str) {
+fn apply_windows11_theme_chrome(window: &WebviewWindow, resolved_theme: &str, acrylic: bool) {
     #[link(name = "dwmapi")]
     extern "system" {
         fn DwmSetWindowAttribute(
@@ -66,7 +68,10 @@ fn apply_windows11_theme_chrome(window: &WebviewWindow, resolved_theme: &str) {
         const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
         const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
         const DWMWA_BORDER_COLOR: u32 = 34;
+        const DWMWA_SYSTEMBACKDROP_TYPE: u32 = 38;
         const DWMWCP_ROUND: u32 = 2;
+        const DWMSBT_NONE: u32 = 1;
+        const DWMSBT_TRANSIENTWINDOW: u32 = 3;
 
         let is_light = resolved_theme == "light";
         let dark_mode: u32 = if is_light { 0 } else { 1 };
@@ -77,6 +82,11 @@ fn apply_windows11_theme_chrome(window: &WebviewWindow, resolved_theme: &str) {
             "glass" => 0x006E_52_36,    // frosted steel-cyan rim
             "cyber" => 0x00B8_36_8E,    // neon violet-magenta rim
             _ => 0x0033_27_1E,          // obsidian slate rim
+        };
+        let backdrop_type: u32 = if acrylic && matches!(resolved_theme, "glass" | "cyber") {
+            DWMSBT_TRANSIENTWINDOW
+        } else {
+            DWMSBT_NONE
         };
 
         unsafe {
@@ -98,12 +108,18 @@ fn apply_windows11_theme_chrome(window: &WebviewWindow, resolved_theme: &str) {
                 (&border_color as *const u32).cast(),
                 std::mem::size_of::<u32>() as u32,
             );
+            let _ = DwmSetWindowAttribute(
+                hwnd.0 as isize,
+                DWMWA_SYSTEMBACKDROP_TYPE,
+                (&backdrop_type as *const u32).cast(),
+                std::mem::size_of::<u32>() as u32,
+            );
         }
     }
 }
 
 #[cfg(not(target_os = "windows"))]
-fn apply_windows11_theme_chrome(_window: &WebviewWindow, _resolved_theme: &str) {}
+fn apply_windows11_theme_chrome(_window: &WebviewWindow, _resolved_theme: &str, _acrylic: bool) {}
 
 /// Positions the flyout neatly adjacent to the clicked tray icon (supporting top or bottom
 /// taskbars, mixed-DPI multi-monitor macOS/Windows setups, and negative monitor coordinates).
@@ -295,6 +311,48 @@ fn clean_settings(mut settings: AppSettings) -> AppSettings {
     settings
 }
 
+fn sanitize_dashboard_url(raw: Option<String>) -> Option<String> {
+    let trimmed = raw?.trim().to_string();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+        Some(trimmed)
+    } else {
+        None
+    }
+}
+
+fn sanitize_lead_hours(hours: u8) -> u8 {
+    if hours >= 72 {
+        72
+    } else if hours >= 48 {
+        48
+    } else {
+        24
+    }
+}
+
+fn current_month_key() -> String {
+    chrono::Local::now().format("%Y-%m").to_string()
+}
+
+fn accumulate_monthly_spend(svc: &mut ManualService, prev_val: f64, next_val: f64) {
+    let month_key = current_month_key();
+    if svc.spent_month_key.as_deref() != Some(month_key.as_str()) {
+        svc.spent_this_month = 0.0;
+        svc.spent_month_key = Some(month_key);
+    }
+    let spent_delta = if svc.display_mode == "used" {
+        (next_val - prev_val).max(0.0)
+    } else {
+        (prev_val - next_val).max(0.0)
+    };
+    if spent_delta > 0.0 && spent_delta.is_finite() {
+        svc.spent_this_month = ((svc.spent_this_month + spent_delta) * 100.0).round() / 100.0;
+    }
+}
+
 fn sanitize_reset_at(raw: Option<String>) -> Option<String> {
     let trimmed = raw?.trim().to_string();
     if trimmed.is_empty() {
@@ -377,6 +435,12 @@ fn sanitize_backup_payload(
         svc.max_value = max_val;
         svc.current_value = cur_val;
         svc.reset_at = sanitize_reset_at(svc.reset_at);
+        svc.reminder_lead_hours = sanitize_lead_hours(svc.reminder_lead_hours);
+        svc.dashboard_url = sanitize_dashboard_url(svc.dashboard_url);
+        svc.stale_checkin_days = svc.stale_checkin_days.filter(|&d| d > 0).map(|d| d.min(90));
+        if !svc.spent_this_month.is_finite() || svc.spent_this_month < 0.0 {
+            svc.spent_this_month = 0.0;
+        }
         svc.alert_below_pct = svc.alert_below_pct.map(|v| v.clamp(1, 95));
         if svc.updated_at.trim().is_empty() {
             svc.updated_at = now.clone();
@@ -446,8 +510,11 @@ async fn update_settings(
                     < guard.settings.reset_reminder_min_remaining_pct);
         let paths_changed = cleaned.agy_path_override != guard.settings.agy_path_override
             || cleaned.codex_path_override != guard.settings.codex_path_override;
+        let api_keys_changed = cleaned.deepseek_api_key != guard.settings.deepseek_api_key
+            || cleaned.openrouter_api_key != guard.settings.openrouter_api_key;
         let needs_poll = cleaned.poll_interval_secs != guard.settings.poll_interval_secs
             || paths_changed
+            || api_keys_changed
             || reminder_activated;
 
         guard.settings = cleaned.clone();
@@ -532,10 +599,18 @@ async fn upsert_manual_service(
             .filter(|s| !s.is_empty());
         let reset_at = sanitize_reset_at(input.reset_at);
         let remind_before_reset = input.remind_before_reset;
+        let reminder_lead_hours = sanitize_lead_hours(input.reminder_lead_hours);
+        let dashboard_url = sanitize_dashboard_url(input.dashboard_url);
+        let stale_checkin_days = input
+            .stale_checkin_days
+            .filter(|&d| d > 0)
+            .map(|d| d.min(90));
+        let auto_renew_prompt = input.auto_renew_prompt;
 
         let mut next_services = guard.manual_services.clone();
         let saved_svc = if let Some(ref existing_id) = input.id {
             if let Some(existing) = next_services.iter_mut().find(|s| s.id == *existing_id) {
+                let prev_val = existing.current_value;
                 existing.name = trimmed_name;
                 existing.subtitle = subtitle;
                 existing.icon_key = input.icon_key;
@@ -547,6 +622,11 @@ async fn upsert_manual_service(
                 existing.reset_label = reset_label;
                 existing.reset_at = reset_at;
                 existing.remind_before_reset = remind_before_reset;
+                existing.reminder_lead_hours = reminder_lead_hours;
+                existing.dashboard_url = dashboard_url;
+                existing.stale_checkin_days = stale_checkin_days;
+                existing.auto_renew_prompt = auto_renew_prompt;
+                accumulate_monthly_spend(existing, prev_val, cur_val);
                 existing.notes = input.notes;
                 existing.alert_below_pct = alert_pct;
                 existing.updated_at = now;
@@ -568,6 +648,12 @@ async fn upsert_manual_service(
                 reset_label,
                 reset_at,
                 remind_before_reset,
+                reminder_lead_hours,
+                dashboard_url,
+                stale_checkin_days,
+                auto_renew_prompt,
+                spent_this_month: 0.0,
+                spent_month_key: Some(current_month_key()),
                 notes: input.notes,
                 alert_below_pct: alert_pct,
                 updated_at: now,
@@ -605,6 +691,8 @@ async fn upsert_manual_service(
             &settings_snap,
             &tray_handles,
         );
+        // Immediately fire reset reminder if saved reset_at is already inside its lead window
+        evaluate_manual_reminders_now(&app).await;
     }
 
     Ok(state.build_payload(&app).await)
@@ -627,9 +715,11 @@ async fn update_manual_service_value(
         let guard = state.inner.lock().await;
         let mut next_services = guard.manual_services.clone();
         let updated = if let Some(svc) = next_services.iter_mut().find(|s| s.id == id) {
+            let prev_val = svc.current_value;
             let (cur_val, max_val) = sanitize_bounds(current_value, svc.max_value);
             svc.max_value = max_val;
             svc.current_value = cur_val;
+            accumulate_monthly_spend(svc, prev_val, cur_val);
             svc.updated_at = now;
             Some(svc.clone())
         } else {
@@ -1018,10 +1108,53 @@ fn is_window_visible(app: AppHandle) -> bool {
 }
 
 #[tauri::command]
-fn set_window_theme(app: AppHandle, resolved_theme: String) {
+fn set_window_theme(app: AppHandle, resolved_theme: String, acrylic: Option<bool>) {
     if let Some(window) = app.get_webview_window("main") {
-        apply_windows11_theme_chrome(&window, &resolved_theme);
+        apply_windows11_theme_chrome(&window, &resolved_theme, acrylic.unwrap_or(false));
     }
+}
+
+#[tauri::command]
+fn set_mini_mode(app: AppHandle, enabled: bool) {
+    if let Some(window) = app.get_webview_window("main") {
+        let target_h = if enabled { 196.0 } else { 660.0 };
+        let _ = window.set_size(LogicalSize::new(440.0, target_h));
+        let resolved_rect = resolve_tray_rect(&app, None);
+        position_flyout_window(&window, resolved_rect);
+    }
+}
+
+#[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+        return Err("Only http:// and https:// URLs are supported.".to_string());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        std::process::Command::new("cmd.exe")
+            .args(["/C", "start", "", trimmed])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|e| format!("Failed to open browser: {}", e))?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(trimmed)
+            .spawn()
+            .map_err(|e| format!("Failed to open browser: {}", e))?;
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(trimmed)
+            .spawn()
+            .map_err(|e| format!("Failed to open browser: {}", e))?;
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -1094,6 +1227,7 @@ pub fn run() {
             let (
                 initial_shortcut,
                 initial_theme,
+                initial_acrylic,
                 initial_notifications_on,
                 initial_sound_on,
                 initial_reset_reminders_on,
@@ -1102,6 +1236,7 @@ pub fn run() {
                 (
                     inner.settings.global_shortcut.clone(),
                     inner.settings.theme.clone(),
+                    inner.settings.windows_acrylic,
                     inner.settings.notifications_enabled,
                     inner.settings.notification_sound_enabled,
                     inner.settings.reset_reminders_enabled,
@@ -1416,7 +1551,7 @@ pub fn run() {
                 .build(app)?;
 
             if let Some(window) = app.get_webview_window("main") {
-                apply_windows11_theme_chrome(&window, &initial_theme);
+                apply_windows11_theme_chrome(&window, &initial_theme, initial_acrylic);
 
                 #[cfg(target_os = "macos")]
                 {
@@ -1499,6 +1634,8 @@ pub fn run() {
             send_test_notification,
             is_window_visible,
             set_window_theme,
+            set_mini_mode,
+            open_external_url,
             set_blur_hide_suppressed,
             hide_window,
             quit_app
@@ -1553,6 +1690,12 @@ mod tests {
             reset_label: None,
             reset_at: None,
             remind_before_reset: true,
+            reminder_lead_hours: 24,
+            dashboard_url: None,
+            stale_checkin_days: None,
+            auto_renew_prompt: true,
+            spent_this_month: 0.0,
+            spent_month_key: None,
             notes: "".to_string(),
             alert_below_pct: Some(250),
             updated_at: "".to_string(),

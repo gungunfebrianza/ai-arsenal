@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   Bell,
@@ -11,6 +11,7 @@ import {
   Coins,
   Cpu,
   Edit3,
+  ExternalLink,
   Film,
   Flame,
   Gem,
@@ -24,16 +25,19 @@ import {
   Sparkles,
   Terminal,
   Trash2,
+  TrendingDown,
   Wallet,
   X,
   Zap,
 } from "lucide-react";
+import { openExternalUrl } from "../api";
 import type {
   ManualDisplayMode,
   ManualService,
   ManualServiceInput,
   ManualUnit,
 } from "../types";
+import { formatUnitValue } from "../utils/format";
 import { ArsenalSlidebar } from "./ArsenalSlidebar";
 import {
   ClaudeBrandIcon,
@@ -55,10 +59,12 @@ import {
 
 interface ManualServicesTabProps {
   services: ManualService[];
+  focusedServiceId?: string | null;
+  onClearFocusedService?: () => void;
   onUpsert: (input: ManualServiceInput) => Promise<void>;
   onUpdateValue: (id: string, value: number) => Promise<void>;
   onReorder: (orderedIds: string[]) => Promise<void>;
-  onDelete: (svc: ManualService) => Promise<void>;
+  onDelete: (svc: ManualService, index: number) => Promise<void>;
 }
 
 type PresetCategory = "all" | "video" | "balances" | "coding";
@@ -78,6 +84,10 @@ interface ServicePreset {
   resetLabel: string;
   defaultResetDays?: number;
   remindBeforeReset: boolean;
+  reminderLeadHours: number;
+  dashboardUrl: string;
+  staleCheckinDays: number | null;
+  autoRenewPrompt: boolean;
 }
 
 function isoDateOffsetDays(days: number): string {
@@ -91,7 +101,15 @@ function isoEndOfMonth(): string {
   const now = new Date();
   const end = new Date(now.getFullYear(), now.getMonth() + 1, 0, 23, 59, 0, 0);
   if (end.getTime() <= now.getTime()) {
-    const nextEnd = new Date(now.getFullYear(), now.getMonth() + 2, 0, 23, 59, 0, 0);
+    const nextEnd = new Date(
+      now.getFullYear(),
+      now.getMonth() + 2,
+      0,
+      23,
+      59,
+      0,
+      0,
+    );
     return nextEnd.toISOString();
   }
   return end.toISOString();
@@ -104,7 +122,8 @@ function isoFirstOfNextMonth(): string {
 }
 
 function isoPlusOneMonth(iso: string | null): string {
-  const base = iso && !Number.isNaN(Date.parse(iso)) ? new Date(iso) : new Date();
+  const base =
+    iso && !Number.isNaN(Date.parse(iso)) ? new Date(iso) : new Date();
   const next = new Date(base);
   next.setMonth(next.getMonth() + 1);
   if (next.getTime() <= Date.now()) {
@@ -140,6 +159,10 @@ const PRESETS: ServicePreset[] = [
     resetLabel: "Monthly credits",
     defaultResetDays: 30,
     remindBeforeReset: true,
+    reminderLeadHours: 72,
+    dashboardUrl: "https://labs.google/fx/tools/flow",
+    staleCheckinDays: null,
+    autoRenewPrompt: true,
   },
   {
     label: "Higgsfield AI",
@@ -155,6 +178,10 @@ const PRESETS: ServicePreset[] = [
     resetLabel: "Monthly credits",
     defaultResetDays: 30,
     remindBeforeReset: true,
+    reminderLeadHours: 72,
+    dashboardUrl: "https://higgsfield.ai",
+    staleCheckinDays: null,
+    autoRenewPrompt: true,
   },
   {
     label: "Claude API $",
@@ -169,6 +196,10 @@ const PRESETS: ServicePreset[] = [
     currentValue: 35,
     resetLabel: "Prepaid balance",
     remindBeforeReset: false,
+    reminderLeadHours: 24,
+    dashboardUrl: "https://console.anthropic.com/settings/billing",
+    staleCheckinDays: 7,
+    autoRenewPrompt: false,
   },
   {
     label: "OpenAI API $",
@@ -183,6 +214,10 @@ const PRESETS: ServicePreset[] = [
     currentValue: 35,
     resetLabel: "Prepaid balance",
     remindBeforeReset: false,
+    reminderLeadHours: 24,
+    dashboardUrl: "https://platform.openai.com/settings/organization/billing/overview",
+    staleCheckinDays: 7,
+    autoRenewPrompt: false,
   },
   {
     label: "DeepSeek $",
@@ -197,6 +232,10 @@ const PRESETS: ServicePreset[] = [
     currentValue: 17.5,
     resetLabel: "No expiry",
     remindBeforeReset: false,
+    reminderLeadHours: 24,
+    dashboardUrl: "https://platform.deepseek.com/usage",
+    staleCheckinDays: 7,
+    autoRenewPrompt: false,
   },
   {
     label: "Gemini API $",
@@ -211,6 +250,10 @@ const PRESETS: ServicePreset[] = [
     currentValue: 40,
     resetLabel: "Prepaid / GCP",
     remindBeforeReset: false,
+    reminderLeadHours: 24,
+    dashboardUrl: "https://aistudio.google.com/app/plan_information",
+    staleCheckinDays: 7,
+    autoRenewPrompt: false,
   },
   {
     label: "Cursor Pro",
@@ -226,6 +269,10 @@ const PRESETS: ServicePreset[] = [
     resetLabel: "Monthly cycle",
     defaultResetDays: 30,
     remindBeforeReset: true,
+    reminderLeadHours: 72,
+    dashboardUrl: "https://cursor.com/settings",
+    staleCheckinDays: null,
+    autoRenewPrompt: true,
   },
   {
     label: "OpenRouter $",
@@ -240,6 +287,10 @@ const PRESETS: ServicePreset[] = [
     currentValue: 38.5,
     resetLabel: "Prepaid balance",
     remindBeforeReset: false,
+    reminderLeadHours: 24,
+    dashboardUrl: "https://openrouter.ai/credits",
+    staleCheckinDays: 7,
+    autoRenewPrompt: false,
   },
   {
     label: "Midjourney",
@@ -255,6 +306,10 @@ const PRESETS: ServicePreset[] = [
     resetLabel: "Monthly renewal",
     defaultResetDays: 30,
     remindBeforeReset: true,
+    reminderLeadHours: 72,
+    dashboardUrl: "https://www.midjourney.com/account",
+    staleCheckinDays: null,
+    autoRenewPrompt: true,
   },
   {
     label: "Perplexity Pro",
@@ -269,6 +324,10 @@ const PRESETS: ServicePreset[] = [
     currentValue: 90,
     resetLabel: "Daily rolling",
     remindBeforeReset: false,
+    reminderLeadHours: 24,
+    dashboardUrl: "https://www.perplexity.ai/settings/account",
+    staleCheckinDays: null,
+    autoRenewPrompt: false,
   },
 ];
 
@@ -331,6 +390,10 @@ const DEFAULT_FORM: ManualServiceInput = {
   resetLabel: "Monthly",
   resetAt: null,
   remindBeforeReset: true,
+  reminderLeadHours: 72,
+  dashboardUrl: null,
+  staleCheckinDays: null,
+  autoRenewPrompt: true,
   notes: "",
   alertBelowPct: 20,
 };
@@ -342,6 +405,7 @@ const ManualServiceCard: React.FC<{
   activeValue: number;
   compactView: boolean;
   pulseKey: number;
+  highlighted: boolean;
   nowMs: number;
   isDraggingCard: boolean;
   isDropTarget: boolean;
@@ -356,7 +420,7 @@ const ManualServiceCard: React.FC<{
   onMove: (index: number, dir: -1 | 1) => void;
   onReset: (svc: ManualService) => void;
   onEdit: (svc: ManualService) => void;
-  onDelete: (svc: ManualService) => void;
+  onDelete: (svc: ManualService, index: number) => void;
   onSlideChange: (id: string, next: number) => void;
   onSlideCommit: (id: string, finalVal: number) => void;
 }> = React.memo(
@@ -367,6 +431,7 @@ const ManualServiceCard: React.FC<{
     activeValue,
     compactView,
     pulseKey,
+    highlighted,
     nowMs,
     isDraggingCard,
     isDropTarget,
@@ -385,6 +450,14 @@ const ManualServiceCard: React.FC<{
     onSlideChange,
     onSlideCommit,
   }) => {
+    const cardRef = useRef<HTMLElement>(null);
+
+    useEffect(() => {
+      if (highlighted && cardRef.current) {
+        cardRef.current.scrollIntoView({ behavior: "smooth", block: "center" });
+      }
+    }, [highlighted]);
+
     const handleChange = useCallback(
       (next: number) => onSlideChange(svc.id, next),
       [onSlideChange, svc.id],
@@ -399,16 +472,27 @@ const ManualServiceCard: React.FC<{
       const ts = Date.parse(svc.resetAt);
       if (Number.isNaN(ts)) return null;
       const secsLeft = Math.floor((ts - nowMs) / 1000);
+      const leadSecs = Math.max(24, svc.reminderLeadHours || 24) * 3_600;
       return {
         expired: secsLeft <= 0,
-        expiringSoon: secsLeft > 0 && secsLeft <= 86_400 && svc.remindBeforeReset,
+        expiringSoon: secsLeft > 0 && secsLeft <= leadSecs && svc.remindBeforeReset,
         secsLeft,
       };
-    }, [svc.resetAt, svc.remindBeforeReset, nowMs]);
+    }, [svc.resetAt, svc.remindBeforeReset, svc.reminderLeadHours, nowMs]);
+
+    const isStale = useMemo(() => {
+      if (!svc.staleCheckinDays || svc.staleCheckinDays <= 0) return false;
+      const ts = Date.parse(svc.updatedAt);
+      if (Number.isNaN(ts)) return false;
+      return nowMs - ts >= svc.staleCheckinDays * 86_400_000;
+    }, [svc.staleCheckinDays, svc.updatedAt, nowMs]);
+
+    const spentThisMonth = svc.spentThisMonth ?? 0;
 
     return (
       <article
-        className={`manual-card ${compactView ? "is-compact-card" : ""} ${resetInfo?.expiringSoon ? "is-expiring-soon" : ""} ${isDraggingCard ? "is-card-dragging" : ""} ${isDropTarget ? "is-drop-target" : ""}`}
+        ref={cardRef}
+        className={`manual-card ${compactView ? "is-compact-card" : ""} ${resetInfo?.expiringSoon ? "is-expiring-soon" : ""} ${highlighted ? "is-highlighted" : ""} ${isDraggingCard ? "is-card-dragging" : ""} ${isDropTarget ? "is-drop-target" : ""}`}
         style={{ "--card-accent": svc.accentColor } as React.CSSProperties}
         draggable={canReorder && isArmed}
         onDragStart={(e) => {
@@ -471,7 +555,7 @@ const ManualServiceCard: React.FC<{
                     className={`manual-countdown-tag ${resetInfo.expiringSoon ? "is-urgent" : resetInfo.expired ? "is-expired" : ""}`}
                     title={
                       svc.remindBeforeReset
-                        ? "24h / 12h / hourly reset reminder armed"
+                        ? `${svc.reminderLeadHours || 24}h / 12h / hourly reset reminder armed`
                         : "Scheduled reset date (reminders muted)"
                     }
                   >
@@ -491,6 +575,14 @@ const ManualServiceCard: React.FC<{
                     <span className="manual-reset-tag">{svc.resetLabel}</span>
                   )
                 )}
+                {isStale && (
+                  <span
+                    className="manual-stale-tag"
+                    title={`Not updated in ${svc.staleCheckinDays}+ days — check billing page`}
+                  >
+                    Check in
+                  </span>
+                )}
                 {svc.alertBelowPct !== null && (
                   <span
                     className="manual-alert-tag"
@@ -505,12 +597,29 @@ const ManualServiceCard: React.FC<{
                 <p className="manual-subtitle">
                   {svc.subtitle || "Manual tracker"} · updated{" "}
                   <RelativeTimeText isoTime={svc.updatedAt} />
+                  {spentThisMonth > 0 && (
+                    <span className="manual-spent-inline">
+                      {" · "}
+                      <TrendingDown size={9} style={{ verticalAlign: "-1px" }} />{" "}
+                      {formatUnitValue(spentThisMonth, svc.unit)}/mo
+                    </span>
+                  )}
                 </p>
               )}
             </div>
           </div>
 
           <div className="manual-action-capsule">
+            {svc.dashboardUrl && (
+              <button
+                type="button"
+                className="icon-ghost-btn"
+                onClick={() => openExternalUrl(svc.dashboardUrl!).catch(() => {})}
+                title={`Open ${svc.name} billing / credits page`}
+              >
+                <ExternalLink size={12} />
+              </button>
+            )}
             <button
               type="button"
               className="icon-ghost-btn"
@@ -536,13 +645,30 @@ const ManualServiceCard: React.FC<{
             <button
               type="button"
               className="icon-ghost-btn is-danger"
-              onClick={() => onDelete(svc)}
+              onClick={() => onDelete(svc, idx)}
               title="Delete service"
             >
               <Trash2 size={12} />
             </button>
           </div>
         </div>
+
+        {resetInfo?.expired && svc.autoRenewPrompt && (
+          <div className="renew-prompt-bar">
+            <span>
+              Cycle ended · Refill {svc.name} to{" "}
+              <strong>{formatUnitValue(svc.maxValue, svc.unit)}</strong>?
+            </span>
+            <button
+              type="button"
+              className="renew-prompt-btn"
+              onClick={() => onReset(svc)}
+            >
+              <RotateCcw size={10} />
+              <span>Renew +1 mo</span>
+            </button>
+          </div>
+        )}
 
         <ArsenalSlidebar
           value={activeValue}
@@ -564,6 +690,8 @@ const ManualServiceCard: React.FC<{
 
 export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
   services,
+  focusedServiceId = null,
+  onClearFocusedService,
   onUpsert,
   onUpdateValue,
   onReorder,
@@ -584,6 +712,13 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
   const [armedDragId, setArmedDragId] = useState<string | null>(null);
 
   useEffect(() => {
+    if (!focusedServiceId) return;
+    setVaultFilter("all");
+    const t = window.setTimeout(() => onClearFocusedService?.(), 2200);
+    return () => window.clearTimeout(t);
+  }, [focusedServiceId, onClearFocusedService]);
+
+  useEffect(() => {
     if (!armedDragId) return;
     const disarm = () => setArmedDragId(null);
     window.addEventListener("pointerup", disarm);
@@ -594,7 +729,6 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
     };
   }, [armedDragId]);
 
-  // Escape closes the drawer without hiding the flyout window
   useEffect(() => {
     if (!drawerOpen) return;
     const onKey = (e: KeyboardEvent) => {
@@ -624,6 +758,10 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
           ? isoDateOffsetDays(preset.defaultResetDays)
           : null,
         remindBeforeReset: preset.remindBeforeReset,
+        reminderLeadHours: preset.reminderLeadHours,
+        dashboardUrl: preset.dashboardUrl,
+        staleCheckinDays: preset.staleCheckinDays,
+        autoRenewPrompt: preset.autoRenewPrompt,
         notes: "",
         alertBelowPct: 20,
       });
@@ -647,6 +785,10 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
       resetLabel: svc.resetLabel,
       resetAt: svc.resetAt,
       remindBeforeReset: svc.remindBeforeReset,
+      reminderLeadHours: svc.reminderLeadHours ?? 24,
+      dashboardUrl: svc.dashboardUrl ?? null,
+      staleCheckinDays: svc.staleCheckinDays ?? null,
+      autoRenewPrompt: svc.autoRenewPrompt ?? true,
       notes: svc.notes,
       alertBelowPct: svc.alertBelowPct,
     });
@@ -667,6 +809,9 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
         ),
         resetLabel: form.resetLabel?.trim() ? form.resetLabel.trim() : null,
         resetAt: form.resetAt?.trim() ? form.resetAt.trim() : null,
+        dashboardUrl: form.dashboardUrl?.trim()
+          ? form.dashboardUrl.trim()
+          : null,
       });
       setDrawerOpen(false);
     } finally {
@@ -674,7 +819,15 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
     }
   };
 
-  const handleQuickPresetAdd = async (preset: ServicePreset) => {
+  const handleQuickPresetClick = async (preset: ServicePreset) => {
+    // Guard against duplicate cards: clicking an already-tracked preset opens it for editing
+    const existing = services.find(
+      (s) => s.name.trim().toLowerCase() === preset.name.trim().toLowerCase(),
+    );
+    if (existing) {
+      openEdit(existing);
+      return;
+    }
     await onUpsert({
       id: null,
       name: preset.name,
@@ -690,6 +843,10 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
         ? isoDateOffsetDays(preset.defaultResetDays)
         : null,
       remindBeforeReset: preset.remindBeforeReset,
+      reminderLeadHours: preset.reminderLeadHours,
+      dashboardUrl: preset.dashboardUrl,
+      staleCheckinDays: preset.staleCheckinDays,
+      autoRenewPrompt: preset.autoRenewPrompt,
       notes: "",
       alertBelowPct: 20,
     });
@@ -734,6 +891,10 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
           resetLabel: svc.resetLabel,
           resetAt: isoPlusOneMonth(svc.resetAt),
           remindBeforeReset: svc.remindBeforeReset,
+          reminderLeadHours: svc.reminderLeadHours ?? 24,
+          dashboardUrl: svc.dashboardUrl ?? null,
+          staleCheckinDays: svc.staleCheckinDays ?? null,
+          autoRenewPrompt: svc.autoRenewPrompt ?? true,
           notes: svc.notes,
           alertBelowPct: svc.alertBelowPct,
         });
@@ -804,6 +965,7 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
   const poolSummary = useMemo(() => {
     if (services.length === 0) return null;
     let usdRemaining = 0;
+    let usdSpentMonth = 0;
     let usdCount = 0;
     let creditsRemaining = 0;
     let creditsCount = 0;
@@ -818,6 +980,7 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
       if (remRatio <= threshold) lowCount += 1;
       if (s.unit === "usd") {
         usdCount += 1;
+        usdSpentMonth += s.spentThisMonth ?? 0;
         usdRemaining +=
           s.displayMode === "remaining"
             ? val
@@ -839,6 +1002,7 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
     }
     return {
       usdRemaining,
+      usdSpentMonth,
       usdCount,
       creditsRemaining,
       creditsCount,
@@ -933,7 +1097,7 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
           </div>
           <p className="manual-empty-copy">
             One tap adds Google Flow, Higgsfield AI, Claude, OpenAI, DeepSeek,
-            or Gemini with built-in expiry &amp; low-balance alerts.
+            or Gemini with expiry alerts, check-in nudges, and billing links.
           </p>
 
           <div className="preset-cat-row">
@@ -971,11 +1135,13 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
                       "--preset-accent": preset.accentColor,
                     } as React.CSSProperties
                   }
-                  onClick={() => handleQuickPresetAdd(preset)}
+                  onClick={() => handleQuickPresetClick(preset)}
                   title={
-                    preset.remindBeforeReset
-                      ? `Add ${preset.name} with monthly expiry reminders`
-                      : `Add ${preset.name} with low-balance alerts`
+                    alreadyAdded
+                      ? `${preset.name} already in Vault — click to edit`
+                      : preset.remindBeforeReset
+                        ? `Add ${preset.name} with ${preset.reminderLeadHours}h expiry reminders`
+                        : `Add ${preset.name} with low-balance & check-in alerts`
                   }
                 >
                   <span className="preset-icon">
@@ -1028,6 +1194,16 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
               </strong>
               <span>cr</span>
             </button>
+          )}
+          {poolSummary.usdSpentMonth > 0 && (
+            <span
+              className="pool-stat-pill"
+              title="Logged API USD spend this calendar month"
+            >
+              <TrendingDown size={11} />
+              <strong>${poolSummary.usdSpentMonth.toFixed(2)}</strong>
+              <span>spent</span>
+            </span>
           )}
           {poolSummary.expiringCount > 0 && (
             <button
@@ -1083,6 +1259,7 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
             activeValue={activeValue}
             compactView={compactView}
             pulseKey={pulseKeys[svc.id] ?? 0}
+            highlighted={focusedServiceId === svc.id}
             nowMs={nowMs}
             isDraggingCard={isDraggingCard}
             isDropTarget={isDropTarget}
@@ -1260,7 +1437,7 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
                       })
                     }
                   />
-                  <span>24h / 12h / 1h alerts</span>
+                  <span>Alerts on</span>
                 </label>
               </div>
               <div className="reminder-date-row">
@@ -1329,6 +1506,38 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
                   )}
                 </div>
               </div>
+
+              {form.resetAt && (
+                <div className="reminder-lead-row">
+                  <span>Early warning:</span>
+                  {[
+                    { hrs: 24, label: "24h" },
+                    { hrs: 48, label: "48h" },
+                    { hrs: 72, label: "3 days" },
+                  ].map((opt) => (
+                    <button
+                      key={opt.hrs}
+                      type="button"
+                      className={`preset-cat-pill ${form.reminderLeadHours === opt.hrs ? "is-active" : ""}`}
+                      onClick={() =>
+                        setForm({ ...form, reminderLeadHours: opt.hrs })
+                      }
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                  <label className="reminder-check" style={{ marginLeft: "auto" }}>
+                    <input
+                      type="checkbox"
+                      checked={form.autoRenewPrompt}
+                      onChange={(e) =>
+                        setForm({ ...form, autoRenewPrompt: e.target.checked })
+                      }
+                    />
+                    <span>Renew prompt</span>
+                  </label>
+                </div>
+              )}
             </div>
 
             <div className="field">
@@ -1399,6 +1608,36 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
                           : null,
                     });
                   }}
+                />
+              </label>
+
+              <label className="field">
+                <span>Stale Check-In Nudge</span>
+                <select
+                  value={form.staleCheckinDays ?? 0}
+                  onChange={(e) => {
+                    const v = parseInt(e.target.value, 10);
+                    setForm({ ...form, staleCheckinDays: v > 0 ? v : null });
+                  }}
+                >
+                  <option value={0}>Off</option>
+                  <option value={3}>Every 3 days</option>
+                  <option value={7}>Weekly (7 days)</option>
+                  <option value={14}>Every 14 days</option>
+                </select>
+              </label>
+            </div>
+
+            <div className="form-grid">
+              <label className="field">
+                <span>Billing / Credits URL</span>
+                <input
+                  type="url"
+                  placeholder="https://..."
+                  value={form.dashboardUrl ?? ""}
+                  onChange={(e) =>
+                    setForm({ ...form, dashboardUrl: e.target.value })
+                  }
                 />
               </label>
 

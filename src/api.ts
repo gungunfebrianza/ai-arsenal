@@ -64,13 +64,29 @@ export async function upsertManualService(
     const now = new Date().toISOString();
     s.revision += 1;
     if (input.id) {
+      const existing = s.manualServices.find((m) => m.id === input.id);
+      const prevVal = existing?.currentValue ?? input.currentValue;
+      const delta =
+        input.displayMode === "used"
+          ? Math.max(0, input.currentValue - prevVal)
+          : Math.max(0, prevVal - input.currentValue);
       s.manualServices = s.manualServices.map((m) =>
-        m.id === input.id ? { ...m, ...input, id: m.id, updatedAt: now } : m,
+        m.id === input.id
+          ? {
+              ...m,
+              ...input,
+              id: m.id,
+              spentThisMonth: Math.round(((m.spentThisMonth ?? 0) + delta) * 100) / 100,
+              updatedAt: now,
+            }
+          : m,
       );
     } else {
       s.manualServices.push({
         ...input,
         id: `demo-${Date.now()}`,
+        spentThisMonth: 0,
+        spentMonthKey: now.slice(0, 7),
         updatedAt: now,
       });
     }
@@ -194,9 +210,25 @@ export async function isWindowVisible(): Promise<boolean> {
   return invoke<boolean>("is_window_visible");
 }
 
-export async function setWindowTheme(resolvedTheme: string): Promise<void> {
+export async function setWindowTheme(
+  resolvedTheme: string,
+  acrylic = false,
+): Promise<void> {
   if (isBrowserDemoMode()) return;
-  return invoke<void>("set_window_theme", { resolvedTheme });
+  return invoke<void>("set_window_theme", { resolvedTheme, acrylic });
+}
+
+export async function setMiniMode(enabled: boolean): Promise<void> {
+  if (isBrowserDemoMode()) return;
+  return invoke<void>("set_mini_mode", { enabled });
+}
+
+export async function openExternalUrl(url: string): Promise<void> {
+  if (isBrowserDemoMode()) {
+    window.open(url, "_blank", "noopener,noreferrer");
+    return;
+  }
+  return invoke<void>("open_external_url", { url });
 }
 
 export async function setBlurHideSuppressed(suppressed: boolean): Promise<void> {

@@ -16,6 +16,7 @@ use crate::models::{
     AppSettings, BurnRateStats, CliDiagnostic, DashboardPayload, ExpiringQuotaInfo, HistorySample,
     ManualService, ProviderSnapshot, QuotaBucket, ResetReminderState,
 };
+use crate::providers::balances::fetch_optional_api_balances;
 use crate::providers::{build_live_providers, collect_cli_diagnostics};
 use crate::providers::claude::{
     is_bridge_installed, telemetry_file_path, upgrade_bridge_plugin_if_outdated, TELEMETRY_FILENAME,
@@ -72,8 +73,10 @@ pub struct SharedInner {
     pub claude_bridge_installed_cache: bool,
     /// Tracks alert state per bucket_id (or manual service id): 0 = ok, 1 = warn, 2 = critical
     pub alert_levels_sent: HashMap<String, u8>,
-    /// Persisted reset-reminder milestones per bucket_id (24h, 12h, 11h, ..., 1h)
+    /// Persisted reset-reminder milestones per bucket_id (72h, 48h, 24h, 12h..1h)
     pub reset_reminders_sent: HashMap<String, ResetReminderState>,
+    /// Last epoch-secs a stale check-in nudge was sent per manual service id
+    pub stale_checkins_sent: HashMap<String, i64>,
     pub autostart_menu_item: Option<CheckMenuItem<Wry>>,
     pub tray_handles: TrayMenuHandles,
     /// Timestamp of the last focus-loss hide to prevent tray click bounce-reopen
@@ -118,6 +121,7 @@ impl AppState {
                 claude_bridge_installed_cache,
                 alert_levels_sent: HashMap::new(),
                 reset_reminders_sent,
+                stale_checkins_sent: HashMap::new(),
                 autostart_menu_item: None,
                 tray_handles: TrayMenuHandles::default(),
                 last_blur_hide_at: None,
@@ -186,19 +190,33 @@ pub fn is_long_reset_window(bucket: &QuotaBucket) -> bool {
 }
 
 /// Maps remaining seconds until reset into the notification milestone hour:
+/// - `(48h, 72h]` -> `Some(72)` (3 days before reset, when `lead_hours >= 72`)
+/// - `(24h, 48h]` -> `Some(48)` (2 days before reset, when `lead_hours >= 48`)
 /// - `(12h, 24h]` -> `Some(24)` (1 day before reset)
 /// - `(0h, 12h]`  -> `Some(12)` down to `Some(1)` (12h before reset, then every hour for the last 12h)
-/// - `<= 0` or `> 24h` -> `None`
-pub fn compute_reset_milestone_hour(secs_until_reset: i64) -> Option<u8> {
-    if secs_until_reset <= 0 || secs_until_reset > 86_400 {
+/// - `<= 0` or `> lead_hours` -> `None`
+pub fn compute_reset_milestone_hour_with_lead(
+    secs_until_reset: i64,
+    lead_hours: u8,
+) -> Option<u8> {
+    let max_secs = (lead_hours.max(24) as i64) * 3_600;
+    if secs_until_reset <= 0 || secs_until_reset > max_secs {
         return None;
     }
-    if secs_until_reset > 43_200 {
+    if secs_until_reset > 172_800 {
+        Some(72)
+    } else if secs_until_reset > 86_400 {
+        Some(48)
+    } else if secs_until_reset > 43_200 {
         Some(24)
     } else {
         let hour_slot = ((secs_until_reset + 3_599) / 3_600).clamp(1, 12) as u8;
         Some(hour_slot)
     }
+}
+
+pub fn compute_reset_milestone_hour(secs_until_reset: i64) -> Option<u8> {
+    compute_reset_milestone_hour_with_lead(secs_until_reset, 24)
 }
 
 fn format_manual_remaining_label(svc: &ManualService, remaining_val: f64) -> String {
@@ -271,7 +289,14 @@ pub fn collect_all_expiring_quotas(
             continue;
         };
         let secs_left = (reset_dt.with_timezone(&Utc) - now).num_seconds();
-        let Some(milestone_hour) = compute_reset_milestone_hour(secs_left) else {
+        let lead = if svc.reminder_lead_hours >= 72 {
+            72
+        } else if svc.reminder_lead_hours >= 48 {
+            48
+        } else {
+            24
+        };
+        let Some(milestone_hour) = compute_reset_milestone_hour_with_lead(secs_left, lead) else {
             continue;
         };
         let safe_max = svc.max_value.max(1.0);
@@ -412,6 +437,10 @@ fn format_local_reset_hint(reset_iso: &str, now: DateTime<Utc>) -> Option<String
 fn format_title_window_label(secs_until_reset: i64) -> String {
     if secs_until_reset <= 3_600 {
         "Final Hour Before Reset".to_string()
+    } else if secs_until_reset > 48 * 3_600 {
+        "3 Days Before Reset".to_string()
+    } else if secs_until_reset > 24 * 3_600 {
+        "2 Days Before Reset".to_string()
     } else if secs_until_reset >= 23 * 3_600 {
         "1 Day Before Reset".to_string()
     } else if secs_until_reset > 43_200 {
@@ -482,6 +511,7 @@ pub fn build_reset_reminder_notification(
 
     if due.len() == 1 {
         let item = &due[0];
+        let is_manual = item.provider_id.starts_with("manual:");
         let dur = format_duration_compact(item.secs_until_reset);
         let clock_hint = format_local_reset_hint(&item.reset_time, now)
             .map(|h| format!(" ({})", h))
@@ -496,22 +526,38 @@ pub fn build_reset_reminder_notification(
         let tail = if item.milestone_hour == 12 {
             "Hourly reminders are now active."
         } else if item.milestone_hour <= 3 {
-            "Use your remaining quota before it resets!"
+            if is_manual {
+                "Use your remaining credits before they reset!"
+            } else {
+                "Use your remaining quota before it resets!"
+            }
+        } else if is_manual {
+            "Use your unused credits before they expire."
         } else {
             "Use it before the weekly reset."
         };
 
-        let body = format!(
-            "{} still has {}% unused · resets in {}{}. {}",
-            item.group_name, item.remaining_pct, dur, clock_hint, tail
-        );
+        let body = if is_manual {
+            format!(
+                "{} still has {} ({}%) · resets in {}{}. {}",
+                item.group_name, item.bucket_name, item.remaining_pct, dur, clock_hint, tail
+            )
+        } else {
+            format!(
+                "{} still has {}% unused · resets in {}{}. {}",
+                item.group_name, item.remaining_pct, dur, clock_hint, tail
+            )
+        };
 
         return Some((title, body, cue));
     }
 
     let unique_providers: HashSet<&str> = due.iter().map(|d| d.provider_id.as_str()).collect();
+    let has_manual = due.iter().any(|d| d.provider_id.starts_with("manual:"));
     let scope = if unique_providers.len() == 1 {
         due[0].provider_name.clone()
+    } else if has_manual {
+        format!("{} AI tools", unique_providers.len())
     } else {
         format!("{} coding agents", unique_providers.len())
     };
@@ -864,6 +910,39 @@ pub fn check_manual_service_alert(
     }
 }
 
+/// Immediately evaluates manual service reset reminders (called after saving a manual
+/// service so reminders inside the lead window fire right away instead of waiting for a poll).
+pub async fn evaluate_manual_reminders_now(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    let now_utc = Utc::now();
+    let (storage_handle, reminders_to_save, alert_opt, settings_snap) = {
+        let mut guard = state.inner.lock().await;
+        let settings_copy = guard.settings.clone();
+        let manual_copy = guard.manual_services.clone();
+        let (due_resets, state_mutated) = evaluate_all_reset_reminders(
+            &[],
+            &manual_copy,
+            &settings_copy,
+            now_utc,
+            &mut guard.reset_reminders_sent,
+        );
+        let reminders_to_save = if state_mutated {
+            Some(guard.reset_reminders_sent.clone())
+        } else {
+            None
+        };
+        let alert = build_reset_reminder_notification(&due_resets, now_utc);
+        (guard.storage.clone(), reminders_to_save, alert, settings_copy)
+    };
+
+    if let Some(rem) = reminders_to_save {
+        let _ = storage_handle.save_reset_reminder_state_async(rem).await;
+    }
+    if let Some((title, body, cue)) = alert_opt {
+        let _ = dispatch_notification(app, title, body, Some(cue), &settings_snap);
+    }
+}
+
 async fn apply_snapshots(
     app: &AppHandle,
     snapshots: Vec<ProviderSnapshot>,
@@ -980,6 +1059,41 @@ async fn apply_snapshots(
             alerts_to_send.push(reset_alert);
         }
 
+        // Gentle weekly/custom check-in nudges for prepaid balances not updated recently
+        if guard.settings.notifications_enabled {
+            let now_epoch = now_utc.timestamp();
+            for svc in &manual_copy {
+                let Some(stale_days) = svc.stale_checkin_days.filter(|&d| d > 0) else {
+                    continue;
+                };
+                let stale_secs = (stale_days as i64) * 86_400;
+                let Ok(updated_dt) = DateTime::parse_from_rfc3339(&svc.updated_at) else {
+                    continue;
+                };
+                let age_secs = now_epoch - updated_dt.with_timezone(&Utc).timestamp();
+                if age_secs < stale_secs {
+                    continue;
+                }
+                let last_nudged = guard
+                    .stale_checkins_sent
+                    .get(&svc.id)
+                    .copied()
+                    .unwrap_or(0);
+                if now_epoch - last_nudged >= stale_secs {
+                    guard.stale_checkins_sent.insert(svc.id.clone(), now_epoch);
+                    let days_old = (age_secs / 86_400).max(1);
+                    alerts_to_send.push((
+                        format!("Balance Check-In: {}", svc.name),
+                        format!(
+                            "Last updated {}d ago · open AI Arsenal to refresh your {} balance.",
+                            days_old, svc.name
+                        ),
+                        SoundCue::ResetReminder,
+                    ));
+                }
+            }
+        }
+
         (
             guard.storage.clone(),
             history_to_save,
@@ -1065,11 +1179,18 @@ async fn poll_once_inner(app: &AppHandle, force_diagnostics: bool) -> DashboardP
         handles.push(tokio::spawn(async move { provider.fetch(&cfg).await }));
     }
 
-    let mut snapshots = Vec::with_capacity(handles.len());
+    let cfg_for_balances = settings_snapshot.clone();
+    let balances_handle =
+        tokio::spawn(async move { fetch_optional_api_balances(&cfg_for_balances).await });
+
+    let mut snapshots = Vec::with_capacity(handles.len() + 2);
     for h in handles {
         if let Ok(snap) = h.await {
             snapshots.push(snap);
         }
+    }
+    if let Ok(extra_snaps) = balances_handle.await {
+        snapshots.extend(extra_snaps);
     }
 
     if let Some(dh) = diag_handle {
@@ -1631,6 +1752,12 @@ mod tests {
             reset_label: Some("Monthly credits".to_string()),
             reset_at: Some((now + ChronoDuration::hours(8)).to_rfc3339()),
             remind_before_reset: true,
+            reminder_lead_hours: 72,
+            dashboard_url: Some("https://labs.google/fx/tools/flow".to_string()),
+            stale_checkin_days: None,
+            auto_renew_prompt: true,
+            spent_this_month: 0.0,
+            spent_month_key: None,
             notes: String::new(),
             alert_below_pct: Some(15),
             updated_at: now.to_rfc3339(),
@@ -1648,6 +1775,12 @@ mod tests {
             reset_label: Some("Monthly credits".to_string()),
             reset_at: Some((now + ChronoDuration::hours(22)).to_rfc3339()),
             remind_before_reset: true,
+            reminder_lead_hours: 72,
+            dashboard_url: Some("https://higgsfield.ai".to_string()),
+            stale_checkin_days: None,
+            auto_renew_prompt: true,
+            spent_this_month: 0.0,
+            spent_month_key: None,
             notes: String::new(),
             alert_below_pct: Some(15),
             updated_at: now.to_rfc3339(),

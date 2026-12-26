@@ -1,4 +1,5 @@
 pub mod antigravity;
+pub mod balances;
 pub mod claude;
 pub mod codex;
 

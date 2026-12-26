@@ -2,21 +2,26 @@ import React, { useCallback, useMemo, useState } from "react";
 import {
   Activity,
   AlertTriangle,
+  ArrowRight,
   BarChart3,
   BellRing,
   Clock,
+  Coins,
   Flame,
   Info,
   Link2,
   Plus,
   RefreshCw,
   ShieldCheck,
+  Wallet,
   X,
 } from "lucide-react";
 import {
   ClaudeBrandIcon,
+  DeepSeekBrandIcon,
   GeminiBrandIcon,
   OpenAIBrandIcon,
+  OpenRouterBrandIcon,
 } from "./BrandIcons";
 import type {
   BurnRateStats,
@@ -43,6 +48,7 @@ interface LiveProvidersTabProps {
   claudeBridgeInstalled: boolean;
   refreshing: boolean;
   density: HudDensity;
+  miniMode?: boolean;
   filterId: string;
   onFilterChange: (id: string) => void;
   onRefresh: () => void;
@@ -68,6 +74,10 @@ function providerIcon(id: string) {
       return <OpenAIBrandIcon size={14} />;
     case "claude":
       return <ClaudeBrandIcon size={14} />;
+    case "deepseek-api":
+      return <DeepSeekBrandIcon size={14} />;
+    case "openrouter-api":
+      return <OpenRouterBrandIcon size={14} />;
     default:
       return <GeminiBrandIcon size={14} />;
   }
@@ -77,6 +87,8 @@ function shortProviderLabel(p: ProviderSnapshot): string {
   if (p.id === "antigravity") return "Antigravity";
   if (p.id === "codex") return "Codex";
   if (p.id === "claude") return "Claude";
+  if (p.id === "deepseek-api") return "DeepSeek";
+  if (p.id === "openrouter-api") return "OpenRouter";
   return p.name;
 }
 
@@ -526,6 +538,7 @@ export const LiveProvidersTab: React.FC<LiveProvidersTabProps> = ({
   claudeBridgeInstalled,
   refreshing,
   density,
+  miniMode = false,
   filterId,
   onFilterChange,
   onRefresh,
@@ -544,6 +557,34 @@ export const LiveProvidersTab: React.FC<LiveProvidersTabProps> = ({
       ),
     [expiringQuotas, resetWatchActive],
   );
+
+  const vaultGlance = useMemo(() => {
+    if (manualServices.length === 0) return null;
+    let usdLeft = 0;
+    let usdCount = 0;
+    let creditsLeft = 0;
+    let creditsCount = 0;
+    for (const s of manualServices) {
+      const rem =
+        s.displayMode === "remaining"
+          ? s.currentValue
+          : Math.max(0, s.maxValue - s.currentValue);
+      if (s.unit === "usd") {
+        usdCount += 1;
+        usdLeft += rem;
+      } else if (s.unit === "credits") {
+        creditsCount += 1;
+        creditsLeft += rem;
+      }
+    }
+    return {
+      count: manualServices.length,
+      usdLeft,
+      usdCount,
+      creditsLeft,
+      creditsCount,
+    };
+  }, [manualServices]);
 
   const activeExpiring = resetWatchActive ? expiringQuotas : EMPTY_EXPIRING;
   const isBento = density === "bento";
@@ -646,26 +687,63 @@ export const LiveProvidersTab: React.FC<LiveProvidersTabProps> = ({
         onJumpToManual={onJumpToManual}
       />
 
-      {/* Reset Horizon — logarithmic visual timeline of all active reset windows */}
-      {filterId === "all" && (
-        <ResetHorizon
-          providers={providers}
-          manualServices={manualServices}
-          onFocusProvider={toggleFocus}
-          onJumpToManual={onJumpToManual}
-        />
-      )}
+      {!miniMode && (
+        <>
+          {/* Reset Horizon — logarithmic visual timeline of all active reset windows */}
+          {filterId === "all" && (
+            <ResetHorizon
+              providers={providers}
+              manualServices={manualServices}
+              onFocusProvider={toggleFocus}
+              onJumpToManual={onJumpToManual}
+            />
+          )}
 
-      {/* Multi-chip expiring banner only when 2+ expiring buckets need individual chips;
-          single expiring quotas are surfaced directly in TacticalAdvisor above */}
-      {activeExpiring.length >= 2 && (
-        <ExpiringResetBanner
-          items={activeExpiring}
-          filterId={filterId}
-          onToggleFilter={toggleFocus}
-          onJumpToManual={onJumpToManual}
-        />
-      )}
+          {/* Compact AI Credit Vault Glance Pill */}
+          {filterId === "all" && vaultGlance && (
+            <button
+              type="button"
+              className="vault-glance-bar"
+              onClick={onJumpToManual}
+              title="Open AI Credit Vault (Google Flow, Higgsfield, API balances)"
+            >
+              <span className="vault-glance-tag">
+                <Wallet size={11} />
+                <span>VAULT</span>
+              </span>
+              <span className="vault-glance-metrics">
+                {vaultGlance.usdCount > 0 && (
+                  <span>
+                    <strong>${vaultGlance.usdLeft.toFixed(2)}</strong> API
+                  </span>
+                )}
+                {vaultGlance.creditsCount > 0 && (
+                  <span>
+                    <Coins size={10} style={{ verticalAlign: "-1px" }} />{" "}
+                    <strong>
+                      {Math.round(vaultGlance.creditsLeft).toLocaleString()}
+                    </strong>{" "}
+                    cr
+                  </span>
+                )}
+                <span className="vault-glance-count">
+                  {vaultGlance.count} tools
+                </span>
+              </span>
+              <ArrowRight size={11} className="advisor-arrow" />
+            </button>
+          )}
+
+          {/* Multi-chip expiring banner only when 2+ expiring buckets need individual chips;
+              single expiring quotas are surfaced directly in TacticalAdvisor above */}
+          {activeExpiring.length >= 2 && (
+            <ExpiringResetBanner
+              items={activeExpiring}
+              filterId={filterId}
+              onToggleFilter={toggleFocus}
+              onJumpToManual={onJumpToManual}
+            />
+          )}
 
       {visibleProviders.map((provider) => {
         const isOk = provider.status === "ok";
@@ -839,6 +917,8 @@ export const LiveProvidersTab: React.FC<LiveProvidersTabProps> = ({
           <span>Track AI</span>
         </button>
       </div>
+        </>
+      )}
     </div>
   );
 };

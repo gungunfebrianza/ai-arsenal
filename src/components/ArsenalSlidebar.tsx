@@ -61,6 +61,8 @@ export const ArsenalSlidebar: React.FC<ArsenalSlidebarProps> = React.memo(
     const [dragStartVal, setDragStartVal] = useState<number>(clamped);
     const [editingNumber, setEditingNumber] = useState(false);
     const [draftNumber, setDraftNumber] = useState(String(clamped));
+    const [loggingSpend, setLoggingSpend] = useState(false);
+    const [spendDraft, setSpendDraft] = useState("");
     const [shimmering, setShimmering] = useState(false);
 
     const latestValRef = useRef(clamped);
@@ -251,12 +253,78 @@ export const ArsenalSlidebar: React.FC<ArsenalSlidebarProps> = React.memo(
       }
     };
 
-    const nudge = (pctDelta: number) => {
+    const nudgeValue = (rawDelta: number) => {
       cancelPendingCommit();
-      const next = roundToStep(latestValRef.current + safeMax * pctDelta);
+      const next = roundToStep(latestValRef.current + rawDelta);
       latestValRef.current = next;
       onChange(next);
       onCommit?.(next);
+    };
+
+    const smartChips = (() => {
+      if (unit === "usd") {
+        const big = safeMax >= 100 ? 10 : safeMax >= 25 ? 5 : 2;
+        const small = safeMax >= 25 ? 1 : 0.5;
+        return {
+          bigDelta: big,
+          smallDelta: small,
+          negBig: `-$${big}`,
+          negSmall: `-$${small}`,
+          posSmall: `+$${small}`,
+          posBig: `+$${big}`,
+        };
+      }
+      if (unit === "credits") {
+        const big = safeMax >= 500 ? 100 : safeMax >= 100 ? 25 : 10;
+        const small = safeMax >= 500 ? 25 : safeMax >= 100 ? 5 : 2;
+        return {
+          bigDelta: big,
+          smallDelta: small,
+          negBig: `-${big}`,
+          negSmall: `-${small}`,
+          posSmall: `+${small}`,
+          posBig: `+${big}`,
+        };
+      }
+      if (unit === "requests") {
+        const big = safeMax >= 200 ? 50 : 10;
+        const small = safeMax >= 200 ? 10 : 2;
+        return {
+          bigDelta: big,
+          smallDelta: small,
+          negBig: `-${big}`,
+          negSmall: `-${small}`,
+          posSmall: `+${small}`,
+          posBig: `+${big}`,
+        };
+      }
+      return {
+        bigDelta: safeMax * 0.1,
+        smallDelta: safeMax * 0.02,
+        negBig: "-10%",
+        negSmall: "-",
+        posSmall: "+",
+        posBig: "+10%",
+      };
+    })();
+
+    const commitLogSpend = () => {
+      cancelPendingCommit();
+      const parsed = parseFloat(spendDraft);
+      if (!Number.isNaN(parsed) && parsed > 0) {
+        const delta = displayMode === "remaining" ? -parsed : parsed;
+        const precision = unit === "usd" ? 100 : 1;
+        const next =
+          Math.round(
+            Math.max(safeMin, Math.min(safeMax, latestValRef.current + delta)) *
+              precision,
+          ) / precision;
+        latestValRef.current = next;
+        onChange(next);
+        onCommit?.(next);
+      }
+      setSpendDraft("");
+      setLoggingSpend(false);
     };
 
     useEffect(() => {
@@ -381,23 +449,47 @@ export const ArsenalSlidebar: React.FC<ArsenalSlidebarProps> = React.memo(
               <button
                 type="button"
                 className="sb-chip"
-                onClick={() => nudge(-0.1)}
-                title="Decrease by 10%"
+                onClick={() => nudgeValue(-smartChips.bigDelta)}
+                title={`Subtract ${smartChips.bigDelta}`}
               >
-                -10%
+                {smartChips.negBig}
               </button>
               <button
                 type="button"
                 className="sb-chip"
-                onClick={() => nudge(-0.02)}
-                title="Decrease slightly"
+                onClick={() => nudgeValue(-smartChips.smallDelta)}
+                title={`Subtract ${smartChips.smallDelta}`}
               >
-                -
+                {smartChips.negSmall}
               </button>
             </div>
 
             <div className="sb-readout">
-              {editingNumber ? (
+              {loggingSpend ? (
+                <div className="sb-spend-wrap">
+                  <span className="sb-spend-sign">
+                    {displayMode === "remaining" ? "−" : "+"}
+                  </span>
+                  <input
+                    type="number"
+                    className="sb-inline-input is-spend"
+                    placeholder={unit === "usd" ? "1.50" : "50"}
+                    value={spendDraft}
+                    step={computedStep}
+                    min={0}
+                    autoFocus
+                    onChange={(e) => setSpendDraft(e.target.value)}
+                    onBlur={commitLogSpend}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") commitLogSpend();
+                      if (e.key === "Escape") {
+                        setSpendDraft("");
+                        setLoggingSpend(false);
+                      }
+                    }}
+                  />
+                </div>
+              ) : editingNumber ? (
                 <input
                   type="number"
                   className="sb-inline-input"
@@ -418,7 +510,7 @@ export const ArsenalSlidebar: React.FC<ArsenalSlidebarProps> = React.memo(
                   type="button"
                   className="sb-value-btn"
                   onClick={() => setEditingNumber(true)}
-                  title="Click to type exact value"
+                  title="Click to type exact balance"
                 >
                   <span className="sb-value-main">
                     {formatUnitValue(clamped, unit)}
@@ -440,19 +532,19 @@ export const ArsenalSlidebar: React.FC<ArsenalSlidebarProps> = React.memo(
             <div className="sb-quick-group">
               <button
                 type="button"
-                className="sb-chip"
-                onClick={() => nudge(0.02)}
-                title="Increase slightly"
+                className="sb-chip is-spend-btn"
+                onClick={() => setLoggingSpend((v) => !v)}
+                title="Log a specific spend / credit deduction"
               >
-                +
+                {unit === "usd" ? "-$" : "-cr"}
               </button>
               <button
                 type="button"
                 className="sb-chip"
-                onClick={() => nudge(0.1)}
-                title="Increase by 10%"
+                onClick={() => nudgeValue(smartChips.smallDelta)}
+                title={`Add ${smartChips.smallDelta}`}
               >
-                +10%
+                {smartChips.posSmall}
               </button>
             </div>
           </div>

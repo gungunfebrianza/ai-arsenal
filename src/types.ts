@@ -68,6 +68,12 @@ export interface ManualService {
   resetLabel: string | null;
   resetAt: string | null;
   remindBeforeReset: boolean;
+  reminderLeadHours: number;
+  dashboardUrl: string | null;
+  staleCheckinDays: number | null;
+  autoRenewPrompt: boolean;
+  spentThisMonth: number;
+  spentMonthKey: string | null;
   notes: string;
   alertBelowPct: number | null;
   updatedAt: string;
@@ -86,6 +92,10 @@ export interface ManualServiceInput {
   resetLabel: string | null;
   resetAt: string | null;
   remindBeforeReset: boolean;
+  reminderLeadHours: number;
+  dashboardUrl: string | null;
+  staleCheckinDays: number | null;
+  autoRenewPrompt: boolean;
   notes: string;
   alertBelowPct: number | null;
 }
@@ -126,6 +136,9 @@ export interface AppSettings {
   globalShortcut: string | null;
   agyPathOverride: string | null;
   codexPathOverride: string | null;
+  deepseekApiKey: string | null;
+  openrouterApiKey: string | null;
+  windowsAcrylic: boolean;
 }
 
 export interface CliDiagnostic {

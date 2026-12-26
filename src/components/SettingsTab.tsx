@@ -5,6 +5,7 @@ import {
   CheckCircle2,
   Copy,
   Download,
+  KeyRound,
   Keyboard,
   Link2,
   Palette,
@@ -37,6 +38,7 @@ interface SettingsTabProps {
   cliDiagnostics: CliDiagnostic[];
   rescanning: boolean;
   onUpdateSettings: (next: AppSettings) => Promise<void>;
+  onPreviewTheme?: (theme: ThemeMode | null) => void;
   onToggleAutostart: (enabled: boolean) => Promise<void>;
   onToggleClaudeBridge: (enabled: boolean) => Promise<void>;
   onRescanClis: () => Promise<void>;
@@ -94,6 +96,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
   cliDiagnostics,
   rescanning,
   onUpdateSettings,
+  onPreviewTheme,
   onToggleAutostart,
   onToggleClaudeBridge,
   onRescanClis,
@@ -119,6 +122,12 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
   const [codexPathDraft, setCodexPathDraft] = useState(
     settings.codexPathOverride ?? "",
   );
+  const [deepseekKeyDraft, setDeepseekKeyDraft] = useState(
+    settings.deepseekApiKey ?? "",
+  );
+  const [openrouterKeyDraft, setOpenrouterKeyDraft] = useState(
+    settings.openrouterApiKey ?? "",
+  );
   const [warnDraft, setWarnDraft] = useState(settings.warnThresholdPct);
   const [critDraft, setCritDraft] = useState(settings.criticalThresholdPct);
   const [volumeDraft, setVolumeDraft] = useState(
@@ -137,7 +146,14 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
   useEffect(() => {
     setAgyPathDraft(settings.agyPathOverride ?? "");
     setCodexPathDraft(settings.codexPathOverride ?? "");
-  }, [settings.agyPathOverride, settings.codexPathOverride]);
+    setDeepseekKeyDraft(settings.deepseekApiKey ?? "");
+    setOpenrouterKeyDraft(settings.openrouterApiKey ?? "");
+  }, [
+    settings.agyPathOverride,
+    settings.codexPathOverride,
+    settings.deepseekApiKey,
+    settings.openrouterApiKey,
+  ]);
 
   useEffect(() => {
     return () => {
@@ -170,6 +186,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
   };
 
   const detectedCount = cliDiagnostics.filter((d) => d.found).length;
+  const subIdx = section === "general" ? 0 : section === "alerts" ? 1 : 2;
 
   return (
     <div className="tab-stack">
@@ -177,7 +194,9 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
         className="settings-subnav"
         role="tablist"
         aria-label="Settings categories"
+        style={{ "--active-sub-idx": subIdx } as React.CSSProperties}
       >
+        <span className="settings-subnav-glider" aria-hidden="true" />
         <button
           type="button"
           role="tab"
@@ -226,14 +245,24 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
             <div className="setting-row is-stacked">
               <div className="setting-label-row">
                 <strong>Theme Skin</strong>
+                <span className="mono-accent is-emerald">Hover to preview</span>
               </div>
-              <div className="theme-swatch-grid">
+              <div
+                className="theme-swatch-grid"
+                onMouseLeave={() => onPreviewTheme?.(null)}
+              >
                 {THEMES.map((t) => (
                   <button
                     key={t.id}
                     type="button"
                     className={`theme-skin-btn ${settings.theme === t.id ? "is-active" : ""}`}
-                    onClick={() => patch({ theme: t.id })}
+                    onMouseEnter={() => onPreviewTheme?.(t.id)}
+                    onFocus={() => onPreviewTheme?.(t.id)}
+                    onBlur={() => onPreviewTheme?.(null)}
+                    onClick={() => {
+                      onPreviewTheme?.(null);
+                      patch({ theme: t.id });
+                    }}
                   >
                     <span
                       className="theme-skin-preview"
@@ -246,6 +275,26 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                 ))}
               </div>
             </div>
+
+            {!isMac && (
+              <div className="setting-row">
+                <div>
+                  <strong>Windows 11 DWM Acrylic</strong>
+                  <span>Native translucent backdrop on Glass &amp; Cyber themes</span>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={settings.windowsAcrylic ?? false}
+                  className={`toggle-switch ${settings.windowsAcrylic ? "is-on" : ""}`}
+                  onClick={() =>
+                    patch({ windowsAcrylic: !(settings.windowsAcrylic ?? false) })
+                  }
+                >
+                  <span className="toggle-knob" />
+                </button>
+              </div>
+            )}
           </section>
 
           <section className="settings-card">
@@ -784,6 +833,79 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
               >
                 <span className="toggle-knob" />
               </button>
+            </div>
+          </section>
+
+          <section className="settings-card">
+            <div className="settings-card-head">
+              <KeyRound size={13} />
+              <h3>Live API Balance Auto-Sync</h3>
+            </div>
+
+            <div className="setting-row is-stacked">
+              <div className="setting-label-row">
+                <strong>DeepSeek API Key (Optional)</strong>
+                <span className="mono-accent is-emerald">
+                  {settings.deepseekApiKey ? "Connected" : "Off"}
+                </span>
+              </div>
+              <div className="path-input-row">
+                <input
+                  type="password"
+                  className="settings-input"
+                  placeholder="sk-... (polls /user/balance live)"
+                  value={deepseekKeyDraft}
+                  onChange={(e) => setDeepseekKeyDraft(e.target.value)}
+                />
+                <button
+                  type="button"
+                  className="mini-save-btn"
+                  onClick={async () => {
+                    const nextKey = deepseekKeyDraft.trim() || null;
+                    await patch({ deepseekApiKey: nextKey });
+                    flash(
+                      nextKey
+                        ? "DeepSeek live balance sync enabled"
+                        : "DeepSeek API key cleared",
+                    );
+                  }}
+                >
+                  Save
+                </button>
+              </div>
+            </div>
+
+            <div className="setting-row is-stacked">
+              <div className="setting-label-row">
+                <strong>OpenRouter API Key (Optional)</strong>
+                <span className="mono-accent is-emerald">
+                  {settings.openrouterApiKey ? "Connected" : "Off"}
+                </span>
+              </div>
+              <div className="path-input-row">
+                <input
+                  type="password"
+                  className="settings-input"
+                  placeholder="sk-or-... (polls /api/v1/credits live)"
+                  value={openrouterKeyDraft}
+                  onChange={(e) => setOpenrouterKeyDraft(e.target.value)}
+                />
+                <button
+                  type="button"
+                  className="mini-save-btn"
+                  onClick={async () => {
+                    const nextKey = openrouterKeyDraft.trim() || null;
+                    await patch({ openrouterApiKey: nextKey });
+                    flash(
+                      nextKey
+                        ? "OpenRouter live balance sync enabled"
+                        : "OpenRouter API key cleared",
+                    );
+                  }}
+                >
+                  Save
+                </button>
+              </div>
             </div>
           </section>
 
