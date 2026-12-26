@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useCallback, useMemo, useState } from "react";
 import {
   Activity,
   AlertTriangle,
@@ -56,6 +56,7 @@ const SEGMENT_INDICES_BENTO = Array.from(
   { length: SEGMENTS_BENTO },
   (_, i) => i,
 );
+const EMPTY_EXPIRING: ExpiringQuotaInfo[] = [];
 
 function providerIcon(id: string) {
   switch (id) {
@@ -241,10 +242,13 @@ const BucketCard: React.FC<{
     hoursUntilReset !== null &&
     stats.estimatedHoursLeft < hoursUntilReset;
 
-  const sparkPoints =
-    stats && stats.sparkline.length > 0
-      ? stats.sparkline
-      : [bucket.remainingFraction, bucket.remainingFraction];
+  const sparkPoints = useMemo(
+    () =>
+      stats && stats.sparkline.length > 0
+        ? stats.sparkline
+        : [bucket.remainingFraction, bucket.remainingFraction],
+    [stats, bucket.remainingFraction],
+  );
 
   if (bento) {
     return (
@@ -529,12 +533,15 @@ export const LiveProvidersTab: React.FC<LiveProvidersTabProps> = ({
     [expiringQuotas, resetWatchActive],
   );
 
-  const activeExpiring = resetWatchActive ? expiringQuotas : [];
+  const activeExpiring = resetWatchActive ? expiringQuotas : EMPTY_EXPIRING;
   const isBento = density === "bento";
 
-  const toggleFocus = (pid: string) => {
-    onFilterChange(filterId === pid ? "all" : pid);
-  };
+  const toggleFocus = useCallback(
+    (pid: string) => {
+      onFilterChange(filterId === pid ? "all" : pid);
+    },
+    [filterId, onFilterChange],
+  );
 
   if (providers.length === 0) {
     return (

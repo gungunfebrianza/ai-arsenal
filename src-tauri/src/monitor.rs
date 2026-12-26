@@ -78,6 +78,8 @@ pub struct SharedInner {
     pub tray_handles: TrayMenuHandles,
     /// Timestamp of the last focus-loss hide to prevent tray click bounce-reopen
     pub last_blur_hide_at: Option<Instant>,
+    /// Temporarily suppresses focus-loss auto-hide while an OS modal dialog (e.g. Import file picker) is open
+    pub suppress_blur_hide: bool,
 }
 
 pub struct AppState {
@@ -119,6 +121,7 @@ impl AppState {
                 autostart_menu_item: None,
                 tray_handles: TrayMenuHandles::default(),
                 last_blur_hide_at: None,
+                suppress_blur_hide: false,
             }),
             write_lock: Mutex::new(()),
             poll_trigger: Arc::new(Notify::new()),
@@ -937,6 +940,14 @@ async fn apply_snapshots(
 }
 
 pub async fn poll_once(app: &AppHandle) -> DashboardPayload {
+    poll_once_inner(app, true).await
+}
+
+pub async fn poll_once_background(app: &AppHandle) -> DashboardPayload {
+    poll_once_inner(app, false).await
+}
+
+async fn poll_once_inner(app: &AppHandle, force_diagnostics: bool) -> DashboardPayload {
     let state = app.state::<AppState>();
     let _flight_guard = state.poll_lock.lock().await;
 
@@ -946,9 +957,14 @@ pub async fn poll_once(app: &AppHandle) -> DashboardPayload {
     };
 
     let live_providers = build_live_providers();
-    let cfg_for_diag = settings_snapshot.clone();
-    let diag_handle =
-        tokio::task::spawn_blocking(move || collect_cli_diagnostics(&cfg_for_diag));
+    let diag_handle = if force_diagnostics {
+        let cfg_for_diag = settings_snapshot.clone();
+        Some(tokio::task::spawn_blocking(move || {
+            collect_cli_diagnostics(&cfg_for_diag)
+        }))
+    } else {
+        None
+    };
 
     let mut handles = Vec::with_capacity(live_providers.len());
     for provider in live_providers {
@@ -963,9 +979,19 @@ pub async fn poll_once(app: &AppHandle) -> DashboardPayload {
         }
     }
 
-    if let Ok(diags) = diag_handle.await {
-        let mut guard = state.inner.lock().await;
-        guard.cli_diagnostics = diags;
+    if let Some(dh) = diag_handle {
+        if let Ok(diags) = dh.await {
+            let mut guard = state.inner.lock().await;
+            guard.cli_diagnostics = diags;
+        }
+    } else if snapshots.iter().any(|s| s.status != "ok") {
+        let cfg_for_diag = settings_snapshot.clone();
+        if let Ok(diags) =
+            tokio::task::spawn_blocking(move || collect_cli_diagnostics(&cfg_for_diag)).await
+        {
+            let mut guard = state.inner.lock().await;
+            guard.cli_diagnostics = diags;
+        }
     }
 
     apply_snapshots(app, snapshots, None).await
@@ -1171,7 +1197,7 @@ pub fn spawn_background_poller(app: AppHandle) {
                 }
             }
 
-            let _ = poll_once(&app).await;
+            let _ = poll_once_background(&app).await;
         }
     });
 }

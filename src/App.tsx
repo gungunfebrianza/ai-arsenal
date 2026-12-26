@@ -1,13 +1,16 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   AlertCircle,
   CheckCircle2,
+  ClipboardCopy,
+  Command,
   LayoutGrid,
   Minus,
   Pin,
   PinOff,
   RefreshCw,
+  RotateCcw,
   Rows3,
   Settings,
   SlidersHorizontal,
@@ -31,6 +34,7 @@ import {
   sendTestNotification,
   setAutostart,
   setClaudeBridge,
+  setWindowTheme,
   updateManualServiceValue,
   updateSettings,
   upsertManualService,
@@ -38,19 +42,23 @@ import {
 import type {
   AppSettings,
   DashboardPayload,
+  ManualService,
   ManualServiceInput,
   NotificationSoundStyle,
+  ThemeMode,
 } from "./types";
 import {
   RelativeTimeText,
   setNativeWindowVisible,
 } from "./components/ClockText";
+import { CommandPalette } from "./components/CommandPalette";
 import {
   LiveProvidersTab,
   type HudDensity,
 } from "./components/LiveProvidersTab";
 import { ManualServicesTab } from "./components/ManualServicesTab";
 import { SettingsTab } from "./components/SettingsTab";
+import { buildFleetStatusReport, getHealthColor } from "./utils/format";
 import { isMacOS } from "./utils/platform";
 
 type ActiveTab = "live" | "manual" | "settings";
@@ -108,6 +116,9 @@ export const App: React.FC = () => {
     lastPollAt: null,
   });
   const [refreshing, setRefreshing] = useState(false);
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [windowVisible, setWindowVisible] = useState(true);
+  const [deletedUndo, setDeletedUndo] = useState<ManualService | null>(null);
   const [errorToast, setErrorToast] = useState<string | null>(null);
   const [successToast, setSuccessToast] = useState<string | null>(null);
   const shellRef = useRef<HTMLDivElement>(null);
@@ -147,7 +158,13 @@ export const App: React.FC = () => {
     return () => window.clearTimeout(t);
   }, [successToast]);
 
-  // Sync theme token to root element (with live system media query support)
+  useEffect(() => {
+    if (!deletedUndo) return;
+    const t = window.setTimeout(() => setDeletedUndo(null), 5500);
+    return () => window.clearTimeout(t);
+  }, [deletedUndo]);
+
+  // Sync theme token to root element & native Windows 11 DWM chrome
   useEffect(() => {
     const mode = data.settings.theme ?? "obsidian";
     const mq = window.matchMedia("(prefers-color-scheme: light)");
@@ -155,6 +172,7 @@ export const App: React.FC = () => {
       const resolved =
         mode === "system" ? (mq.matches ? "light" : "obsidian") : mode;
       document.documentElement.dataset.theme = resolved;
+      setWindowTheme(resolved).catch(() => {});
     };
     apply();
     if (mode === "system") {
@@ -187,12 +205,16 @@ export const App: React.FC = () => {
     // Query initial visibility once so `--minimized` login launches stay paused at 0 ticks
     isWindowVisible()
       .then((visible) => {
-        if (!disposed) setNativeWindowVisible(visible);
+        if (!disposed) {
+          setWindowVisible(visible);
+          setNativeWindowVisible(visible);
+        }
       })
       .catch(() => {});
 
     onVisibilityChanged((visible) => {
       if (disposed) return;
+      setWindowVisible(visible);
       setNativeWindowVisible(visible);
       if (visible) triggerReveal();
     }).then((fn) => {
@@ -286,8 +308,45 @@ export const App: React.FC = () => {
     });
   }, [data.settings, handleUpdateSettings]);
 
-  // Keyboard-first navigation: Esc hides flyout, Cmd/Ctrl+1/2/3/, switches tabs,
-  // Cmd/Ctrl+R refreshes, Cmd/Ctrl+P pins, and 1/2/3/0 focuses providers on Live tab
+  const handleSetTheme = useCallback(
+    async (theme: ThemeMode) => {
+      await handleUpdateSettings({ ...data.settings, theme });
+      reportSuccess(`Theme switched to ${theme}`);
+    },
+    [data.settings, handleUpdateSettings, reportSuccess],
+  );
+
+  const handleToggleNotifications = useCallback(async () => {
+    const next = !data.settings.notificationsEnabled;
+    await handleUpdateSettings({
+      ...data.settings,
+      notificationsEnabled: next,
+    });
+    reportSuccess(next ? "Notifications enabled" : "Notifications paused");
+  }, [data.settings, handleUpdateSettings, reportSuccess]);
+
+  const handleToggleSound = useCallback(async () => {
+    const next = !data.settings.notificationSoundEnabled;
+    await handleUpdateSettings({
+      ...data.settings,
+      notificationSoundEnabled: next,
+    });
+    reportSuccess(next ? "Alert sounds unmuted" : "Alert sounds muted");
+  }, [data.settings, handleUpdateSettings, reportSuccess]);
+
+  const handleCopyFleetStatus = useCallback(async () => {
+    const text = buildFleetStatusReport(data.providers, data.manualServices);
+    try {
+      await navigator.clipboard.writeText(text);
+      reportSuccess("Fleet status copied to clipboard");
+    } catch {
+      reportError("Could not access clipboard");
+    }
+  }, [data.manualServices, data.providers, reportError, reportSuccess]);
+
+  // Keyboard-first navigation: Ctrl/Cmd+K command palette, Esc hides flyout,
+  // Cmd/Ctrl+1/2/3/, switches tabs, Cmd/Ctrl+R refreshes, Cmd/Ctrl+P pins,
+  // Cmd/Ctrl+Shift+C copies fleet report, and 1/2/3/0 focuses providers on Live tab
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.defaultPrevented) return;
@@ -295,13 +354,21 @@ export const App: React.FC = () => {
       const inEditable =
         tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
 
+      const mod = isMac ? e.metaKey : e.ctrlKey;
+      if (mod && !e.altKey && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setPaletteOpen((prev) => !prev);
+        return;
+      }
+
+      if (paletteOpen) return;
+
       if (e.key === "Escape") {
         if (inEditable) return;
         hideWindow().catch(() => {});
         return;
       }
 
-      const mod = isMac ? e.metaKey : e.ctrlKey;
       if (mod && !e.altKey) {
         if (e.key === "1") {
           e.preventDefault();
@@ -326,6 +393,11 @@ export const App: React.FC = () => {
         if (e.key.toLowerCase() === "p") {
           e.preventDefault();
           handleTogglePin();
+          return;
+        }
+        if (e.shiftKey && e.key.toLowerCase() === "c") {
+          e.preventDefault();
+          handleCopyFleetStatus();
           return;
         }
       }
@@ -353,7 +425,15 @@ export const App: React.FC = () => {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [data.providers, handleRefresh, handleTogglePin, isMac, tab]);
+  }, [
+    data.providers,
+    handleCopyFleetStatus,
+    handleRefresh,
+    handleTogglePin,
+    isMac,
+    paletteOpen,
+    tab,
+  ]);
 
   const handleToggleAutostart = useCallback(
     (enabled: boolean) => runPayloadAction(() => setAutostart(enabled)),
@@ -384,9 +464,35 @@ export const App: React.FC = () => {
   );
 
   const handleDeleteManual = useCallback(
-    (id: string) => runPayloadAction(() => deleteManualService(id)),
+    async (svc: ManualService) => {
+      await runPayloadAction(() => deleteManualService(svc.id));
+      setDeletedUndo(svc);
+    },
     [runPayloadAction],
   );
+
+  const handleUndoDelete = useCallback(async () => {
+    if (!deletedUndo) return;
+    const restore = deletedUndo;
+    setDeletedUndo(null);
+    await runPayloadAction(() =>
+      upsertManualService({
+        id: null,
+        name: restore.name,
+        subtitle: restore.subtitle,
+        iconKey: restore.iconKey,
+        accentColor: restore.accentColor,
+        unit: restore.unit,
+        displayMode: restore.displayMode,
+        currentValue: restore.currentValue,
+        maxValue: restore.maxValue,
+        resetLabel: restore.resetLabel,
+        notes: restore.notes,
+        alertBelowPct: restore.alertBelowPct,
+      }),
+    );
+    reportSuccess(`Restored ${restore.name}`);
+  }, [deletedUndo, reportSuccess, runPayloadAction]);
 
   const handleClearHistory = useCallback(
     () => runPayloadAction(() => clearUsageHistory()),
@@ -453,8 +559,40 @@ export const App: React.FC = () => {
 
   const isHealthy = data.providers.some((p) => p.status === "ok");
 
+  // Combined fleet readiness spectrum bar at the top edge of the HUD
+  const fleetSpectrum = useMemo(() => {
+    const activeFracs = data.providers
+      .filter((p) => p.status === "ok")
+      .flatMap((p) => p.groups)
+      .flatMap((g) => g.buckets)
+      .filter((b) => !b.expired)
+      .map((b) => Math.max(0, Math.min(1, b.remainingFraction)));
+    if (activeFracs.length === 0) {
+      return { ratio: isHealthy ? 1 : 0, color: isHealthy ? "#06b6d4" : "#ef4444" };
+    }
+    const avg = activeFracs.reduce((s, v) => s + v, 0) / activeFracs.length;
+    const min = activeFracs.reduce((m, v) => Math.min(m, v), 1);
+    return { ratio: avg, color: getHealthColor(min) };
+  }, [data.providers, isHealthy]);
+
   return (
-    <div ref={shellRef} className="app-shell is-revealing">
+    <div
+      ref={shellRef}
+      className={`app-shell is-revealing ${windowVisible ? "" : "is-window-hidden"}`}
+    >
+      <div
+        className="fleet-spectrum-bar"
+        aria-hidden="true"
+        title="Combined fleet readiness"
+      >
+        <span
+          className="fleet-spectrum-fill"
+          style={{
+            width: `${Math.max(4, Math.round(fleetSpectrum.ratio * 100))}%`,
+            backgroundColor: fleetSpectrum.color,
+          }}
+        />
+      </div>
       <div className="ambient-glow" aria-hidden="true" />
 
       <header className="top-bar" data-tauri-drag-region>
@@ -471,6 +609,26 @@ export const App: React.FC = () => {
         </div>
 
         <div className="top-actions">
+          <button
+            type="button"
+            className="chrome-btn"
+            onClick={() => setPaletteOpen(true)}
+            title={isMac ? "Command Palette (⌘K)" : "Command Palette (Ctrl+K)"}
+          >
+            <Command size={13} />
+          </button>
+          <button
+            type="button"
+            className="chrome-btn"
+            onClick={handleCopyFleetStatus}
+            title={
+              isMac
+                ? "Copy fleet status snapshot (⌘⇧C)"
+                : "Copy fleet status snapshot (Ctrl+Shift+C)"
+            }
+          >
+            <ClipboardCopy size={13} />
+          </button>
           {tab === "live" && (
             <button
               type="button"
@@ -592,6 +750,28 @@ export const App: React.FC = () => {
         </div>
       )}
 
+      {deletedUndo && (
+        <div className="undo-toast" role="status">
+          <span>Removed {deletedUndo.name}</span>
+          <button
+            type="button"
+            className="undo-toast-btn"
+            onClick={handleUndoDelete}
+          >
+            <RotateCcw size={11} />
+            <span>Undo</span>
+          </button>
+          <button
+            type="button"
+            className="icon-ghost-btn"
+            onClick={() => setDeletedUndo(null)}
+            aria-label="Dismiss undo"
+          >
+            <X size={12} />
+          </button>
+        </div>
+      )}
+
       <main className="main-scroll">
         {tab === "live" && (
           <LiveProvidersTab
@@ -645,6 +825,48 @@ export const App: React.FC = () => {
           />
         )}
       </main>
+
+      <footer className="hud-footer">
+        <button
+          type="button"
+          className="hud-footer-cmd"
+          onClick={() => setPaletteOpen(true)}
+          title="Open Command Palette"
+        >
+          <kbd>{isMac ? "⌘K" : "Ctrl+K"}</kbd>
+          <span>Commands</span>
+        </button>
+        <span className="hud-footer-hints">
+          {tab === "live" && (
+            <>
+              <kbd>1-3</kbd> Focus
+              <span className="hud-footer-dot">·</span>
+            </>
+          )}
+          <kbd>{isMac ? "⌘R" : "Ctrl+R"}</kbd> Sync
+          <span className="hud-footer-dot">·</span>
+          <kbd>Esc</kbd> Hide
+        </span>
+      </footer>
+
+      <CommandPalette
+        open={paletteOpen}
+        isMac={isMac}
+        providers={data.providers}
+        manualServices={data.manualServices}
+        settings={data.settings}
+        hudDensity={hudDensity}
+        onClose={() => setPaletteOpen(false)}
+        onSelectTab={setTab}
+        onFocusProvider={setProviderFilterId}
+        onToggleDensity={toggleHudDensity}
+        onRefresh={handleRefresh}
+        onTogglePin={handleTogglePin}
+        onCopyFleetStatus={handleCopyFleetStatus}
+        onSetTheme={handleSetTheme}
+        onToggleNotifications={handleToggleNotifications}
+        onToggleSound={handleToggleSound}
+      />
     </div>
   );
 };

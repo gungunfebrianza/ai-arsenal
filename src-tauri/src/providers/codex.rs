@@ -11,7 +11,7 @@ use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, Command};
+use tokio::process::{Child, ChildStdin};
 use tokio::sync::{oneshot, Mutex, Notify};
 use tokio::task::JoinHandle;
 
@@ -19,8 +19,8 @@ use crate::models::{
     AppSettings, CliDiagnostic, ProviderMetric, ProviderSnapshot, QuotaBucket, QuotaGroup,
 };
 use crate::providers::{
-    configure_cli_command, format_display_path, is_executable_file, resolve_cli_binary,
-    user_home_dir, UsageProvider,
+    build_cli_command, format_display_path, is_executable_file, resolve_cli_binary, user_home_dir,
+    UsageProvider,
 };
 
 pub struct CodexProvider;
@@ -196,13 +196,13 @@ fn resolve_codex_binary(settings: &AppSettings) -> PathBuf {
                     .join("codex.exe"),
             );
         }
-        if let Ok(user_profile) = std::env::var("USERPROFILE") {
-            candidates.push(
-                PathBuf::from(&user_profile)
-                    .join(".local")
-                    .join("bin")
-                    .join("codex.exe"),
-            );
+        if let Some(home) = user_home_dir() {
+            candidates.push(home.join(".local").join("bin").join("codex.exe"));
+            candidates.push(home.join(".bun").join("bin").join("codex.exe"));
+            candidates.push(home.join("scoop").join("shims").join("codex.exe"));
+        }
+        if let Ok(app_data) = std::env::var("APPDATA") {
+            candidates.push(PathBuf::from(app_data).join("npm").join("codex.cmd"));
         }
     }
 
@@ -246,13 +246,11 @@ pub fn detect_codex_diagnostic(settings: &AppSettings) -> CliDiagnostic {
 }
 
 async fn connect_codex(binary: &PathBuf) -> Result<PersistentCodexConn, String> {
-    let mut cmd = Command::new(binary);
-    cmd.args(["app-server", "--stdio"])
-        .stdin(Stdio::piped())
+    let mut cmd = build_cli_command(binary, ["app-server", "--stdio"]);
+    cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    configure_cli_command(&mut cmd);
 
     let mut child = cmd.spawn().map_err(|e| {
         format!(

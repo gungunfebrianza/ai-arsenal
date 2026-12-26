@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
   Bell,
@@ -34,7 +34,7 @@ interface ManualServicesTabProps {
   onUpsert: (input: ManualServiceInput) => Promise<void>;
   onUpdateValue: (id: string, value: number) => Promise<void>;
   onReorder: (orderedIds: string[]) => Promise<void>;
-  onDelete: (id: string) => Promise<void>;
+  onDelete: (svc: ManualService) => Promise<void>;
 }
 
 interface ServicePreset {
@@ -167,6 +167,195 @@ const DEFAULT_FORM: ManualServiceInput = {
   alertBelowPct: 20,
 };
 
+const ManualServiceCard: React.FC<{
+  svc: ManualService;
+  idx: number;
+  canReorder: boolean;
+  activeValue: number;
+  compactView: boolean;
+  pulseKey: number;
+  isDraggingCard: boolean;
+  isDropTarget: boolean;
+  isArmed: boolean;
+  draggingActive: boolean;
+  onArmDrag: (id: string | null) => void;
+  onDragStartCard: (id: string) => void;
+  onDragOverCard: (id: string) => void;
+  onDragLeaveCard: (id: string) => void;
+  onDropCard: (sourceId: string, targetId: string) => void;
+  onDragEndCard: () => void;
+  onMove: (index: number, dir: -1 | 1) => void;
+  onReset: (svc: ManualService) => void;
+  onEdit: (svc: ManualService) => void;
+  onDelete: (svc: ManualService) => void;
+  onSlideChange: (id: string, next: number) => void;
+  onSlideCommit: (id: string, finalVal: number) => void;
+}> = React.memo(
+  ({
+    svc,
+    idx,
+    canReorder,
+    activeValue,
+    compactView,
+    pulseKey,
+    isDraggingCard,
+    isDropTarget,
+    isArmed,
+    draggingActive,
+    onArmDrag,
+    onDragStartCard,
+    onDragOverCard,
+    onDragLeaveCard,
+    onDropCard,
+    onDragEndCard,
+    onMove,
+    onReset,
+    onEdit,
+    onDelete,
+    onSlideChange,
+    onSlideCommit,
+  }) => {
+    const handleChange = useCallback(
+      (next: number) => onSlideChange(svc.id, next),
+      [onSlideChange, svc.id],
+    );
+    const handleCommit = useCallback(
+      (finalVal: number) => onSlideCommit(svc.id, finalVal),
+      [onSlideCommit, svc.id],
+    );
+
+    return (
+      <article
+        className={`manual-card ${compactView ? "is-compact-card" : ""} ${isDraggingCard ? "is-card-dragging" : ""} ${isDropTarget ? "is-drop-target" : ""}`}
+        style={{ "--card-accent": svc.accentColor } as React.CSSProperties}
+        draggable={canReorder && isArmed}
+        onDragStart={(e) => {
+          if (!isArmed) {
+            e.preventDefault();
+            return;
+          }
+          onDragStartCard(svc.id);
+          e.dataTransfer.effectAllowed = "move";
+          e.dataTransfer.setData("text/plain", svc.id);
+        }}
+        onDragOver={(e) => {
+          if (!draggingActive || isDraggingCard) return;
+          e.preventDefault();
+          e.dataTransfer.dropEffect = "move";
+          onDragOverCard(svc.id);
+        }}
+        onDragLeave={() => onDragLeaveCard(svc.id)}
+        onDrop={(e) => {
+          e.preventDefault();
+          const src = e.dataTransfer.getData("text/plain");
+          onDropCard(src, svc.id);
+        }}
+        onDragEnd={onDragEndCard}
+      >
+        <div className="manual-card-head">
+          <div className="manual-card-identity">
+            {canReorder && (
+              <button
+                type="button"
+                className="drag-grip-btn"
+                title="Drag card to reorder (or press ↑ / ↓)"
+                aria-label={`Reorder ${svc.name}`}
+                onMouseEnter={() => onArmDrag(svc.id)}
+                onMouseLeave={() => {
+                  if (!draggingActive) onArmDrag(null);
+                }}
+                onPointerDown={() => onArmDrag(svc.id)}
+                onKeyDown={(e) => {
+                  if (e.key === "ArrowUp") {
+                    e.preventDefault();
+                    onMove(idx, -1);
+                  } else if (e.key === "ArrowDown") {
+                    e.preventDefault();
+                    onMove(idx, 1);
+                  }
+                }}
+              >
+                <GripVertical size={12} />
+              </button>
+            )}
+            <div className="manual-icon-badge">
+              {renderServiceIcon(svc.iconKey, 14)}
+            </div>
+            <div className="manual-titles">
+              <div className="manual-name-row">
+                <h3>{svc.name}</h3>
+                {svc.resetLabel && (
+                  <span className="manual-reset-tag">{svc.resetLabel}</span>
+                )}
+                {svc.alertBelowPct !== null && (
+                  <span
+                    className="manual-alert-tag"
+                    title={`Notifies when remaining balance drops to ${svc.alertBelowPct}% or lower`}
+                  >
+                    <Bell size={9} />
+                    {svc.alertBelowPct}%
+                  </span>
+                )}
+              </div>
+              {!compactView && (
+                <p className="manual-subtitle">
+                  {svc.subtitle || "Manual tracker"} · updated{" "}
+                  <RelativeTimeText isoTime={svc.updatedAt} />
+                </p>
+              )}
+            </div>
+          </div>
+
+          <div className="manual-action-capsule">
+            <button
+              type="button"
+              className="icon-ghost-btn"
+              onClick={() => onReset(svc)}
+              title={
+                svc.displayMode === "remaining"
+                  ? "Refill to 100%"
+                  : "Reset usage to 0"
+              }
+            >
+              <RotateCcw size={12} />
+            </button>
+            <button
+              type="button"
+              className="icon-ghost-btn"
+              onClick={() => onEdit(svc)}
+              title="Edit service"
+            >
+              <Edit3 size={12} />
+            </button>
+            <button
+              type="button"
+              className="icon-ghost-btn is-danger"
+              onClick={() => onDelete(svc)}
+              title="Delete service"
+            >
+              <Trash2 size={12} />
+            </button>
+          </div>
+        </div>
+
+        <ArsenalSlidebar
+          value={activeValue}
+          max={svc.maxValue}
+          unit={svc.unit}
+          displayMode={svc.displayMode}
+          accentColor={svc.accentColor}
+          compact={compactView}
+          pulseKey={pulseKey}
+          onChange={handleChange}
+          onCommit={handleCommit}
+        />
+
+        {!compactView && svc.notes && <p className="manual-note">{svc.notes}</p>}
+      </article>
+    );
+  },
+);
+
 export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
   services,
   onUpsert,
@@ -230,7 +419,7 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
     setDrawerOpen(true);
   };
 
-  const openEdit = (svc: ManualService) => {
+  const openEdit = useCallback((svc: ManualService) => {
     setForm({
       id: svc.id,
       name: svc.name,
@@ -246,7 +435,7 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
       alertBelowPct: svc.alertBelowPct,
     });
     setDrawerOpen(true);
-  };
+  }, []);
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -285,48 +474,79 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
     });
   };
 
-  const handleSlideChange = (id: string, val: number) => {
+  const handleSlideChange = useCallback((id: string, val: number) => {
     setDraftValues((prev) => ({ ...prev, [id]: val }));
-  };
+  }, []);
 
-  const handleSlideCommit = async (id: string, val: number) => {
-    setDraftValues((prev) => ({ ...prev, [id]: val }));
-    await onUpdateValue(id, val);
-    setDraftValues((prev) => {
-      if (prev[id] !== val) return prev;
-      const next = { ...prev };
-      delete next[id];
-      return next;
-    });
-  };
+  const handleSlideCommit = useCallback(
+    async (id: string, val: number) => {
+      setDraftValues((prev) => ({ ...prev, [id]: val }));
+      await onUpdateValue(id, val);
+      setDraftValues((prev) => {
+        if (prev[id] !== val) return prev;
+        const next = { ...prev };
+        delete next[id];
+        return next;
+      });
+    },
+    [onUpdateValue],
+  );
 
-  const handleResetService = async (svc: ManualService) => {
-    const target = svc.displayMode === "remaining" ? svc.maxValue : 0;
-    setPulseKeys((prev) => ({ ...prev, [svc.id]: (prev[svc.id] ?? 0) + 1 }));
-    await handleSlideCommit(svc.id, target);
-  };
+  const handleResetService = useCallback(
+    async (svc: ManualService) => {
+      const target = svc.displayMode === "remaining" ? svc.maxValue : 0;
+      setPulseKeys((prev) => ({
+        ...prev,
+        [svc.id]: (prev[svc.id] ?? 0) + 1,
+      }));
+      await handleSlideCommit(svc.id, target);
+    },
+    [handleSlideCommit],
+  );
 
-  const handleMove = async (index: number, dir: -1 | 1) => {
-    const nextIdx = index + dir;
-    if (nextIdx < 0 || nextIdx >= services.length) return;
-    const ids = services.map((s) => s.id);
-    const [moved] = ids.splice(index, 1);
-    ids.splice(nextIdx, 0, moved);
-    await onReorder(ids);
-  };
+  const handleMove = useCallback(
+    async (index: number, dir: -1 | 1) => {
+      const nextIdx = index + dir;
+      if (nextIdx < 0 || nextIdx >= services.length) return;
+      const ids = services.map((s) => s.id);
+      const [moved] = ids.splice(index, 1);
+      ids.splice(nextIdx, 0, moved);
+      await onReorder(ids);
+    },
+    [onReorder, services],
+  );
 
-  const handleDropReorder = async (sourceId: string, targetId: string) => {
+  const handleDropReorder = useCallback(
+    async (sourceId: string, targetId: string) => {
+      const resolvedSrc = draggingId || sourceId;
+      setDraggingId(null);
+      setDragOverId(null);
+      setArmedDragId(null);
+      if (!resolvedSrc || resolvedSrc === targetId) return;
+      const ids = services.map((s) => s.id);
+      const fromIdx = ids.indexOf(resolvedSrc);
+      const toIdx = ids.indexOf(targetId);
+      if (fromIdx < 0 || toIdx < 0) return;
+      const [moved] = ids.splice(fromIdx, 1);
+      ids.splice(toIdx, 0, moved);
+      await onReorder(ids);
+    },
+    [draggingId, onReorder, services],
+  );
+
+  const handleDragOverCard = useCallback((id: string) => {
+    setDragOverId((prev) => (prev === id ? prev : id));
+  }, []);
+
+  const handleDragLeaveCard = useCallback((id: string) => {
+    setDragOverId((prev) => (prev === id ? null : prev));
+  }, []);
+
+  const handleDragEndCard = useCallback(() => {
     setDraggingId(null);
     setDragOverId(null);
-    if (sourceId === targetId) return;
-    const ids = services.map((s) => s.id);
-    const fromIdx = ids.indexOf(sourceId);
-    const toIdx = ids.indexOf(targetId);
-    if (fromIdx < 0 || toIdx < 0) return;
-    const [moved] = ids.splice(fromIdx, 1);
-    ids.splice(toIdx, 0, moved);
-    await onReorder(ids);
-  };
+    setArmedDragId(null);
+  }, []);
 
   const poolSummary = useMemo(() => {
     if (services.length === 0) return null;
@@ -452,143 +672,31 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
         const isDropTarget =
           dragOverId === svc.id && draggingId !== null && draggingId !== svc.id;
         return (
-          <article
+          <ManualServiceCard
             key={svc.id}
-            className={`manual-card ${compactView ? "is-compact-card" : ""} ${isDraggingCard ? "is-card-dragging" : ""} ${isDropTarget ? "is-drop-target" : ""}`}
-            style={{ "--card-accent": svc.accentColor } as React.CSSProperties}
-            draggable={services.length > 1 && armedDragId === svc.id}
-            onDragStart={(e) => {
-              if (armedDragId !== svc.id) {
-                e.preventDefault();
-                return;
-              }
-              setDraggingId(svc.id);
-              e.dataTransfer.effectAllowed = "move";
-              e.dataTransfer.setData("text/plain", svc.id);
-            }}
-            onDragOver={(e) => {
-              if (!draggingId || draggingId === svc.id) return;
-              e.preventDefault();
-              e.dataTransfer.dropEffect = "move";
-              if (dragOverId !== svc.id) setDragOverId(svc.id);
-            }}
-            onDragLeave={() => {
-              if (dragOverId === svc.id) setDragOverId(null);
-            }}
-            onDrop={(e) => {
-              e.preventDefault();
-              const src = draggingId || e.dataTransfer.getData("text/plain");
-              if (src) handleDropReorder(src, svc.id);
-              setArmedDragId(null);
-            }}
-            onDragEnd={() => {
-              setDraggingId(null);
-              setDragOverId(null);
-              setArmedDragId(null);
-            }}
-          >
-            <div className="manual-card-head">
-              <div className="manual-card-identity">
-                {services.length > 1 && (
-                  <button
-                    type="button"
-                    className="drag-grip-btn"
-                    title="Drag card to reorder (or press ↑ / ↓)"
-                    aria-label={`Reorder ${svc.name}`}
-                    onMouseEnter={() => setArmedDragId(svc.id)}
-                    onMouseLeave={() => {
-                      if (!draggingId) setArmedDragId(null);
-                    }}
-                    onPointerDown={() => setArmedDragId(svc.id)}
-                    onKeyDown={(e) => {
-                      if (e.key === "ArrowUp") {
-                        e.preventDefault();
-                        handleMove(idx, -1);
-                      } else if (e.key === "ArrowDown") {
-                        e.preventDefault();
-                        handleMove(idx, 1);
-                      }
-                    }}
-                  >
-                    <GripVertical size={12} />
-                  </button>
-                )}
-                <div className="manual-icon-badge">
-                  {renderServiceIcon(svc.iconKey, 14)}
-                </div>
-                <div className="manual-titles">
-                  <div className="manual-name-row">
-                    <h3>{svc.name}</h3>
-                    {svc.resetLabel && (
-                      <span className="manual-reset-tag">{svc.resetLabel}</span>
-                    )}
-                    {svc.alertBelowPct !== null && (
-                      <span
-                        className="manual-alert-tag"
-                        title={`Notifies when remaining balance drops to ${svc.alertBelowPct}% or lower`}
-                      >
-                        <Bell size={9} />
-                        {svc.alertBelowPct}%
-                      </span>
-                    )}
-                  </div>
-                  {!compactView && (
-                    <p className="manual-subtitle">
-                      {svc.subtitle || "Manual tracker"} · updated{" "}
-                      <RelativeTimeText isoTime={svc.updatedAt} />
-                    </p>
-                  )}
-                </div>
-              </div>
-
-              <div className="manual-action-capsule">
-                <button
-                  type="button"
-                  className="icon-ghost-btn"
-                  onClick={() => handleResetService(svc)}
-                  title={
-                    svc.displayMode === "remaining"
-                      ? "Refill to 100%"
-                      : "Reset usage to 0"
-                  }
-                >
-                  <RotateCcw size={12} />
-                </button>
-                <button
-                  type="button"
-                  className="icon-ghost-btn"
-                  onClick={() => openEdit(svc)}
-                  title="Edit service"
-                >
-                  <Edit3 size={12} />
-                </button>
-                <button
-                  type="button"
-                  className="icon-ghost-btn is-danger"
-                  onClick={() => onDelete(svc.id)}
-                  title="Delete service"
-                >
-                  <Trash2 size={12} />
-                </button>
-              </div>
-            </div>
-
-            <ArsenalSlidebar
-              value={activeValue}
-              max={svc.maxValue}
-              unit={svc.unit}
-              displayMode={svc.displayMode}
-              accentColor={svc.accentColor}
-              compact={compactView}
-              pulseKey={pulseKeys[svc.id] ?? 0}
-              onChange={(next) => handleSlideChange(svc.id, next)}
-              onCommit={(finalVal) => handleSlideCommit(svc.id, finalVal)}
-            />
-
-            {!compactView && svc.notes && (
-              <p className="manual-note">{svc.notes}</p>
-            )}
-          </article>
+            svc={svc}
+            idx={idx}
+            canReorder={services.length > 1}
+            activeValue={activeValue}
+            compactView={compactView}
+            pulseKey={pulseKeys[svc.id] ?? 0}
+            isDraggingCard={isDraggingCard}
+            isDropTarget={isDropTarget}
+            isArmed={armedDragId === svc.id}
+            draggingActive={draggingId !== null}
+            onArmDrag={setArmedDragId}
+            onDragStartCard={setDraggingId}
+            onDragOverCard={handleDragOverCard}
+            onDragLeaveCard={handleDragLeaveCard}
+            onDropCard={handleDropReorder}
+            onDragEndCard={handleDragEndCard}
+            onMove={handleMove}
+            onReset={handleResetService}
+            onEdit={openEdit}
+            onDelete={onDelete}
+            onSlideChange={handleSlideChange}
+            onSlideCommit={handleSlideCommit}
+          />
         );
       })}
 

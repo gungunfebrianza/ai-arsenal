@@ -1,4 +1,4 @@
-import type { ManualUnit } from "../types";
+import type { ManualService, ManualUnit, ProviderSnapshot } from "../types";
 
 export function formatCountdown(isoTime: string | null, nowMs: number): string {
   if (!isoTime) return "No active timer";
@@ -138,4 +138,52 @@ export function formatUnitDelta(delta: number, unit: ManualUnit): string {
     default:
       return `${sign}${Math.round(abs)}`;
   }
+}
+
+export function buildFleetStatusReport(
+  providers: ProviderSnapshot[],
+  manualServices: ManualService[],
+  nowMs: number = Date.now(),
+): string {
+  const lines: string[] = ["AI Arsenal — Fleet Quota Snapshot"];
+  for (const p of providers) {
+    if (p.status !== "ok") {
+      lines.push(`• ${p.name}: Offline`);
+      continue;
+    }
+    const bucketBits: string[] = [];
+    for (const g of p.groups) {
+      for (const b of g.buckets) {
+        if (b.expired) continue;
+        const pct = Math.round(
+          Math.max(0, Math.min(1, b.remainingFraction)) * 100,
+        );
+        const win = b.window === "weekly" ? "wk" : b.window;
+        const reset = b.resetTime
+          ? ` (${formatCountdownCompact(b.resetTime, nowMs)})`
+          : "";
+        bucketBits.push(`${win} ${pct}%${reset}`);
+      }
+    }
+    if (bucketBits.length > 0) {
+      lines.push(`• ${p.name}: ${bucketBits.join(" · ")}`);
+    } else if (p.metrics.length > 0) {
+      const m = p.metrics
+        .slice(0, 2)
+        .map((x) => `${x.label}: ${x.value}`)
+        .join(" · ");
+      lines.push(`• ${p.name}: ${m}`);
+    } else {
+      lines.push(`• ${p.name}: Online`);
+    }
+  }
+  if (manualServices.length > 0) {
+    const manualBits = manualServices.map((s) => {
+      const val = formatUnitValue(s.currentValue, s.unit);
+      const max = s.unit === "percent" ? "" : `/${formatUnitValue(s.maxValue, s.unit)}`;
+      return `${s.name} ${val}${max}`;
+    });
+    lines.push(`• My Arsenal: ${manualBits.join(" · ")}`);
+  }
+  return lines.join("\n");
 }

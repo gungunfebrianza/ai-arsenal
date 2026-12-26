@@ -194,6 +194,16 @@ export async function isWindowVisible(): Promise<boolean> {
   return invoke<boolean>("is_window_visible");
 }
 
+export async function setWindowTheme(resolvedTheme: string): Promise<void> {
+  if (isBrowserDemoMode()) return;
+  return invoke<void>("set_window_theme", { resolvedTheme });
+}
+
+export async function setBlurHideSuppressed(suppressed: boolean): Promise<void> {
+  if (isBrowserDemoMode()) return;
+  return invoke<void>("set_blur_hide_suppressed", { suppressed });
+}
+
 export async function hideWindow(): Promise<void> {
   if (isBrowserDemoMode()) return;
   return invoke<void>("hide_window");

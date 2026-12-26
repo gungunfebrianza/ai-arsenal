@@ -103,7 +103,13 @@ export const CountdownText: React.FC<{
   fallback?: string;
 }> = React.memo(
   ({ isoTime, expired, compact = false, fallback = "Full capacity — idle" }) => {
-    const nowMs = useSyncExternalStore(subscribe, getSnapshot);
+    // Compact mode (Bento HUD, Advisor, Horizon) only displays d/h/m — quantizing to
+    // 60s cuts React renders by 60x while Detailed mode keeps live second ticks.
+    const useCoarse = compact || Boolean(expired) || !isoTime;
+    const nowMs = useSyncExternalStore(
+      subscribe,
+      useCoarse ? getMinuteSnapshot : getSnapshot,
+    );
     if (expired) {
       return <span>{compact ? "Reset" : "Reset passed · awaiting next prompt"}</span>;
     }

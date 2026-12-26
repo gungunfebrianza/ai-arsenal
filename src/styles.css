@@ -3,11 +3,13 @@
    ========================================================= */
 :root,
 :root[data-theme="obsidian"] {
+  color-scheme: dark;
   --bg-base: #090c12;
   --bg-shell-grad: linear-gradient(180deg, #0d121d 0%, #090c12 45%, #070a0f 100%);
   --bg-topbar: rgba(11, 14, 22, 0.78);
   --bg-nav: rgba(9, 12, 18, 0.72);
   --bg-card: #111622;
+  --bg-modal: #111622;
   --bg-elevated: #161d2d;
   --bg-input: #0c1019;
   --bg-rail: linear-gradient(180deg, #070a10 0%, #0d121d 100%);
@@ -41,11 +43,13 @@
 }
 
 :root[data-theme="midnight"] {
+  color-scheme: dark;
   --bg-base: #070b1a;
   --bg-shell-grad: linear-gradient(180deg, #0f1733 0%, #090f24 48%, #060916 100%);
   --bg-topbar: rgba(13, 20, 44, 0.82);
   --bg-nav: rgba(9, 15, 34, 0.76);
   --bg-card: #111b3a;
+  --bg-modal: #111b3a;
   --bg-elevated: #17234a;
   --bg-input: #0b1229;
   --bg-rail: linear-gradient(180deg, #070c1e 0%, #0f1836 100%);
@@ -68,18 +72,24 @@
 }
 
 :root[data-theme="glass"] {
-  --bg-base: rgba(11, 16, 28, 0.84);
-  --bg-shell-grad: linear-gradient(
-    180deg,
-    rgba(20, 28, 46, 0.86) 0%,
-    rgba(11, 16, 28, 0.82) 52%,
-    rgba(8, 12, 22, 0.88) 100%
-  );
-  --bg-topbar: rgba(20, 28, 46, 0.56);
-  --bg-nav: rgba(12, 18, 32, 0.48);
-  --bg-card: rgba(255, 255, 255, 0.055);
-  --bg-elevated: rgba(255, 255, 255, 0.08);
-  --bg-input: rgba(6, 10, 18, 0.54);
+  color-scheme: dark;
+  --bg-base: #0a1020;
+  --bg-shell-grad:
+    radial-gradient(circle at 12% 14%, rgba(56, 189, 248, 0.2) 0%, transparent 42%),
+    radial-gradient(circle at 88% 28%, rgba(16, 185, 129, 0.16) 0%, transparent 44%),
+    radial-gradient(circle at 50% 92%, rgba(139, 92, 246, 0.16) 0%, transparent 48%),
+    linear-gradient(
+      180deg,
+      rgba(17, 25, 44, 0.94) 0%,
+      rgba(10, 16, 30, 0.96) 52%,
+      rgba(8, 12, 24, 0.98) 100%
+    );
+  --bg-topbar: rgba(18, 28, 48, 0.64);
+  --bg-nav: rgba(12, 19, 36, 0.56);
+  --bg-card: rgba(255, 255, 255, 0.065);
+  --bg-modal: rgba(14, 21, 38, 0.95);
+  --bg-elevated: rgba(255, 255, 255, 0.09);
+  --bg-input: rgba(6, 10, 20, 0.58);
   --bg-rail: linear-gradient(180deg, rgba(6, 10, 18, 0.65) 0%, rgba(16, 24, 42, 0.55) 100%);
   --bg-pill-float: rgba(9, 14, 26, 0.94);
   --bg-hover: rgba(255, 255, 255, 0.09);
@@ -100,11 +110,13 @@
 }
 
 :root[data-theme="light"] {
+  color-scheme: light;
   --bg-base: #f3f6fb;
   --bg-shell-grad: linear-gradient(180deg, #ffffff 0%, #f5f7fc 50%, #eef2f8 100%);
   --bg-topbar: rgba(255, 255, 255, 0.88);
   --bg-nav: rgba(245, 247, 252, 0.92);
   --bg-card: #ffffff;
+  --bg-modal: #ffffff;
   --bg-elevated: #f6f8fc;
   --bg-input: #edf1f7;
   --bg-rail: linear-gradient(180deg, #e5ebf4 0%, #edf1f8 100%);
@@ -190,8 +202,43 @@ html.is-macos .app-shell {
 }
 
 :root[data-theme="glass"] .app-shell {
-  backdrop-filter: blur(26px) saturate(160%);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.18);
+}
+
+html.is-macos:root[data-theme="glass"] .app-shell {
+  backdrop-filter: blur(22px) saturate(160%);
+}
+
+:root[data-theme="glass"] .provider-panel,
+:root[data-theme="glass"] .pulse-card,
+:root[data-theme="glass"] .horizon-card,
+:root[data-theme="glass"] .manual-card,
+:root[data-theme="glass"] .settings-card {
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.13),
+    0 6px 18px rgba(0, 0, 0, 0.18);
+}
+
+.app-shell.is-window-hidden,
+.app-shell.is-window-hidden * {
+  animation-play-state: paused !important;
+}
+
+.fleet-spectrum-bar {
+  position: relative;
+  z-index: 4;
+  width: 100%;
+  height: 2px;
+  background: var(--border-subtle);
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.fleet-spectrum-fill {
+  display: block;
+  height: 100%;
+  transition: width 0.35s cubic-bezier(0.22, 1, 0.36, 1), background-color 0.35s ease;
+  box-shadow: 0 0 10px currentColor;
 }
 
 .app-shell.is-revealing {
@@ -1651,7 +1698,7 @@ html.is-macos .app-shell.is-revealing {
   gap: 2px;
   padding: 2px 3px;
   border-radius: 8px;
-  background: var(--bg-elevated);
+  background: var(--bg-modal);
   border: 1px solid var(--border-strong);
   box-shadow: 0 4px 14px rgba(0, 0, 0, 0.28);
   opacity: 0;
@@ -1718,7 +1765,7 @@ html.is-macos .app-shell.is-revealing {
   width: 100%;
   max-height: 92%;
   overflow-y: auto;
-  background: var(--bg-card);
+  background: var(--bg-modal);
   border: 1px solid var(--border-strong);
   border-radius: 13px;
   padding: 13px;
@@ -2829,4 +2876,291 @@ html.is-macos .app-shell.is-revealing {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+/* =========================================================
+   Interactive Sparkline Scrubbing, Horizon 24h Zone & Undo
+   ========================================================= */
+.sparkline-interactive {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.sparkline-interactive .sparkline-svg {
+  cursor: crosshair;
+}
+
+.sparkline-scrub-badge {
+  position: absolute;
+  bottom: calc(100% + 3px);
+  right: 0;
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: var(--bg-pill-float);
+  border: 1px solid var(--border-strong);
+  font-family: var(--font-mono);
+  font-size: 9px;
+  font-weight: 700;
+  white-space: nowrap;
+  pointer-events: none;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.35);
+  z-index: 6;
+}
+
+.horizon-zone-24h {
+  position: absolute;
+  top: 50%;
+  left: 0;
+  height: 6px;
+  transform: translateY(-50%);
+  border-radius: 99px 0 0 99px;
+  background: linear-gradient(
+    90deg,
+    rgba(245, 158, 11, 0.24) 0%,
+    rgba(245, 158, 11, 0.06) 100%
+  );
+  pointer-events: none;
+}
+
+.undo-toast {
+  position: relative;
+  z-index: 10;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 8px 14px 0;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
+  color: var(--text-primary);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.undo-toast span:first-child {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.undo-toast-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid rgba(16, 185, 129, 0.45);
+  background: rgba(16, 185, 129, 0.16);
+  color: var(--emerald);
+  font-size: 10.5px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.undo-toast-btn:hover {
+  background: rgba(16, 185, 129, 0.26);
+}
+
+/* =========================================================
+   HUD Footer Shortcut Strip
+   ========================================================= */
+.hud-footer {
+  position: relative;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 14px;
+  border-top: 1px solid var(--border-subtle);
+  background: var(--bg-nav);
+  font-size: 10px;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.hud-footer-cmd {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 10px;
+  font-weight: 600;
+  cursor: pointer;
+  padding: 1px 4px;
+  border-radius: 5px;
+  transition: background-color 0.13s ease, color 0.13s ease;
+}
+
+.hud-footer-cmd:hover {
+  background: var(--bg-hover);
+  color: var(--text-heading);
+}
+
+.hud-footer-hints {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.hud-footer-dot {
+  opacity: 0.45;
+  margin: 0 1px;
+}
+
+.hud-footer kbd,
+.palette-kbd {
+  font-family: var(--font-mono);
+  font-size: 9px;
+  font-weight: 600;
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: var(--bg-input);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+}
+
+/* =========================================================
+   Command Palette (Ctrl+K / Cmd+K)
+   ========================================================= */
+.palette-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 30;
+  background: rgba(4, 7, 14, 0.68);
+  backdrop-filter: blur(5px);
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding: 52px 14px 14px;
+}
+
+.palette-sheet {
+  width: 100%;
+  max-height: 76%;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-modal);
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  overflow: hidden;
+  box-shadow: 0 22px 54px rgba(0, 0, 0, 0.55);
+}
+
+.palette-input-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 10px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.palette-search-icon {
+  color: var(--emerald);
+  flex-shrink: 0;
+}
+
+.palette-input {
+  flex: 1;
+  border: none;
+  background: transparent;
+  color: var(--text-heading);
+  font-family: var(--font-sans);
+  font-size: 12.5px;
+  outline: none;
+}
+
+.palette-input::placeholder {
+  color: var(--text-muted);
+}
+
+.palette-list {
+  overflow-y: auto;
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.palette-list::-webkit-scrollbar {
+  width: 4px;
+}
+
+.palette-list::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 99px;
+}
+
+.palette-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 7px 9px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 11.5px;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 0.1s ease, border-color 0.1s ease;
+}
+
+.palette-item.is-active {
+  background: rgba(16, 185, 129, 0.14);
+  border-color: rgba(16, 185, 129, 0.34);
+  color: var(--text-heading);
+}
+
+.palette-item-icon {
+  display: grid;
+  place-items: center;
+  color: var(--text-secondary);
+  flex-shrink: 0;
+}
+
+.palette-item.is-active .palette-item-icon {
+  color: var(--emerald);
+}
+
+.palette-item-label {
+  flex: 1;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.palette-item-group {
+  font-family: var(--font-mono);
+  font-size: 9px;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--text-muted);
+}
+
+.palette-empty {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 20px 10px;
+  color: var(--text-muted);
+  font-size: 11.5px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
 }

@@ -24,6 +24,7 @@ import type {
   NotificationSoundStyle,
   ThemeMode,
 } from "../types";
+import { setBlurHideSuppressed } from "../api";
 import { isMacOS } from "../utils/platform";
 import { ArsenalSlidebar } from "./ArsenalSlidebar";
 
@@ -895,7 +896,18 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
               <button
                 type="button"
                 className="secondary-btn"
-                onClick={() => fileInputRef.current?.click()}
+                onClick={async () => {
+                  // Prevent Windows focus-loss auto-hide while native file dialog is open
+                  await setBlurHideSuppressed(true).catch(() => {});
+                  const release = () => {
+                    window.removeEventListener("focus", release);
+                    window.setTimeout(() => {
+                      setBlurHideSuppressed(false).catch(() => {});
+                    }, 400);
+                  };
+                  window.addEventListener("focus", release, { once: true });
+                  fileInputRef.current?.click();
+                }}
                 title="Restore settings and manual services from a JSON backup"
               >
                 <Upload size={13} />
@@ -909,10 +921,14 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                 onChange={async (e) => {
                   const file = e.target.files?.[0];
                   e.target.value = "";
-                  if (!file) return;
-                  const text = await file.text();
-                  const ok = await onImportBackup(text);
-                  if (ok) flash("Backup restored");
+                  try {
+                    if (!file) return;
+                    const text = await file.text();
+                    const ok = await onImportBackup(text);
+                    if (ok) flash("Backup restored");
+                  } finally {
+                    setBlurHideSuppressed(false).catch(() => {});
+                  }
                 }}
               />
             </div>

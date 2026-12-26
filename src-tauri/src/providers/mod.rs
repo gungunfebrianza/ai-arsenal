@@ -111,6 +111,14 @@ pub fn format_display_path(path: &Path) -> String {
     path.display().to_string()
 }
 
+#[cfg(target_os = "windows")]
+fn is_windows_script(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"))
+        .unwrap_or(false)
+}
+
 pub fn is_executable_file(path: &Path) -> bool {
     let Ok(meta) = fs::metadata(path) else {
         return false;
@@ -123,14 +131,72 @@ pub fn is_executable_file(path: &Path) -> bool {
         use std::os::unix::fs::PermissionsExt;
         (meta.permissions().mode() & 0o111) != 0
     }
-    #[cfg(not(unix))]
+    #[cfg(target_os = "windows")]
+    {
+        // Reject extensionless POSIX shims (e.g. %APPDATA%\npm\codex) that cannot be spawned natively
+        path.extension()
+            .and_then(|e| e.to_str())
+            .map(|ext| {
+                ext.eq_ignore_ascii_case("exe")
+                    || ext.eq_ignore_ascii_case("cmd")
+                    || ext.eq_ignore_ascii_case("bat")
+                    || ext.eq_ignore_ascii_case("com")
+            })
+            .unwrap_or(false)
+    }
+    #[cfg(all(not(unix), not(target_os = "windows")))]
     {
         true
     }
 }
 
-/// Collects common user & package-manager bin directories that macOS/Linux GUI apps
-/// launched from Finder, Spotlight, or LaunchAgent do not inherit in `PATH`.
+/// Builds a `tokio::process::Command` for a resolved CLI binary, routing Windows
+/// `.cmd` / `.bat` shims cleanly through `cmd.exe /D /C` with `CREATE_NO_WINDOW`.
+pub fn build_cli_command<I, S>(binary: &Path, args: I) -> Command
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    #[cfg(target_os = "windows")]
+    let mut cmd = if is_windows_script(binary) {
+        let mut c = Command::new("cmd.exe");
+        c.arg("/D").arg("/C").arg(binary);
+        c
+    } else {
+        Command::new(binary)
+    };
+    #[cfg(not(target_os = "windows"))]
+    let mut cmd = Command::new(binary);
+
+    cmd.args(args);
+    configure_cli_command(&mut cmd);
+    cmd
+}
+
+/// Collects common user & package-manager bin directories that GUI apps launched
+/// from Startup / Finder / Spotlight may not inherit in `PATH`.
+#[cfg(target_os = "windows")]
+fn extra_search_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+        let base = PathBuf::from(&local_app_data);
+        dirs.push(base.join("agy").join("bin"));
+        dirs.push(base.join("Programs").join("OpenAI").join("Codex").join("bin"));
+        dirs.push(base.join("Volta").join("bin"));
+    }
+    if let Ok(app_data) = std::env::var("APPDATA") {
+        dirs.push(PathBuf::from(app_data).join("npm"));
+    }
+    if let Some(home) = user_home_dir() {
+        dirs.push(home.join(".gemini").join("antigravity-cli").join("bin"));
+        dirs.push(home.join(".local").join("bin"));
+        dirs.push(home.join(".bun").join("bin"));
+        dirs.push(home.join(".cargo").join("bin"));
+        dirs.push(home.join("scoop").join("shims"));
+    }
+    dirs
+}
+
 #[cfg(not(target_os = "windows"))]
 fn extra_search_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
@@ -174,55 +240,48 @@ fn extra_search_dirs() -> Vec<PathBuf> {
 }
 
 /// Builds (and caches) an enriched `PATH` value combining the inherited process `PATH`
-/// with common macOS/Unix user and Homebrew binary directories (deduplicated).
+/// with common user and package-manager binary directories (deduplicated).
+#[allow(dead_code)]
 pub fn augmented_path_env() -> Option<OsString> {
     augmented_path_env_inner(false)
 }
 
 fn augmented_path_env_inner(force_refresh: bool) -> Option<OsString> {
-    #[cfg(target_os = "windows")]
-    {
-        let _ = force_refresh;
-        std::env::var_os("PATH")
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        if !force_refresh {
-            if let Ok(guard) = path_env_cache().lock() {
-                if let Some(ref cached) = *guard {
-                    return Some(cached.clone());
-                }
+    if !force_refresh {
+        if let Ok(guard) = path_env_cache().lock() {
+            if let Some(ref cached) = *guard {
+                return Some(cached.clone());
             }
         }
+    }
 
-        let mut combined: Vec<PathBuf> = Vec::new();
-        if let Some(existing) = std::env::var_os("PATH") {
-            for p in std::env::split_paths(&existing) {
-                if !p.as_os_str().is_empty() && !combined.contains(&p) {
-                    combined.push(p);
-                }
+    let mut combined: Vec<PathBuf> = Vec::new();
+    if let Some(existing) = std::env::var_os("PATH") {
+        for p in std::env::split_paths(&existing) {
+            if !p.as_os_str().is_empty() && !combined.contains(&p) {
+                combined.push(p);
             }
         }
-        for dir in extra_search_dirs() {
-            if dir.is_dir() && !combined.contains(&dir) {
-                combined.push(dir);
-            }
-        }
-        let joined = std::env::join_paths(combined).ok();
-        if let Some(ref val) = joined {
-            if let Ok(mut guard) = path_env_cache().lock() {
-                *guard = Some(val.clone());
-            }
-        }
-        joined
     }
+    for dir in extra_search_dirs() {
+        if dir.is_dir() && !combined.contains(&dir) {
+            combined.push(dir);
+        }
+    }
+    let joined = std::env::join_paths(combined).ok();
+    if let Some(ref val) = joined {
+        if let Ok(mut guard) = path_env_cache().lock() {
+            *guard = Some(val.clone());
+        }
+    }
+    joined
 }
 
 fn find_in_path_env(path_env: &OsString, bin_name: &str) -> Option<PathBuf> {
     for dir in std::env::split_paths(path_env) {
         #[cfg(target_os = "windows")]
         {
-            for ext in [".exe", ".cmd", ".bat", ""] {
+            for ext in [".exe", ".cmd", ".bat"] {
                 let candidate = dir.join(format!("{}{}", bin_name, ext));
                 if is_executable_file(&candidate) {
                     return Some(candidate);

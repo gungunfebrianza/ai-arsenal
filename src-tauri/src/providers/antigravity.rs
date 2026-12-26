@@ -5,12 +5,10 @@ use std::time::Duration;
 
 use chrono::Utc;
 use serde::Deserialize;
-use tokio::process::Command;
-
 use crate::models::{AppSettings, CliDiagnostic, ProviderSnapshot, QuotaBucket, QuotaGroup};
 use crate::providers::{
-    configure_cli_command, format_display_path, is_executable_file, resolve_cli_binary,
-    user_home_dir, UsageProvider,
+    build_cli_command, format_display_path, is_executable_file, resolve_cli_binary, user_home_dir,
+    UsageProvider,
 };
 
 pub struct AntigravityProvider;
@@ -63,14 +61,17 @@ fn resolve_agy_binary(settings: &AppSettings) -> PathBuf {
                     .join("agy.exe"),
             );
         }
-        if let Ok(user_profile) = std::env::var("USERPROFILE") {
+        if let Some(home) = user_home_dir() {
             candidates.push(
-                PathBuf::from(&user_profile)
-                    .join(".gemini")
+                home.join(".gemini")
                     .join("antigravity-cli")
                     .join("bin")
                     .join("agy.exe"),
             );
+            candidates.push(home.join(".local").join("bin").join("agy.exe"));
+        }
+        if let Ok(app_data) = std::env::var("APPDATA") {
+            candidates.push(PathBuf::from(app_data).join("npm").join("agy.cmd"));
         }
     }
 
@@ -170,10 +171,8 @@ async fn fetch_antigravity(settings: &AppSettings) -> ProviderSnapshot {
     let now = Utc::now().to_rfc3339();
     let binary = resolve_agy_binary(settings);
 
-    let mut cmd = Command::new(&binary);
-    cmd.args(["usage", "--json"]);
+    let mut cmd = build_cli_command(&binary, ["usage", "--json"]);
     cmd.kill_on_drop(true);
-    configure_cli_command(&mut cmd);
 
     let output_result = tokio::time::timeout(Duration::from_secs(15), cmd.output()).await;
 

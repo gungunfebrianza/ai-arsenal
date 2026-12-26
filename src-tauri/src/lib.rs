@@ -48,9 +48,10 @@ const MENU_AUTOSTART: &str = "autostart";
 const MENU_QUIT: &str = "quit";
 
 /// Applies hardware-accelerated Windows 11 rounded corners (`DWMWCP_ROUND = 2`)
-/// to our frameless tray flyout HWND. Safely no-ops on older Windows versions.
+/// and native DWM dark/light chrome + subtle theme-matched border color to our
+/// frameless tray flyout HWND. Safely no-ops on older Windows versions.
 #[cfg(target_os = "windows")]
-fn apply_windows11_rounded_corners(window: &WebviewWindow) {
+fn apply_windows11_theme_chrome(window: &WebviewWindow, resolved_theme: &str) {
     #[link(name = "dwmapi")]
     extern "system" {
         fn DwmSetWindowAttribute(
@@ -62,8 +63,21 @@ fn apply_windows11_rounded_corners(window: &WebviewWindow) {
     }
 
     if let Ok(hwnd) = window.hwnd() {
+        const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
         const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+        const DWMWA_BORDER_COLOR: u32 = 34;
         const DWMWCP_ROUND: u32 = 2;
+
+        let is_light = resolved_theme == "light";
+        let dark_mode: u32 = if is_light { 0 } else { 1 };
+        // COLORREF format: 0x00BBGGRR
+        let border_color: u32 = match resolved_theme {
+            "light" => 0x00E2_D8_CB,    // crisp slate hairline
+            "midnight" => 0x006A_3A_2B, // deep indigo hairline
+            "glass" => 0x006E_52_36,    // frosted steel-cyan rim
+            _ => 0x0033_27_1E,          // obsidian slate rim
+        };
+
         unsafe {
             let _ = DwmSetWindowAttribute(
                 hwnd.0 as isize,
@@ -71,12 +85,24 @@ fn apply_windows11_rounded_corners(window: &WebviewWindow) {
                 (&DWMWCP_ROUND as *const u32).cast(),
                 std::mem::size_of::<u32>() as u32,
             );
+            let _ = DwmSetWindowAttribute(
+                hwnd.0 as isize,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                (&dark_mode as *const u32).cast(),
+                std::mem::size_of::<u32>() as u32,
+            );
+            let _ = DwmSetWindowAttribute(
+                hwnd.0 as isize,
+                DWMWA_BORDER_COLOR,
+                (&border_color as *const u32).cast(),
+                std::mem::size_of::<u32>() as u32,
+            );
         }
     }
 }
 
 #[cfg(not(target_os = "windows"))]
-fn apply_windows11_rounded_corners(_window: &WebviewWindow) {}
+fn apply_windows11_theme_chrome(_window: &WebviewWindow, _resolved_theme: &str) {}
 
 /// Positions the flyout neatly adjacent to the clicked tray icon (supporting top or bottom
 /// taskbars, mixed-DPI multi-monitor macOS/Windows setups, and negative monitor coordinates).
@@ -103,7 +129,7 @@ fn position_flyout_window(window: &WebviewWindow, tray_rect: Option<Rect>) {
         .map(|sz| (sz.width as f64 / fallback_scale, sz.height as f64 / fallback_scale))
         .unwrap_or((440.0, 660.0));
 
-    let anchor_point: Option<(i32, i32)> = tray_rect.map(|r| {
+    let anchor_point: Option<(i32, i32)> = tray_rect.and_then(|r| {
         let (px, py) = match r.position {
             tauri::Position::Physical(p) => (p.x, p.y),
             tauri::Position::Logical(p) => (
@@ -118,7 +144,11 @@ fn position_flyout_window(window: &WebviewWindow, tray_rect: Option<Rect>) {
                 (s.height * fallback_scale).round() as i32,
             ),
         };
-        (px + sw / 2, py + sh / 2)
+        // Guard against degenerate (0,0,0,0) rects returned by Windows 11 tray overflow popup
+        if px == 0 && py == 0 && sw == 0 && sh == 0 {
+            return None;
+        }
+        Some((px + sw / 2, py + sh / 2))
     });
 
     let monitor = anchor_point
@@ -677,11 +707,22 @@ async fn export_backup_to_downloads(app: AppHandle) -> Result<String, String> {
                 e.to_string()
             })?;
         }
-        if let Err(e) = std::fs::rename(&tmp_path, &target_path) {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(e.to_string());
+        let mut last_err = None;
+        for attempt in 0..4 {
+            match std::fs::rename(&tmp_path, &target_path) {
+                Ok(()) => return Ok(target_path.display().to_string()),
+                Err(e) => {
+                    last_err = Some(e);
+                    if attempt < 3 {
+                        std::thread::sleep(std::time::Duration::from_millis(15 * (attempt + 1)));
+                    }
+                }
+            }
         }
-        Ok(target_path.display().to_string())
+        let _ = std::fs::remove_file(&tmp_path);
+        Err(last_err
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "Failed to save backup file".to_string()))
     })
     .await
     .map_err(|e| format!("Backup export task failed: {}", e))?
@@ -893,6 +934,20 @@ fn is_window_visible(app: AppHandle) -> bool {
 }
 
 #[tauri::command]
+fn set_window_theme(app: AppHandle, resolved_theme: String) {
+    if let Some(window) = app.get_webview_window("main") {
+        apply_windows11_theme_chrome(&window, &resolved_theme);
+    }
+}
+
+#[tauri::command]
+async fn set_blur_hide_suppressed(app: AppHandle, suppressed: bool) {
+    let state = app.state::<AppState>();
+    let mut guard = state.inner.lock().await;
+    guard.suppress_blur_hide = suppressed;
+}
+
+#[tauri::command]
 fn hide_window(app: AppHandle) {
     hide_flyout(&app);
 }
@@ -950,6 +1005,7 @@ pub fn run() {
             let app_state = AppState::new(storage);
             let (
                 initial_shortcut,
+                initial_theme,
                 initial_notifications_on,
                 initial_sound_on,
                 initial_reset_reminders_on,
@@ -957,6 +1013,7 @@ pub fn run() {
                 let inner = app_state.inner.blocking_lock();
                 (
                     inner.settings.global_shortcut.clone(),
+                    inner.settings.theme.clone(),
                     inner.settings.notifications_enabled,
                     inner.settings.notification_sound_enabled,
                     inner.settings.reset_reminders_enabled,
@@ -1262,7 +1319,7 @@ pub fn run() {
                 .build(app)?;
 
             if let Some(window) = app.get_webview_window("main") {
-                apply_windows11_rounded_corners(&window);
+                apply_windows11_theme_chrome(&window, &initial_theme);
 
                 #[cfg(target_os = "macos")]
                 {
@@ -1281,7 +1338,7 @@ pub fn run() {
                             let should_hide = {
                                 let state = app_clone.state::<AppState>();
                                 let mut guard = state.inner.lock().await;
-                                if !guard.settings.pin_window {
+                                if !guard.settings.pin_window && !guard.suppress_blur_hide {
                                     guard.last_blur_hide_at = Some(Instant::now());
                                     true
                                 } else {
@@ -1329,12 +1386,15 @@ pub fn run() {
             play_test_sound,
             send_test_notification,
             is_window_visible,
+            set_window_theme,
+            set_blur_hide_suppressed,
             hide_window,
             quit_app
         ])
         .build(tauri::generate_context!())
         .expect("error while building AI Arsenal");
 
+    #[allow(unused_variables)]
     app.run(|app_handle, event| match event {
         RunEvent::Exit => {
             cleanup_sound();

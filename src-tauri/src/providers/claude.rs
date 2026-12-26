@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -55,7 +56,14 @@ def segment(data: dict[str, Any], use_color: bool) -> str | None:
             "rate_limits": data.get("rate_limits"),
         }
         tmp.write_text(json.dumps(payload), encoding="utf-8")
-        os.replace(tmp, target)
+        for attempt in range(3):
+            try:
+                os.replace(tmp, target)
+                break
+            except PermissionError:
+                if attempt == 2:
+                    raise
+                time.sleep(0.02 * (attempt + 1))
     except Exception:
         if tmp is not None:
             try:

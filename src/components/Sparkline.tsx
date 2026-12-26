@@ -1,4 +1,4 @@
-import React, { useId } from "react";
+import React, { useId, useState } from "react";
 
 interface SparklineProps {
   points: number[];
@@ -21,6 +21,7 @@ export const Sparkline: React.FC<SparklineProps> = React.memo(
     hoursUntilReset = null,
   }) => {
     const uid = useId().replace(/:/g, "");
+    const [scrubIdx, setScrubIdx] = useState<number | null>(null);
     const safePoints =
       points.length >= 2
         ? points
@@ -40,7 +41,7 @@ export const Sparkline: React.FC<SparklineProps> = React.memo(
       Math.min(1, safePoints[safePoints.length - 1]),
     );
 
-    // Project forward to reset window (capped at 6h horizon) or depletion
+    // Project forward to reset window (capped at 8h horizon) or depletion
     let projectedFrac = latestFrac;
     let depletesBeforeReset = false;
     if (hasProjection) {
@@ -75,7 +76,7 @@ export const Sparkline: React.FC<SparklineProps> = React.memo(
 
     const coords = safePoints.map((val, idx) => {
       const x = padX + (idx / (safePoints.length - 1)) * historyW;
-      return { x, y: mapY(val) };
+      return { x, y: mapY(val), pct: Math.round(Math.max(0, Math.min(1, val)) * 100) };
     });
 
     const linePath = coords
@@ -91,60 +92,123 @@ export const Sparkline: React.FC<SparklineProps> = React.memo(
     const projY = mapY(projectedFrac);
     const projColor = depletesBeforeReset ? "#ef4444" : color;
 
+    const handleMouseMove = (e: React.MouseEvent<SVGSVGElement>) => {
+      const rect = e.currentTarget.getBoundingClientRect();
+      const relX = e.clientX - rect.left;
+      if (hasProjection && relX > padX + historyW + 4) {
+        setScrubIdx(-1); // Inspect projected point
+        return;
+      }
+      const ratio = Math.max(0, Math.min(1, (relX - padX) / Math.max(1, historyW)));
+      const idx = Math.round(ratio * (coords.length - 1));
+      setScrubIdx(idx);
+    };
+
+    const inspected =
+      scrubIdx === null
+        ? null
+        : scrubIdx === -1
+          ? {
+              x: projX,
+              y: projY,
+              label: `~${Math.round(projectedFrac * 100)}%`,
+              color: projColor,
+            }
+          : {
+              x: coords[scrubIdx].x,
+              y: coords[scrubIdx].y,
+              label: `${coords[scrubIdx].pct}%`,
+              color,
+            };
+
     return (
-      <svg
-        width={width}
-        height={height}
-        viewBox={`0 0 ${width} ${height}`}
-        className="sparkline-svg"
-        aria-hidden="true"
-      >
-        <defs>
-          <linearGradient id={gradId} x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stopColor={color} stopOpacity="0.34" />
-            <stop offset="100%" stopColor={color} stopOpacity="0.0" />
-          </linearGradient>
-        </defs>
-        <path d={areaPath} fill={`url(#${gradId})`} />
-        <path
-          d={linePath}
-          fill="none"
-          stroke={color}
-          strokeWidth="1.75"
-          strokeLinecap="round"
-          strokeLinejoin="round"
-        />
-        {hasProjection && (
-          <>
-            <line
-              x1={last.x.toFixed(1)}
-              y1={last.y.toFixed(1)}
-              x2={projX.toFixed(1)}
-              y2={projY.toFixed(1)}
-              stroke={projColor}
-              strokeWidth="1.35"
-              strokeDasharray="2.5 2.5"
-              strokeOpacity="0.82"
-              strokeLinecap="round"
-            />
+      <div className="sparkline-interactive">
+        <svg
+          width={width}
+          height={height}
+          viewBox={`0 0 ${width} ${height}`}
+          className="sparkline-svg"
+          onMouseMove={handleMouseMove}
+          onMouseLeave={() => setScrubIdx(null)}
+          aria-hidden="true"
+        >
+          <defs>
+            <linearGradient id={gradId} x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stopColor={color} stopOpacity="0.34" />
+              <stop offset="100%" stopColor={color} stopOpacity="0.0" />
+            </linearGradient>
+          </defs>
+          <path d={areaPath} fill={`url(#${gradId})`} />
+          <path
+            d={linePath}
+            fill="none"
+            stroke={color}
+            strokeWidth="1.75"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+          {hasProjection && (
+            <>
+              <line
+                x1={last.x.toFixed(1)}
+                y1={last.y.toFixed(1)}
+                x2={projX.toFixed(1)}
+                y2={projY.toFixed(1)}
+                stroke={projColor}
+                strokeWidth="1.35"
+                strokeDasharray="2.5 2.5"
+                strokeOpacity="0.82"
+                strokeLinecap="round"
+              />
+              <circle
+                cx={projX}
+                cy={projY}
+                r="1.7"
+                fill={projColor}
+                opacity="0.85"
+              />
+            </>
+          )}
+          {inspected ? (
+            <>
+              <line
+                x1={inspected.x}
+                y1={2}
+                x2={inspected.x}
+                y2={height - 1}
+                stroke={inspected.color}
+                strokeWidth="1"
+                strokeOpacity="0.4"
+              />
+              <circle
+                cx={inspected.x}
+                cy={inspected.y}
+                r="2.8"
+                fill={inspected.color}
+                stroke="var(--bg-elevated)"
+                strokeWidth="1.2"
+              />
+            </>
+          ) : (
             <circle
-              cx={projX}
-              cy={projY}
-              r="1.7"
-              fill={projColor}
-              opacity="0.85"
+              cx={last.x}
+              cy={last.y}
+              r="2.4"
+              fill={color}
+              stroke="var(--bg-elevated)"
+              strokeWidth="1"
             />
-          </>
+          )}
+        </svg>
+        {inspected && (
+          <span
+            className="sparkline-scrub-badge"
+            style={{ color: inspected.color }}
+          >
+            {inspected.label}
+          </span>
         )}
-        <circle
-          cx={last.x}
-          cy={last.y}
-          r="2.4"
-          fill={color}
-          stroke="var(--bg-elevated)"
-          strokeWidth="1"
-        />
-      </svg>
+      </div>
     );
   },
 );

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  buildFleetStatusReport,
   formatCountdown,
   formatCountdownCompact,
   formatHoursShort,
@@ -56,5 +57,65 @@ describe("format utilities", () => {
     expect(formatUnitDelta(-10, "percent")).toBe("-10%");
     expect(formatUnitDelta(4.25, "usd")).toBe("+$4.25");
     expect(formatUnitDelta(-50, "credits")).toBe("-50");
+  });
+
+  it("builds a concise fleet status snapshot across live and manual services", () => {
+    const base = Date.parse("2026-12-26T00:00:00Z");
+    const report = buildFleetStatusReport(
+      [
+        {
+          id: "codex",
+          name: "OpenAI Codex",
+          kind: "live",
+          status: "ok",
+          badge: "PLUS",
+          sourceLabel: null,
+          error: null,
+          description: null,
+          accentColor: "#06b6d4",
+          groups: [
+            {
+              id: "g1",
+              name: "Codex",
+              description: null,
+              buckets: [
+                {
+                  id: "codex-5h",
+                  name: "5h",
+                  description: null,
+                  window: "5h",
+                  remainingFraction: 0.85,
+                  resetTime: "2026-12-26T03:00:00Z",
+                  expired: false,
+                },
+              ],
+            },
+          ],
+          metrics: [],
+          dailyActivity: [],
+          updatedAt: "2026-12-26T00:00:00Z",
+        },
+      ],
+      [
+        {
+          id: "m1",
+          name: "Cursor",
+          subtitle: "Pro",
+          iconKey: "terminal",
+          accentColor: "#06b6d4",
+          unit: "requests",
+          displayMode: "remaining",
+          currentValue: 420,
+          maxValue: 500,
+          resetLabel: "Monthly",
+          notes: "",
+          alertBelowPct: 20,
+          updatedAt: "2026-12-26T00:00:00Z",
+        },
+      ],
+      base,
+    );
+    expect(report).toContain("OpenAI Codex: 5h 85% (3h)");
+    expect(report).toContain("My Arsenal: Cursor 420 req/500 req");
   });
 });

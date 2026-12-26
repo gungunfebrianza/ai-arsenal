@@ -137,6 +137,11 @@ export const ResetHorizon: React.FC<ResetHorizonProps> = React.memo(
 
         <div className="horizon-track">
           <div className="horizon-rail" />
+          <div
+            className="horizon-zone-24h"
+            style={{ width: `${TICKS[2].pct}%` }}
+            aria-hidden="true"
+          />
           {TICKS.slice(1, -1).map((tick) => (
             <span
               key={tick.label}
