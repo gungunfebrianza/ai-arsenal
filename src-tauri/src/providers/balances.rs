@@ -44,27 +44,32 @@ struct OpenRouterCreditsData {
 }
 
 pub async fn fetch_optional_api_balances(settings: &AppSettings) -> Vec<ProviderSnapshot> {
-    let mut snapshots = Vec::new();
-
-    if let Some(key) = settings
+    let deepseek_key = settings
         .deepseek_api_key
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        snapshots.push(fetch_deepseek_balance(key).await);
-    }
-
-    if let Some(key) = settings
+        .filter(|s| !s.is_empty());
+    let openrouter_key = settings
         .openrouter_api_key
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        snapshots.push(fetch_openrouter_credits(key).await);
-    }
+        .filter(|s| !s.is_empty());
 
-    snapshots
+    let deepseek_fut = async {
+        match deepseek_key {
+            Some(key) => Some(fetch_deepseek_balance(key).await),
+            None => None,
+        }
+    };
+    let openrouter_fut = async {
+        match openrouter_key {
+            Some(key) => Some(fetch_openrouter_credits(key).await),
+            None => None,
+        }
+    };
+
+    let (ds, or) = tokio::join!(deepseek_fut, openrouter_fut);
+    [ds, or].into_iter().flatten().collect()
 }
 
 async fn fetch_deepseek_balance(api_key: &str) -> ProviderSnapshot {

@@ -878,6 +878,20 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                 >
                   Save
                 </button>
+                {settings.deepseekApiKey && (
+                  <button
+                    type="button"
+                    className="mini-save-btn"
+                    onClick={async () => {
+                      setDeepseekKeyDraft("");
+                      await patch({ deepseekApiKey: null });
+                      flash("DeepSeek API key cleared");
+                    }}
+                    title="Remove saved DeepSeek API key"
+                  >
+                    Clear
+                  </button>
+                )}
               </div>
             </div>
 
@@ -911,6 +925,20 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                 >
                   Save
                 </button>
+                {settings.openrouterApiKey && (
+                  <button
+                    type="button"
+                    className="mini-save-btn"
+                    onClick={async () => {
+                      setOpenrouterKeyDraft("");
+                      await patch({ openrouterApiKey: null });
+                      flash("OpenRouter API key cleared");
+                    }}
+                    title="Remove saved OpenRouter API key"
+                  >
+                    Clear
+                  </button>
+                )}
               </div>
             </div>
           </section>
