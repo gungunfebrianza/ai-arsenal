@@ -26,8 +26,9 @@ use crate::models::{
 };
 use crate::monitor::{
     check_manual_service_alert, dispatch_notification, poll_once, poll_single_provider,
-    spawn_background_poller, update_tray_appearance, AppState, TrayMenuHandles,
-    ACTION_TYPE_QUOTA_ALERT, EVENT_STATE_UPDATED, EVENT_VISIBILITY_CHANGED, TRAY_ID,
+    spawn_background_poller, sync_on_flyout_open, update_tray_appearance, AppState,
+    TrayMenuHandles, ACTION_TYPE_QUOTA_ALERT, EVENT_STATE_UPDATED, EVENT_VISIBILITY_CHANGED,
+    TRAY_ID,
 };
 use crate::providers::claude::{install_bridge_plugin, remove_bridge_plugin};
 use crate::providers::codex::{shutdown_codex_client, shutdown_codex_client_sync};
@@ -78,19 +79,29 @@ fn apply_windows11_rounded_corners(window: &WebviewWindow) {
 fn apply_windows11_rounded_corners(_window: &WebviewWindow) {}
 
 /// Positions the flyout neatly adjacent to the clicked tray icon (supporting top or bottom
-/// taskbars, logical/physical DPI rect coordinates, and negative multi-monitor coordinates).
+/// taskbars, mixed-DPI multi-monitor macOS/Windows setups, and negative monitor coordinates).
 fn position_flyout_window(window: &WebviewWindow, tray_rect: Option<Rect>) {
-    let Ok(win_size) = window.outer_size() else {
-        return;
-    };
-
     let fallback_scale = window
-        .current_monitor()
+        .scale_factor()
         .ok()
-        .flatten()
-        .or_else(|| window.primary_monitor().ok().flatten())
-        .map(|m| m.scale_factor())
+        .filter(|s| s.is_finite() && *s > 0.0)
+        .or_else(|| {
+            window
+                .current_monitor()
+                .ok()
+                .flatten()
+                .or_else(|| window.primary_monitor().ok().flatten())
+                .map(|m| m.scale_factor())
+        })
         .unwrap_or(1.0);
+
+    // Derive logical dimensions from the current window (fallback 440x660) so we compute
+    // the exact physical footprint on the TARGET monitor even when moving between 2x Retina
+    // and 1x external displays on macOS.
+    let (logical_w, logical_h) = window
+        .outer_size()
+        .map(|sz| (sz.width as f64 / fallback_scale, sz.height as f64 / fallback_scale))
+        .unwrap_or((440.0, 660.0));
 
     let anchor_point: Option<(i32, i32)> = tray_rect.map(|r| {
         let (px, py) = match r.position {
@@ -129,18 +140,18 @@ fn position_flyout_window(window: &WebviewWindow, tray_rect: Option<Rect>) {
     if let Some(monitor) = monitor {
         let work_area = monitor.work_area();
         let scale = monitor.scale_factor();
+        let win_w = (logical_w * scale).round() as i32;
+        let win_h = (logical_h * scale).round() as i32;
         let margin_pt = if cfg!(target_os = "macos") { 6.0 } else { 10.0 };
         let margin = (margin_pt * scale).round() as i32;
 
         let min_x = work_area.position.x + margin;
-        let max_x =
-            work_area.position.x + work_area.size.width as i32 - win_size.width as i32 - margin;
+        let max_x = work_area.position.x + work_area.size.width as i32 - win_w - margin;
         let min_y = work_area.position.y + margin;
-        let max_y =
-            work_area.position.y + work_area.size.height as i32 - win_size.height as i32 - margin;
+        let max_y = work_area.position.y + work_area.size.height as i32 - win_h - margin;
 
         let desired_x = anchor_point
-            .map(|(ax, _)| ax - (win_size.width as i32) / 2)
+            .map(|(ax, _)| ax - win_w / 2)
             .unwrap_or(max_x);
 
         let x = desired_x.clamp(min_x.min(max_x), max_x.max(min_x));
@@ -175,6 +186,7 @@ fn show_flyout(app: &AppHandle, tray_rect: Option<Rect>) {
         let _ = window.unminimize();
         let _ = window.set_focus();
         let _ = app.emit(EVENT_VISIBILITY_CHANGED, true);
+        sync_on_flyout_open(app.clone());
     }
 }
 
@@ -347,11 +359,12 @@ async fn update_settings(
     let state = app.state::<AppState>();
     let cleaned = clean_settings(settings);
 
-    let (prev_shortcut, shortcut_changed) = {
+    let (prev_shortcut, shortcut_changed, storage) = {
         let guard = state.inner.lock().await;
         (
             guard.settings.global_shortcut.clone(),
             cleaned.global_shortcut != guard.settings.global_shortcut,
+            guard.storage.clone(),
         )
     };
 
@@ -362,6 +375,13 @@ async fn update_settings(
             prev_shortcut.as_deref(),
             cleaned.global_shortcut.as_deref(),
         )?;
+    }
+
+    if let Err(err) = storage.save_settings_async(cleaned.clone()).await {
+        if shortcut_changed {
+            let _ = register_global_shortcut(&app, prev_shortcut.as_deref());
+        }
+        return Err(err);
     }
 
     let (providers_snapshot, should_repoll, path_changed, tray_handles) = {
@@ -377,7 +397,6 @@ async fn update_settings(
             || paths_changed
             || reminder_activated;
 
-        guard.storage.save_settings(&cleaned)?;
         guard.settings = cleaned.clone();
         guard.revision = guard.revision.wrapping_add(1);
         (
@@ -432,8 +451,8 @@ async fn upsert_manual_service(
 
     let state = app.state::<AppState>();
     let now = Utc::now().to_rfc3339();
-    {
-        let mut guard = state.inner.lock().await;
+    let (storage, services_to_save, saved_svc) = {
+        let guard = state.inner.lock().await;
         let (cur_val, max_val) = sanitize_bounds(input.current_value, input.max_value);
         let unit = sanitize_unit(&input.unit);
         let display_mode = sanitize_display_mode(&input.display_mode);
@@ -444,12 +463,9 @@ async fn upsert_manual_service(
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
 
+        let mut next_services = guard.manual_services.clone();
         let saved_svc = if let Some(ref existing_id) = input.id {
-            if let Some(existing) = guard
-                .manual_services
-                .iter_mut()
-                .find(|s| s.id == *existing_id)
-            {
+            if let Some(existing) = next_services.iter_mut().find(|s| s.id == *existing_id) {
                 existing.name = trimmed_name;
                 existing.subtitle = subtitle;
                 existing.icon_key = input.icon_key;
@@ -482,14 +498,20 @@ async fn upsert_manual_service(
                 alert_below_pct: alert_pct,
                 updated_at: now,
             };
-            guard.manual_services.push(created.clone());
+            next_services.push(created.clone());
             Some(created)
         };
+        (guard.storage.clone(), next_services, saved_svc)
+    };
 
-        let services_clone = guard.manual_services.clone();
-        guard.storage.save_manual_services(&services_clone)?;
+    storage
+        .save_manual_services_async(services_to_save.clone())
+        .await?;
+
+    {
+        let mut guard = state.inner.lock().await;
+        guard.manual_services = services_to_save;
         guard.revision = guard.revision.wrapping_add(1);
-
         if let Some(ref svc) = saved_svc {
             let settings_clone = guard.settings.clone();
             check_manual_service_alert(&app, svc, &settings_clone, &mut guard.alert_levels_sent);
@@ -511,7 +533,7 @@ async fn update_manual_service_value(
 
     let state = app.state::<AppState>();
     let now = Utc::now().to_rfc3339();
-    {
+    let (storage, services_to_save, updated) = {
         let mut guard = state.inner.lock().await;
         let updated = if let Some(svc) = guard.manual_services.iter_mut().find(|s| s.id == id) {
             let (cur_val, max_val) = sanitize_bounds(current_value, svc.max_value);
@@ -522,14 +544,16 @@ async fn update_manual_service_value(
         } else {
             None
         };
-        let services_clone = guard.manual_services.clone();
-        guard.storage.save_manual_services(&services_clone)?;
         guard.revision = guard.revision.wrapping_add(1);
-
         if let Some(ref svc) = updated {
             let settings_clone = guard.settings.clone();
             check_manual_service_alert(&app, svc, &settings_clone, &mut guard.alert_levels_sent);
         }
+        (guard.storage.clone(), guard.manual_services.clone(), updated)
+    };
+
+    if updated.is_some() {
+        storage.save_manual_services_async(services_to_save).await?;
     }
 
     Ok(state.build_payload(&app).await)
@@ -541,7 +565,7 @@ async fn reorder_manual_services(
     ordered_ids: Vec<String>,
 ) -> Result<DashboardPayload, String> {
     let state = app.state::<AppState>();
-    {
+    let (storage, services_to_save) = {
         let mut guard = state.inner.lock().await;
         let mut reordered = Vec::with_capacity(guard.manual_services.len());
         for id in &ordered_ids {
@@ -551,11 +575,11 @@ async fn reorder_manual_services(
         }
         reordered.append(&mut guard.manual_services);
         guard.manual_services = reordered;
-
-        let services_clone = guard.manual_services.clone();
-        guard.storage.save_manual_services(&services_clone)?;
         guard.revision = guard.revision.wrapping_add(1);
-    }
+        (guard.storage.clone(), guard.manual_services.clone())
+    };
+
+    storage.save_manual_services_async(services_to_save).await?;
 
     Ok(state.build_payload(&app).await)
 }
@@ -563,14 +587,15 @@ async fn reorder_manual_services(
 #[tauri::command]
 async fn delete_manual_service(app: AppHandle, id: String) -> Result<DashboardPayload, String> {
     let state = app.state::<AppState>();
-    {
+    let (storage, services_to_save) = {
         let mut guard = state.inner.lock().await;
         guard.manual_services.retain(|s| s.id != id);
         guard.alert_levels_sent.remove(&format!("manual:{}", id));
-        let services_clone = guard.manual_services.clone();
-        guard.storage.save_manual_services(&services_clone)?;
         guard.revision = guard.revision.wrapping_add(1);
-    }
+        (guard.storage.clone(), guard.manual_services.clone())
+    };
+
+    storage.save_manual_services_async(services_to_save).await?;
 
     Ok(state.build_payload(&app).await)
 }
@@ -599,30 +624,34 @@ async fn export_backup_to_downloads(app: AppHandle) -> Result<String, String> {
         .download_dir()
         .or_else(|_| app.path().app_data_dir())
         .map_err(|e| e.to_string())?;
-    std::fs::create_dir_all(&target_dir).map_err(|e| e.to_string())?;
 
-    let target_path = target_dir.join(filename);
-    let tmp_path = target_dir.join(format!(
-        ".ai-arsenal-backup.{}.{}.tmp",
-        std::process::id(),
-        Uuid::new_v4().simple()
-    ));
-    {
-        let mut file = std::fs::File::create(&tmp_path).map_err(|e| e.to_string())?;
-        file.write_all(json.as_bytes()).map_err(|e| {
+    tokio::task::spawn_blocking(move || {
+        std::fs::create_dir_all(&target_dir).map_err(|e| e.to_string())?;
+        let target_path = target_dir.join(filename);
+        let tmp_path = target_dir.join(format!(
+            ".ai-arsenal-backup.{}.{}.tmp",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        {
+            let mut file = std::fs::File::create(&tmp_path).map_err(|e| e.to_string())?;
+            file.write_all(json.as_bytes()).map_err(|e| {
+                let _ = std::fs::remove_file(&tmp_path);
+                e.to_string()
+            })?;
+            file.sync_all().map_err(|e| {
+                let _ = std::fs::remove_file(&tmp_path);
+                e.to_string()
+            })?;
+        }
+        if let Err(e) = std::fs::rename(&tmp_path, &target_path) {
             let _ = std::fs::remove_file(&tmp_path);
-            e.to_string()
-        })?;
-        file.sync_all().map_err(|e| {
-            let _ = std::fs::remove_file(&tmp_path);
-            e.to_string()
-        })?;
-    }
-    if let Err(e) = std::fs::rename(&tmp_path, &target_path) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(e.to_string());
-    }
-    Ok(target_path.display().to_string())
+            return Err(e.to_string());
+        }
+        Ok(target_path.display().to_string())
+    })
+    .await
+    .map_err(|e| format!("Backup export task failed: {}", e))?
 }
 
 #[tauri::command]
@@ -632,12 +661,14 @@ async fn import_backup_json(app: AppHandle, json_text: String) -> Result<Dashboa
     let (mut cleaned_settings, cleaned_services) = sanitize_backup_payload(backup)?;
 
     let state = app.state::<AppState>();
-    let prev_shortcut = {
+    let (prev_settings, storage) = {
         let guard = state.inner.lock().await;
-        guard.settings.global_shortcut.clone()
+        (guard.settings.clone(), guard.storage.clone())
     };
+    let prev_shortcut = prev_settings.global_shortcut.clone();
+    let shortcut_changed = cleaned_settings.global_shortcut != prev_shortcut;
 
-    if cleaned_settings.global_shortcut != prev_shortcut {
+    if shortcut_changed {
         if swap_global_shortcut(
             &app,
             prev_shortcut.as_deref(),
@@ -646,9 +677,32 @@ async fn import_backup_json(app: AppHandle, json_text: String) -> Result<Dashboa
         .is_err()
         {
             // Keep persisted shortcut aligned with the restored OS hotkey
-            cleaned_settings.global_shortcut = prev_shortcut;
+            cleaned_settings.global_shortcut = prev_shortcut.clone();
         }
     }
+
+    // Persist both files off-lock with rollback if the second write fails
+    if let Err(err) = storage.save_settings_async(cleaned_settings.clone()).await {
+        if shortcut_changed {
+            let _ = register_global_shortcut(&app, prev_shortcut.as_deref());
+        }
+        return Err(err);
+    }
+    if let Err(err) = storage
+        .save_manual_services_async(cleaned_services.clone())
+        .await
+    {
+        let _ = storage.save_settings_async(prev_settings).await;
+        if shortcut_changed {
+            let _ = register_global_shortcut(&app, prev_shortcut.as_deref());
+        }
+        return Err(err);
+    }
+
+    let valid_manual_keys: std::collections::HashSet<String> = cleaned_services
+        .iter()
+        .map(|s| format!("manual:{}", s.id))
+        .collect();
 
     let (providers_snapshot, should_repoll, path_changed, tray_handles) = {
         let mut guard = state.inner.lock().await;
@@ -664,10 +718,12 @@ async fn import_backup_json(app: AppHandle, json_text: String) -> Result<Dashboa
             || paths_changed
             || reminder_activated;
 
-        guard.storage.save_settings(&cleaned_settings)?;
-        guard.storage.save_manual_services(&cleaned_services)?;
         guard.settings = cleaned_settings.clone();
         guard.manual_services = cleaned_services;
+        // Prune alert state for any manual services that no longer exist after import
+        guard
+            .alert_levels_sent
+            .retain(|k, _| !k.starts_with("manual:") || valid_manual_keys.contains(k));
         guard.revision = guard.revision.wrapping_add(1);
         (
             guard.providers.clone(),
@@ -714,13 +770,14 @@ async fn set_claude_bridge(app: AppHandle, enabled: bool) -> Result<DashboardPay
 #[tauri::command]
 async fn clear_usage_history(app: AppHandle) -> Result<DashboardPayload, String> {
     let state = app.state::<AppState>();
-    {
+    let storage = {
         let mut guard = state.inner.lock().await;
         guard.history.clear();
         guard.cached_burn_rates.clear();
-        guard.storage.clear_history()?;
         guard.revision = guard.revision.wrapping_add(1);
-    }
+        guard.storage.clone()
+    };
+    storage.clear_history_async().await?;
 
     Ok(state.build_payload(&app).await)
 }
@@ -989,20 +1046,21 @@ pub fn run() {
                         let handle = app.clone();
                         tauri::async_runtime::spawn(async move {
                             let state = handle.state::<AppState>();
-                            let (providers_snapshot, updated_settings, tray_handles, wake_poll) = {
+                            let (storage, providers_snapshot, updated_settings, tray_handles, wake_poll) = {
                                 let mut guard = state.inner.lock().await;
                                 guard.settings.notifications_enabled =
                                     !guard.settings.notifications_enabled;
                                 guard.revision = guard.revision.wrapping_add(1);
                                 let next = guard.settings.clone();
-                                let _ = guard.storage.save_settings(&next);
                                 (
+                                    guard.storage.clone(),
                                     guard.providers.clone(),
                                     next.clone(),
                                     guard.tray_handles.clone(),
                                     next.notifications_enabled,
                                 )
                             };
+                            let _ = storage.save_settings_async(updated_settings.clone()).await;
                             update_tray_appearance(
                                 &handle,
                                 &providers_snapshot,
@@ -1020,15 +1078,20 @@ pub fn run() {
                         let handle = app.clone();
                         tauri::async_runtime::spawn(async move {
                             let state = handle.state::<AppState>();
-                            let (providers_snapshot, updated_settings, tray_handles) = {
+                            let (storage, providers_snapshot, updated_settings, tray_handles) = {
                                 let mut guard = state.inner.lock().await;
                                 guard.settings.notification_sound_enabled =
                                     !guard.settings.notification_sound_enabled;
                                 guard.revision = guard.revision.wrapping_add(1);
                                 let next = guard.settings.clone();
-                                let _ = guard.storage.save_settings(&next);
-                                (guard.providers.clone(), next, guard.tray_handles.clone())
+                                (
+                                    guard.storage.clone(),
+                                    guard.providers.clone(),
+                                    next,
+                                    guard.tray_handles.clone(),
+                                )
                             };
+                            let _ = storage.save_settings_async(updated_settings.clone()).await;
                             update_tray_appearance(
                                 &handle,
                                 &providers_snapshot,
@@ -1043,20 +1106,21 @@ pub fn run() {
                         let handle = app.clone();
                         tauri::async_runtime::spawn(async move {
                             let state = handle.state::<AppState>();
-                            let (providers_snapshot, updated_settings, tray_handles, wake_poll) = {
+                            let (storage, providers_snapshot, updated_settings, tray_handles, wake_poll) = {
                                 let mut guard = state.inner.lock().await;
                                 guard.settings.reset_reminders_enabled =
                                     !guard.settings.reset_reminders_enabled;
                                 guard.revision = guard.revision.wrapping_add(1);
                                 let next = guard.settings.clone();
-                                let _ = guard.storage.save_settings(&next);
                                 (
+                                    guard.storage.clone(),
                                     guard.providers.clone(),
                                     next.clone(),
                                     guard.tray_handles.clone(),
                                     next.notifications_enabled && next.reset_reminders_enabled,
                                 )
                             };
+                            let _ = storage.save_settings_async(updated_settings.clone()).await;
                             update_tray_appearance(
                                 &handle,
                                 &providers_snapshot,

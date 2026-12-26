@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex as StdMutex};
 
 use chrono::{DateTime, Duration, Utc};
 use serde::de::DeserializeOwned;
@@ -18,8 +19,12 @@ const HISTORY_RETENTION_DAYS: i64 = 7;
 /// Minimum interval before re-recording an unchanged quota reading.
 const HISTORY_HEARTBEAT_SECS: i64 = 300;
 
+#[derive(Clone)]
 pub struct AppStorage {
     base_dir: PathBuf,
+    /// Serializes disk writes across `spawn_blocking` tasks so concurrent saves
+    /// never race on the target file or its `.bak` snapshot.
+    io_lock: Arc<StdMutex<()>>,
 }
 
 impl AppStorage {
@@ -27,7 +32,10 @@ impl AppStorage {
         let _ = fs::create_dir_all(&base_dir);
         Self::migrate_legacy_dir_if_needed(&base_dir);
         Self::cleanup_stale_tmp_files(&base_dir);
-        Self { base_dir }
+        Self {
+            base_dir,
+            io_lock: Arc::new(StdMutex::new(())),
+        }
     }
 
     /// Removes orphaned `.*.tmp` staging files older than 5 minutes left behind by
@@ -233,7 +241,15 @@ impl AppStorage {
     }
 
     pub fn save_settings(&self, settings: &AppSettings) -> Result<(), String> {
+        let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
         Self::write_json_atomic(&self.settings_path(), settings, true, true)
+    }
+
+    pub async fn save_settings_async(&self, settings: AppSettings) -> Result<(), String> {
+        let storage = self.clone();
+        tokio::task::spawn_blocking(move || storage.save_settings(&settings))
+            .await
+            .map_err(|e| format!("Storage task failed: {}", e))?
     }
 
     pub fn load_manual_services(&self) -> Vec<ManualService> {
@@ -241,18 +257,28 @@ impl AppStorage {
     }
 
     pub fn save_manual_services(&self, services: &[ManualService]) -> Result<(), String> {
+        let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
         Self::write_json_atomic(&self.manual_services_path(), &services, true, true)
+    }
+
+    pub async fn save_manual_services_async(
+        &self,
+        services: Vec<ManualService>,
+    ) -> Result<(), String> {
+        let storage = self.clone();
+        tokio::task::spawn_blocking(move || storage.save_manual_services(&services))
+            .await
+            .map_err(|e| format!("Storage task failed: {}", e))?
     }
 
     pub fn load_history(&self) -> Vec<HistorySample> {
         Self::load_json_with_recovery(&self.history_path(), false)
     }
 
-    /// Appends changed readings (or a 5-minute heartbeat if unchanged) and persists
-    /// compact JSON only when new samples were actually recorded.
-    /// Returns `true` if `history` was modified.
-    pub fn append_snapshot_history(
-        &self,
+    /// Updates `history` in memory with changed readings (or a 5-minute heartbeat),
+    /// pruning expired samples and enforcing per-bucket retention. Returns `true`
+    /// if `history` was modified and needs persistence.
+    pub fn record_snapshot_history(
         history: &mut Vec<HistorySample>,
         providers: &[ProviderSnapshot],
     ) -> bool {
@@ -319,18 +345,51 @@ impl AppStorage {
         });
 
         enforce_per_bucket_cap(history, MAX_SAMPLES_PER_BUCKET);
-
-        let _ = Self::write_json_atomic(&self.history_path(), history, false, false);
         true
     }
 
+    pub fn save_history(&self, history: &[HistorySample]) -> Result<(), String> {
+        let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        Self::write_json_atomic(&self.history_path(), &history, false, false)
+    }
+
+    pub async fn save_history_async(&self, history: Vec<HistorySample>) -> Result<(), String> {
+        let storage = self.clone();
+        tokio::task::spawn_blocking(move || storage.save_history(&history))
+            .await
+            .map_err(|e| format!("Storage task failed: {}", e))?
+    }
+
+    /// Synchronous helper for tests: records snapshot history and persists if changed.
+    #[cfg(test)]
+    pub fn append_snapshot_history(
+        &self,
+        history: &mut Vec<HistorySample>,
+        providers: &[ProviderSnapshot],
+    ) -> bool {
+        if Self::record_snapshot_history(history, providers) {
+            let _ = self.save_history(history);
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn clear_history(&self) -> Result<(), String> {
+        let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
         Self::write_json_atomic(
             &self.history_path(),
             &Vec::<HistorySample>::new(),
             false,
             false,
         )
+    }
+
+    pub async fn clear_history_async(&self) -> Result<(), String> {
+        let storage = self.clone();
+        tokio::task::spawn_blocking(move || storage.clear_history())
+            .await
+            .map_err(|e| format!("Storage task failed: {}", e))?
     }
 
     pub fn load_reset_reminder_state(&self) -> HashMap<String, ResetReminderState> {
@@ -341,7 +400,18 @@ impl AppStorage {
         &self,
         state: &HashMap<String, ResetReminderState>,
     ) -> Result<(), String> {
+        let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
         Self::write_json_atomic(&self.notification_state_path(), state, false, false)
+    }
+
+    pub async fn save_reset_reminder_state_async(
+        &self,
+        state: HashMap<String, ResetReminderState>,
+    ) -> Result<(), String> {
+        let storage = self.clone();
+        tokio::task::spawn_blocking(move || storage.save_reset_reminder_state(&state))
+            .await
+            .map_err(|e| format!("Storage task failed: {}", e))?
     }
 }
 

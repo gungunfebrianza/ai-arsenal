@@ -483,7 +483,19 @@ pub fn dispatch_notification(
         .body(body)
         .action_type_id(ACTION_TYPE_QUOTA_ALERT)
         .show()
-        .map_err(|e| e.to_string())
+        .map_err(|e| {
+            #[cfg(target_os = "macos")]
+            {
+                format!(
+                    "Notification failed ({}). Check System Settings → Notifications → AI Arsenal.",
+                    e
+                )
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                e.to_string()
+            }
+        })
 }
 
 fn lowest_bucket_in(providers: &[ProviderSnapshot], provider_filter: Option<&str>) -> Option<f64> {
@@ -767,7 +779,13 @@ async fn apply_snapshots(
     let now_utc = Utc::now();
     let now_str = now_utc.to_rfc3339();
     let mut alerts_to_send: Vec<(String, String, SoundCue)> = Vec::new();
-    let (settings_snapshot, tray_handles) = {
+    let (
+        storage_handle,
+        history_to_save,
+        reminders_to_save,
+        settings_snapshot,
+        tray_handles,
+    ) = {
         let mut guard = state.inner.lock().await;
         guard.revision = guard.revision.wrapping_add(1);
         guard.providers = snapshots.clone();
@@ -785,13 +803,15 @@ async fn apply_snapshots(
         };
 
         let mut history_clone = std::mem::take(&mut guard.history);
-        let history_changed = guard
-            .storage
-            .append_snapshot_history(&mut history_clone, &fresh_snapshots);
+        let history_changed =
+            AppStorage::record_snapshot_history(&mut history_clone, &fresh_snapshots);
+        let history_to_save = if history_changed {
+            guard.cached_burn_rates = compute_burn_rates(&history_clone);
+            Some(history_clone.clone())
+        } else {
+            None
+        };
         guard.history = history_clone;
-        if history_changed {
-            guard.cached_burn_rates = compute_burn_rates(&guard.history);
-        }
 
         if guard.settings.notifications_enabled {
             let warn_pct = guard.settings.warn_threshold_pct as f64;
@@ -853,16 +873,31 @@ async fn apply_snapshots(
             now_utc,
             &mut guard.reset_reminders_sent,
         );
-        if state_mutated {
-            let state_clone = guard.reset_reminders_sent.clone();
-            let _ = guard.storage.save_reset_reminder_state(&state_clone);
-        }
+        let reminders_to_save = if state_mutated {
+            Some(guard.reset_reminders_sent.clone())
+        } else {
+            None
+        };
         if let Some(reset_alert) = build_reset_reminder_notification(&due_resets, now_utc) {
             alerts_to_send.push(reset_alert);
         }
 
-        (guard.settings.clone(), guard.tray_handles.clone())
+        (
+            guard.storage.clone(),
+            history_to_save,
+            reminders_to_save,
+            guard.settings.clone(),
+            guard.tray_handles.clone(),
+        )
     };
+
+    // Persist off-lock on a blocking pool thread so APFS `sync_all()` never stalls Tokio workers
+    if let Some(hist) = history_to_save {
+        let _ = storage_handle.save_history_async(hist).await;
+    }
+    if let Some(rem) = reminders_to_save {
+        let _ = storage_handle.save_reset_reminder_state_async(rem).await;
+    }
 
     update_tray_appearance(app, &snapshots, &settings_snapshot, &tray_handles);
 
@@ -1035,6 +1070,57 @@ fn spawn_claude_telemetry_watcher(app: AppHandle) {
     });
 }
 
+/// Runs on flyout open to immediately catch up after macOS sleep (if `last_poll_at`
+/// is stale past `poll_interval_secs`) and sync Login Items changes made externally
+/// in System Settings.
+pub fn sync_on_flyout_open(app: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        let state = app.state::<AppState>();
+
+        let (last_poll_at, interval_secs, prev_autostart, autostart_item) = {
+            let guard = state.inner.lock().await;
+            (
+                guard.last_poll_at.clone(),
+                guard.settings.poll_interval_secs.max(15),
+                guard.autostart_enabled_cache,
+                guard.autostart_menu_item.clone(),
+            )
+        };
+
+        let is_stale = last_poll_at
+            .as_deref()
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|dt| (Utc::now() - dt.with_timezone(&Utc)).num_seconds() >= interval_secs as i64)
+            .unwrap_or(false);
+        if is_stale {
+            state.poll_trigger.notify_one();
+        }
+
+        // Refresh autostart state off Tokio worker thread in case user toggled macOS Login Items
+        let app_for_auto = app.clone();
+        let actual_autostart = tokio::task::spawn_blocking(move || {
+            app_for_auto.autolaunch().is_enabled().unwrap_or(false)
+        })
+        .await
+        .ok();
+
+        if let Some(actual) = actual_autostart {
+            if prev_autostart != Some(actual) {
+                {
+                    let mut guard = state.inner.lock().await;
+                    guard.autostart_enabled_cache = Some(actual);
+                    guard.revision = guard.revision.wrapping_add(1);
+                }
+                if let Some(ref item) = autostart_item {
+                    let _ = item.set_checked(actual);
+                }
+                let payload = state.build_payload(&app).await;
+                let _ = app.emit(EVENT_STATE_UPDATED, &payload);
+            }
+        }
+    });
+}
+
 pub fn spawn_background_poller(app: AppHandle) {
     spawn_claude_telemetry_watcher(app.clone());
 
@@ -1051,9 +1137,19 @@ pub fn spawn_background_poller(app: AppHandle) {
                 )
             };
 
-            tokio::select! {
-                _ = tokio::time::sleep(Duration::from_secs(interval_secs)) => {}
-                _ = notify.notified() => {}
+            // Sleep in <=30s slices when interval > 30s so waking from macOS sleep
+            // (where monotonic timers pause) detects wall-clock drift promptly.
+            let deadline_utc = Utc::now() + chrono::Duration::seconds(interval_secs as i64);
+            loop {
+                let remaining_secs = (deadline_utc - Utc::now()).num_seconds();
+                if remaining_secs <= 0 {
+                    break;
+                }
+                let slice = Duration::from_secs((remaining_secs as u64).min(30));
+                tokio::select! {
+                    _ = tokio::time::sleep(slice) => {}
+                    _ = notify.notified() => break,
+                }
             }
 
             let _ = poll_once(&app).await;

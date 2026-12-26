@@ -399,7 +399,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
               </div>
             </div>
 
-            {settings.notificationSoundStyle !== "system" && (
+            {(isMac || settings.notificationSoundStyle !== "system") && (
               <div className="setting-row is-stacked">
                 <div className="setting-label-row">
                   <strong>Sound Volume</strong>
@@ -557,7 +557,11 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
             className="secondary-btn"
             onClick={async () => {
               await onSendTestAlert("reset");
-              flash("Reset reminder preview sent");
+              flash(
+                isMac
+                  ? "Reset preview sent (check System Settings → Notifications if hidden)"
+                  : "Reset reminder preview sent",
+              );
             }}
             title="Preview the 12h/hourly unused-quota reset notification"
           >
@@ -570,9 +574,13 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
             className="secondary-btn"
             onClick={async () => {
               await onSendTestAlert("default");
-              flash("Test notification sent");
+              flash(
+                isMac
+                  ? "Test alert sent (check System Settings → Notifications if hidden)"
+                  : "Test notification sent",
+              );
             }}
-            title="Send a standard test tray notification"
+            title="Send a standard test desktop notification"
           >
             <ShieldAlert size={13} />
             <span>Test Alert</span>

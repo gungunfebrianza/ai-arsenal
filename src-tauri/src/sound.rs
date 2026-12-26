@@ -66,7 +66,7 @@ fn sound_worker() -> &'static SoundWorker {
                             }
                             _ => "SystemNotification",
                         };
-                        platform::play_system_alias_async(alias);
+                        platform::play_system_alias_async(alias, req.volume_pct);
                     } else {
                         active_wav = build_wav_pcm16(&req.style, req.cue, req.volume_pct);
                         platform::play_wav_async(&active_wav);
@@ -403,7 +403,7 @@ mod platform {
         }
     }
 
-    pub fn play_system_alias_async(alias: &str) {
+    pub fn play_system_alias_async(alias: &str, _volume_pct: u8) {
         let wide: Vec<u16> = alias.encode_utf16().chain(std::iter::once(0)).collect();
         unsafe {
             let _ = PlaySoundW(
@@ -433,11 +433,15 @@ mod platform {
         ACTIVE_PLAYER.get_or_init(|| Mutex::new(None))
     }
 
-    fn spawn_afplay(path: &Path) {
+    fn spawn_afplay(path: &Path, volume: Option<f32>) {
         if !path.exists() {
             return;
         }
-        if let Ok(child) = Command::new("/usr/bin/afplay")
+        let mut cmd = Command::new("/usr/bin/afplay");
+        if let Some(v) = volume {
+            cmd.args(["-v", &format!("{:.2}", v.clamp(0.1, 1.0))]);
+        }
+        if let Ok(child) = cmd
             .arg(path)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -459,11 +463,13 @@ mod platform {
         }
         let wav_path = wav_temp_path();
         if std::fs::write(&wav_path, wav).is_ok() {
-            spawn_afplay(&wav_path);
+            // Synthesized WAV already has volume baked into PCM16 amplitude
+            spawn_afplay(&wav_path, None);
         }
     }
 
-    pub fn play_system_alias_async(alias: &str) {
+    pub fn play_system_alias_async(alias: &str, volume_pct: u8) {
+        let vol = (volume_pct.clamp(10, 100) as f32) / 100.0;
         let candidates: &[&str] = match alias {
             "SystemExclamation" => &[
                 "/System/Library/Sounds/Sosumi.aiff",
@@ -479,7 +485,7 @@ mod platform {
         for candidate in candidates {
             let p = Path::new(candidate);
             if p.exists() {
-                spawn_afplay(p);
+                spawn_afplay(p, Some(vol));
                 return;
             }
         }
@@ -502,7 +508,7 @@ mod platform {
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
 mod platform {
     pub fn play_wav_async(_wav: &[u8]) {}
-    pub fn play_system_alias_async(_alias: &str) {}
+    pub fn play_system_alias_async(_alias: &str, _volume_pct: u8) {}
     pub fn stop_sound() {}
     pub fn cleanup_temp() {}
 }

@@ -604,7 +604,12 @@ async fn fetch_claude(_settings: &AppSettings) -> ProviderSnapshot {
                     tel.updated_at
                         .as_deref()
                         .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-                        .map(|dt| format!("Live via statusline · {}", dt.format("%H:%M UTC")))
+                        .map(|dt| {
+                            format!(
+                                "Live via statusline · {}",
+                                dt.with_timezone(&Local).format("%H:%M")
+                            )
+                        })
                 };
                 groups.push(QuotaGroup {
                     id: "claude-quota".to_string(),
