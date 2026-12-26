@@ -138,6 +138,21 @@ class CDPClient {
     });
   }
 
+  async typeText(text) {
+    for (const ch of text) {
+      await this.send("Input.dispatchKeyEvent", {
+        type: "keyDown",
+        text: ch,
+        key: ch,
+      });
+      await this.send("Input.dispatchKeyEvent", {
+        type: "keyUp",
+        key: ch,
+      });
+      await sleep(35);
+    }
+  }
+
   close() {
     try {
       this.ws.close();
@@ -154,28 +169,29 @@ function buildAnimatedHeroHTML() {
   * { box-sizing: border-box; margin: 0; padding: 0; }
   body {
     width: 1000px;
-    height: 270px;
+    height: 280px;
     overflow: hidden;
-    background: #06090f;
-    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", system-ui, sans-serif;
+    background: #05070e;
+    font-family: "Segoe UI Variable", -apple-system, BlinkMacSystemFont, "SF Pro Display", system-ui, sans-serif;
     color: #f8fafc;
     -webkit-font-smoothing: antialiased;
   }
   .hero {
     position: relative;
     width: 1000px;
-    height: 270px;
+    height: 280px;
     border-radius: 18px;
     overflow: hidden;
     background:
-      radial-gradient(ellipse 65% 85% at 50% -10%, rgba(16, 185, 129, 0.28), rgba(6, 182, 212, 0.10) 48%, transparent 78%),
-      radial-gradient(circle at 11% 50%, rgba(16, 185, 129, 0.22), transparent 34%),
-      linear-gradient(135deg, #060a12 0%, #0d1629 50%, #070b15 100%);
-    border: 1.5px solid rgba(255, 255, 255, 0.12);
+      radial-gradient(ellipse 62% 85% at 48% -12%, rgba(16, 185, 129, 0.28), rgba(6, 182, 212, 0.12) 45%, transparent 78%),
+      radial-gradient(circle at 88% 82%, rgba(236, 72, 153, 0.22), transparent 40%),
+      radial-gradient(circle at 10% 50%, rgba(56, 189, 248, 0.2), transparent 36%),
+      linear-gradient(135deg, #050811 0%, #0d1428 48%, #120822 100%);
+    border: 1.5px solid rgba(255, 255, 255, 0.14);
     display: flex;
     align-items: center;
-    padding: 0 34px;
-    gap: 28px;
+    padding: 0 32px;
+    gap: 26px;
   }
   .grid-bg {
     position: absolute;
@@ -189,27 +205,27 @@ function buildAnimatedHeroHTML() {
     position: absolute;
     top: 0;
     bottom: 0;
-    width: 180px;
-    background: linear-gradient(90deg, transparent, rgba(16, 185, 129, 0.085), rgba(6, 182, 212, 0.06), transparent);
+    width: 200px;
+    background: linear-gradient(90deg, transparent, rgba(56, 189, 248, 0.08), rgba(236, 72, 153, 0.09), transparent);
     pointer-events: none;
   }
   .top-line, .bot-line {
     position: absolute;
-    left: 36px;
-    right: 36px;
+    left: 34px;
+    right: 34px;
     height: 2px;
     border-radius: 2px;
-    background: linear-gradient(90deg, transparent, #10b981 24%, #06b6d4 54%, #f59e0b 80%, transparent);
-    opacity: 0.85;
+    background: linear-gradient(90deg, transparent, #10b981 20%, #06b6d4 48%, #ec4899 76%, transparent);
+    opacity: 0.9;
   }
   .top-line { top: 1px; }
-  .bot-line { bottom: 1px; opacity: 0.68; }
+  .bot-line { bottom: 1px; opacity: 0.72; }
 
   .emblem {
     position: relative;
     z-index: 2;
-    width: 126px;
-    height: 126px;
+    width: 128px;
+    height: 128px;
     flex-shrink: 0;
     display: grid;
     place-items: center;
@@ -218,20 +234,20 @@ function buildAnimatedHeroHTML() {
   .emblem-center {
     position: absolute;
     text-align: center;
-    font-family: "SF Mono", Menlo, Consolas, monospace;
+    font-family: "Cascadia Mono", "SF Mono", Consolas, monospace;
   }
   .emblem-num {
-    font-size: 32px;
+    font-size: 33px;
     font-weight: 800;
     line-height: 1;
     color: #ffffff;
   }
   .emblem-sub {
-    font-size: 9px;
-    font-weight: 700;
+    font-size: 8.5px;
+    font-weight: 800;
     letter-spacing: 0.16em;
     color: #6ee7b7;
-    margin-top: 3px;
+    margin-top: 4px;
   }
 
   .copy {
@@ -241,22 +257,39 @@ function buildAnimatedHeroHTML() {
     min-width: 0;
     display: flex;
     flex-direction: column;
-    gap: 10px;
+    gap: 9px;
+  }
+  .eyebrow-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
   }
   .eyebrow {
     display: inline-flex;
     align-items: center;
     gap: 7px;
-    align-self: flex-start;
-    padding: 4px 11px;
+    padding: 4px 10px;
     border-radius: 99px;
     background: rgba(16, 185, 129, 0.14);
     border: 1px solid rgba(16, 185, 129, 0.38);
-    font-family: "SF Mono", Menlo, Consolas, monospace;
-    font-size: 9.5px;
+    font-family: "Cascadia Mono", "SF Mono", Consolas, monospace;
+    font-size: 9px;
     font-weight: 700;
     letter-spacing: 0.1em;
     color: #6ee7b7;
+  }
+  .vibe-chip {
+    display: inline-flex;
+    align-items: center;
+    padding: 4px 8px;
+    border-radius: 99px;
+    background: rgba(236, 72, 153, 0.18);
+    border: 1px solid rgba(236, 72, 153, 0.48);
+    font-family: "Cascadia Mono", "SF Mono", Consolas, monospace;
+    font-size: 9px;
+    font-weight: 800;
+    letter-spacing: 0.1em;
+    color: #f9a8d4;
   }
   .live-dot {
     width: 7px;
@@ -269,86 +302,87 @@ function buildAnimatedHeroHTML() {
     font-weight: 800;
     letter-spacing: 0.11em;
     line-height: 1;
-    background: linear-gradient(90deg, #ffffff 0%, #a7f3d0 55%, #67e8f9 100%);
+    background: linear-gradient(90deg, #ffffff 0%, #a7f3d0 42%, #67e8f9 72%, #f472b6 100%);
     -webkit-background-clip: text;
     -webkit-text-fill-color: transparent;
   }
   .sub {
-    font-size: 13.5px;
-    color: #94a3b8;
+    font-size: 13px;
+    color: #cbd5e1;
     font-weight: 500;
   }
   .pills {
     display: flex;
-    gap: 8px;
-    margin-top: 2px;
+    gap: 7px;
+    flex-wrap: wrap;
+    margin-top: 1px;
   }
   .pill {
     display: inline-flex;
     align-items: center;
-    gap: 6px;
-    padding: 5px 10px;
-    border-radius: 8px;
-    font-family: "SF Mono", Menlo, Consolas, monospace;
-    font-size: 10px;
+    gap: 5px;
+    padding: 4px 9px;
+    border-radius: 7px;
+    font-family: "Cascadia Mono", "SF Mono", Consolas, monospace;
+    font-size: 9.5px;
     font-weight: 700;
     border: 1px solid;
   }
   .pill i { width: 6px; height: 6px; border-radius: 50%; display: block; }
-  .p-em { background: rgba(16,185,129,0.14); border-color: rgba(16,185,129,0.4); color: #d1fae5; }
+  .p-em { background: rgba(16,185,129,0.14); border-color: rgba(16,185,129,0.42); color: #d1fae5; }
   .p-em i { background: #10b981; }
-  .p-cy { background: rgba(6,182,212,0.14); border-color: rgba(6,182,212,0.4); color: #cffafe; }
+  .p-cy { background: rgba(6,182,212,0.14); border-color: rgba(6,182,212,0.42); color: #cffafe; }
   .p-cy i { background: #06b6d4; }
-  .p-am { background: rgba(245,158,11,0.14); border-color: rgba(245,158,11,0.4); color: #fef3c7; }
+  .p-am { background: rgba(245,158,11,0.14); border-color: rgba(245,158,11,0.42); color: #fef3c7; }
   .p-am i { background: #f59e0b; }
-  .p-vi { background: rgba(139,92,246,0.14); border-color: rgba(139,92,246,0.4); color: #ede9fe; }
-  .p-vi i { background: #a78bfa; }
+  .p-pk { background: rgba(236,72,153,0.15); border-color: rgba(236,72,153,0.45); color: #fce7f3; }
+  .p-pk i { background: #ec4899; }
 
   .specs {
-    font-family: "SF Mono", Menlo, Consolas, monospace;
-    font-size: 9.5px;
+    font-family: "Cascadia Mono", "SF Mono", Consolas, monospace;
+    font-size: 9px;
     font-weight: 600;
-    color: #64748b;
+    color: #7c8ea8;
     letter-spacing: 0.06em;
   }
 
   .hud-card {
     position: relative;
     z-index: 2;
-    width: 222px;
+    width: 238px;
     padding: 13px 14px;
     border-radius: 13px;
-    background: rgba(14, 21, 38, 0.92);
-    border: 1px solid rgba(255, 255, 255, 0.13);
-    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.12);
+    background: rgba(14, 20, 38, 0.92);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    box-shadow: 0 12px 34px rgba(0, 0, 0, 0.5), inset 0 1px 0 rgba(255, 255, 255, 0.14);
     display: flex;
     flex-direction: column;
-    gap: 10px;
+    gap: 8.5px;
     flex-shrink: 0;
   }
   .hud-head {
     display: flex;
     justify-content: space-between;
-    font-family: "SF Mono", Menlo, Consolas, monospace;
-    font-size: 9px;
+    font-family: "Cascadia Mono", "SF Mono", Consolas, monospace;
+    font-size: 8.5px;
     font-weight: 700;
     letter-spacing: 0.1em;
     color: #64748b;
   }
-  .hud-head span:last-child { color: #10b981; }
-  .bar-row { display: flex; flex-direction: column; gap: 4px; }
+  .hud-head span:last-child { color: #38bdf8; }
+  .bar-row { display: flex; flex-direction: column; gap: 3.5px; }
   .bar-meta {
     display: flex;
     justify-content: space-between;
-    font-family: "SF Mono", Menlo, Consolas, monospace;
-    font-size: 10px;
+    font-family: "Cascadia Mono", "SF Mono", Consolas, monospace;
+    font-size: 9.5px;
     color: #cbd5e1;
   }
   .bar-track {
     display: grid;
     grid-template-columns: repeat(14, 1fr);
     gap: 2.5px;
-    height: 7px;
+    height: 6.5px;
   }
   .seg {
     border-radius: 2px;
@@ -360,12 +394,12 @@ function buildAnimatedHeroHTML() {
     justify-content: space-between;
     padding: 5px 8px;
     border-radius: 7px;
-    background: rgba(16, 185, 129, 0.12);
-    border: 1px solid rgba(16, 185, 129, 0.34);
-    font-family: "SF Mono", Menlo, Consolas, monospace;
+    background: linear-gradient(90deg, rgba(245, 158, 11, 0.18), rgba(236, 72, 153, 0.12));
+    border: 1px solid rgba(245, 158, 11, 0.42);
+    font-family: "Cascadia Mono", "SF Mono", Consolas, monospace;
     font-size: 8.5px;
     font-weight: 700;
-    color: #6ee7b7;
+    color: #fde68a;
   }
 </style>
 </head>
@@ -377,50 +411,64 @@ function buildAnimatedHeroHTML() {
     <div class="bot-line"></div>
 
     <div class="emblem">
-      <svg width="126" height="126" viewBox="0 0 126 126">
-        <circle cx="63" cy="63" r="54" fill="#0a0f1c" stroke="#1e293b" stroke-width="9"/>
-        <circle id="ring" cx="63" cy="63" r="54" fill="none" stroke="#10b981" stroke-width="9" stroke-linecap="round" stroke-dasharray="285 339.3" transform="rotate(-90 63 63)"/>
-        <circle id="orbit" cx="63" cy="63" r="40" fill="none" stroke="#06b6d4" stroke-opacity="0.4" stroke-width="1.5" stroke-dasharray="4 6"/>
+      <svg width="128" height="128" viewBox="0 0 128 128">
+        <defs>
+          <linearGradient id="ringGrad" x1="0" y1="0" x2="1" y2="1">
+            <stop offset="0%" stop-color="#10b981"/>
+            <stop offset="55%" stop-color="#22d3ee"/>
+            <stop offset="100%" stop-color="#ec4899"/>
+          </linearGradient>
+        </defs>
+        <circle cx="64" cy="64" r="54" fill="#090e1c" stroke="#1e293b" stroke-width="9"/>
+        <circle id="ring" cx="64" cy="64" r="54" fill="none" stroke="url(#ringGrad)" stroke-width="9" stroke-linecap="round" stroke-dasharray="285 339.3" transform="rotate(-90 64 64)"/>
+        <circle id="orbit" cx="64" cy="64" r="40" fill="none" stroke="#ec4899" stroke-opacity="0.45" stroke-width="1.5" stroke-dasharray="4 6"/>
       </svg>
       <div class="emblem-center">
         <div id="pctNum" class="emblem-num">84</div>
-        <div class="emblem-sub">LIVE %</div>
+        <div class="emblem-sub">LOCKED IN</div>
       </div>
     </div>
 
     <div class="copy">
-      <div class="eyebrow">
-        <span id="liveDot" class="live-dot"></span>
-        <span>MACOS MENU BAR · WINDOWS TRAY HUD</span>
+      <div class="eyebrow-row">
+        <span class="eyebrow">
+          <span id="liveDot" class="live-dot"></span>
+          <span>WINDOWS 11 ACRYLIC · MACOS MENU BAR</span>
+        </span>
+        <span class="vibe-chip">CTRL+K · MINI HUD</span>
       </div>
       <h1>AI ARSENAL</h1>
-      <div class="sub">Mission-control HUD for Antigravity, OpenAI Codex, Claude Code &amp; custom AI pools.</div>
+      <div class="sub">Mission-control HUD for Antigravity, Codex, Claude Code &amp; your AI Credit Vault.</div>
       <div class="pills">
         <span class="pill p-em"><i></i>ANTIGRAVITY</span>
-        <span class="pill p-cy"><i></i>OPENAI CODEX</span>
-        <span class="pill p-am"><i></i>CLAUDE CODE</span>
-        <span class="pill p-vi"><i></i>FROSTED GLASS</span>
+        <span class="pill p-cy"><i></i>CODEX · CLAUDE</span>
+        <span class="pill p-am"><i></i>FLOW · HIGGSFIELD</span>
+        <span class="pill p-pk"><i></i>API VAULT · CYBER</span>
       </div>
-      <div class="specs">RUST + TAURI V2 · FSEVENTS ZERO-POLL · BENTO HUD · RESET HORIZON · 5.7 MB MACOS APP</div>
+      <div class="specs">RUST + TAURI V2 · LIVE DEEPSEEK/OPENROUTER SYNC · 72H CREDIT ALERTS · 5 THEMES</div>
     </div>
 
     <div class="hud-card">
-      <div class="hud-head"><span>LIVE TELEMETRY</span><span>5.7 MB</span></div>
+      <div class="hud-head"><span>FLEET + VAULT HUD</span><span>LIVE</span></div>
       <div class="bar-row">
         <div class="bar-meta"><span>AGY · 5h</span><strong id="v1" style="color:#10b981">84%</strong></div>
         <div id="b1" class="bar-track"></div>
       </div>
       <div class="bar-row">
-        <div class="bar-meta"><span>CDX · Wk</span><strong id="v2" style="color:#06b6d4">55%</strong></div>
+        <div class="bar-meta"><span>Codex · Wk</span><strong id="v2" style="color:#06b6d4">55%</strong></div>
         <div id="b2" class="bar-track"></div>
       </div>
       <div class="bar-row">
-        <div class="bar-meta"><span>CLD · 5h</span><strong id="v3" style="color:#f59e0b">68%</strong></div>
+        <div class="bar-meta"><span>Google Flow</span><strong id="v3" style="color:#38bdf8">680 cr</strong></div>
         <div id="b3" class="bar-track"></div>
       </div>
+      <div class="bar-row">
+        <div class="bar-meta"><span>Higgsfield AI</span><strong id="v4" style="color:#f43f5e">420 cr</strong></div>
+        <div id="b4" class="bar-track"></div>
+      </div>
       <div id="adv" class="advisor-mini">
-        <span>OPTIMAL · AGY 84%</span>
-        <span>●</span>
+        <span>BURN FIRST · FLOW 11h</span>
+        <span>⚡</span>
       </div>
     </div>
   </div>
@@ -437,22 +485,23 @@ function buildAnimatedHeroHTML() {
       el.innerHTML = html;
     }
     window.setHeroFrame = (t) => {
-      // t in [0, 1)
       const angle = t * Math.PI * 2;
-      const scanX = -200 + t * 1380;
+      const scanX = -220 + t * 1420;
       document.getElementById("scan").style.transform = "translateX(" + scanX.toFixed(1) + "px)";
       const orbitDeg = (t * 360).toFixed(1);
-      document.getElementById("orbit").setAttribute("transform", "rotate(" + orbitDeg + " 63 63)");
+      document.getElementById("orbit").setAttribute("transform", "rotate(" + orbitDeg + " 64 64)");
       const pulse = 0.55 + 0.45 * Math.sin(angle * 2);
       document.getElementById("liveDot").style.boxShadow = "0 0 " + (6 + pulse * 10).toFixed(1) + "px #10b981";
 
       const p1 = Math.round(84 + Math.sin(angle) * 2);
       const p2 = Math.round(55 + Math.cos(angle) * 3);
-      const p3 = Math.round(68 + Math.sin(angle + 1.4) * 4);
+      const p3 = Math.round(68 + Math.sin(angle + 1.2) * 3);
+      const p4 = Math.round(70 + Math.cos(angle + 0.8) * 3);
       document.getElementById("pctNum").textContent = String(p1);
       document.getElementById("v1").textContent = p1 + "%";
       document.getElementById("v2").textContent = p2 + "%";
-      document.getElementById("v3").textContent = p3 + "%";
+      document.getElementById("v3").textContent = (p3 * 10) + " cr";
+      document.getElementById("v4").textContent = (p4 * 6) + " cr";
 
       const circ = 339.292;
       const dash = ((p1 / 100) * circ).toFixed(1);
@@ -460,7 +509,8 @@ function buildAnimatedHeroHTML() {
 
       renderBar("b1", Math.round((p1 / 100) * 14), "#10b981", angle);
       renderBar("b2", Math.round((p2 / 100) * 14), "#06b6d4", angle + 1);
-      renderBar("b3", Math.round((p3 / 100) * 14), "#f59e0b", angle + 2);
+      renderBar("b3", Math.round((p3 / 100) * 14), "#38bdf8", angle + 2);
+      renderBar("b4", Math.round((p4 / 100) * 14), "#f43f5e", angle + 3);
     };
     window.setHeroFrame(0);
   </script>
@@ -543,7 +593,6 @@ function encodeGif(framePattern, fps, outPath) {
 }
 
 async function run() {
-  // 1. Build latest frontend and serve dist/ directly on 127.0.0.1
   execFileSync(
     process.platform === "win32" ? "cmd.exe" : "npm",
     process.platform === "win32"
@@ -558,7 +607,7 @@ async function run() {
   let cdp = null;
 
   try {
-    const debugPort = 9335;
+    const debugPort = 9337;
     chrome = spawn(
       CHROME_PATH,
       [
@@ -596,17 +645,17 @@ async function run() {
 
     const navigate = async (url) => {
       await cdp.send("Page.navigate", { url });
-      await sleep(700);
+      await sleep(750);
     };
 
     // === A. ANIMATED HERO BANNER GIF + 2x STATIC HERO PNG ===
-    await setViewport(1000, 270, 2);
+    await setViewport(1000, 280, 2);
     await navigate(`${BASE_URL}/__hero__.html`);
-    await cdp.evalJS("window.setHeroFrame(0.32)");
+    await cdp.evalJS("window.setHeroFrame(0.30)");
     await sleep(40);
     await cdp.screenshot(path.join(OUT_DIR, "hero-banner.png"));
 
-    await setViewport(1000, 270, 1);
+    await setViewport(1000, 280, 1);
     const heroFrames = 36;
     for (let i = 0; i < heroFrames; i++) {
       await cdp.evalJS(`window.setHeroFrame(${(i / heroFrames).toFixed(4)})`);
@@ -623,7 +672,7 @@ async function run() {
     // === B. HIGH-RES 2x RETINA STATIC SCREENSHOTS ===
     await setViewport(440, 660, 2);
 
-    // 1. Live Quota Bento HUD + Tactical Advisor + Reset Horizon (Obsidian)
+    // 1. Live Quota Bento HUD + Fleet Vibe + Tactical Advisor + Reset Horizon + Vault Glance
     await navigate(`${BASE_URL}/?demo=1&tab=live&theme=obsidian`);
     await cdp.screenshot(path.join(OUT_DIR, "screen-live-quota.png"));
 
@@ -634,35 +683,44 @@ async function run() {
     await sleep(160);
     await cdp.screenshot(path.join(OUT_DIR, "screen-claude-activity.png"));
 
-    // 3. My Arsenal — Plasma Slidebar + Pool Summary + Hover Action Capsule
-    await navigate(`${BASE_URL}/?demo=1&tab=manual&theme=obsidian`);
+    // 3. AI Credit Vault — Google Flow, Higgsfield AI, Claude/OpenAI API Balances + Smart Chips + Brand Icons
+    await navigate(`${BASE_URL}/?demo=1&tab=manual&theme=cyber`);
     await cdp.hoverSelector(".manual-card:first-of-type");
     await sleep(220);
     await cdp.screenshot(path.join(OUT_DIR, "screen-manual-slidebar.png"));
 
-    // 4. Settings Studio — CLIs & Data tab showing live CLI diagnostics
+    // 4. Command Palette (Ctrl+K) floating over Cyber theme
+    await navigate(`${BASE_URL}/?demo=1&tab=live&theme=cyber`);
+    await cdp.clickSelector(".top-actions .chrome-btn:first-child");
+    await sleep(240);
+    await cdp.screenshot(path.join(OUT_DIR, "screen-command-palette.png"));
+
+    // 5. Settings Studio — CLIs & Data (Live CLI Detection + DeepSeek/OpenRouter Live API Sync)
     await navigate(`${BASE_URL}/?demo=1&tab=settings&theme=obsidian`);
-    await cdp.clickSelector(".settings-subnav .settings-subtab:nth-child(3)");
-    await sleep(220);
+    await cdp.clickSelector(".settings-subnav button.settings-subtab:nth-of-type(3)");
+    await sleep(260);
     await cdp.screenshot(path.join(OUT_DIR, "screen-settings-studio.png"));
 
-    // 5. 4-Theme Quartet (Obsidian · Midnight · Frosted Glass · Light)
+    // 6. 5-Theme Lineup (Obsidian · Cyber · Midnight · Frosted Glass · Light)
+    const tmpCyber = path.join(FRAMES_DIR, "q-cyber.png");
     const tmpMidnight = path.join(FRAMES_DIR, "q-midnight.png");
     const tmpGlass = path.join(FRAMES_DIR, "q-glass.png");
     const tmpLight = path.join(FRAMES_DIR, "q-light.png");
 
-    await navigate(`${BASE_URL}/?demo=1&tab=manual&theme=midnight`);
+    await navigate(`${BASE_URL}/?demo=1&tab=manual&theme=cyber`);
+    await cdp.screenshot(tmpCyber);
+
+    await navigate(`${BASE_URL}/?demo=1&tab=live&theme=midnight`);
     await cdp.screenshot(tmpMidnight);
 
     await navigate(`${BASE_URL}/?demo=1&tab=live&theme=glass`);
-    // Give Glass theme a subtle macOS wallpaper gradient behind html so translucency pops in static screenshot
     await cdp.evalJS(`(() => {
       document.documentElement.classList.add("is-macos");
       document.body.style.background =
         "radial-gradient(circle at 20% 20%, #0ea5e9 0%, #312e81 42%, #0f172a 100%)";
       document.body.style.padding = "10px";
     })()`);
-    await sleep(150);
+    await sleep(160);
     await cdp.screenshot(tmpGlass);
 
     await navigate(`${BASE_URL}/?demo=1&tab=live&theme=light`);
@@ -675,17 +733,20 @@ async function run() {
         "-i",
         path.join(OUT_DIR, "screen-live-quota.png"),
         "-i",
+        tmpCyber,
+        "-i",
         tmpMidnight,
         "-i",
         tmpGlass,
         "-i",
         tmpLight,
         "-filter_complex",
-        "[0:v]scale=330:-1,pad=346:512:8:8:color=#06090f[a];" +
-          "[1:v]scale=330:-1,pad=346:512:8:8:color=#06090f[b];" +
-          "[2:v]scale=330:-1,pad=346:512:8:8:color=#06090f[c];" +
-          "[3:v]scale=330:-1,pad=346:512:8:8:color=#06090f[d];" +
-          "[a][b][c][d]hstack=inputs=4,pad=iw+20:ih+20:10:10:color=#06090f",
+        "[0:v]scale=280:-1,pad=292:436:6:6:color=#05070e[a];" +
+          "[1:v]scale=280:-1,pad=292:436:6:6:color=#05070e[b];" +
+          "[2:v]scale=280:-1,pad=292:436:6:6:color=#05070e[c];" +
+          "[3:v]scale=280:-1,pad=292:436:6:6:color=#05070e[d];" +
+          "[4:v]scale=280:-1,pad=292:436:6:6:color=#05070e[e];" +
+          "[a][b][c][d][e]hstack=inputs=5,pad=iw+20:ih+20:10:10:color=#05070e",
         path.join(OUT_DIR, "screen-themes-trio.png"),
       ],
       { stdio: "ignore" },
@@ -711,32 +772,34 @@ async function run() {
       }
     };
 
-    // Scene 1: Zero-Scroll Bento HUD + Hover across Reset Horizon nodes
+    // Scene 1: Live Bento HUD + Reset Horizon hover + Vault Glance
     await navigate(`${BASE_URL}/?demo=1&tab=live&theme=obsidian`);
-    await snap(9);
+    await snap(8);
     const horizonCount = await cdp.evalJS(
       `document.querySelectorAll(".horizon-node").length`,
     );
     for (let i = 1; i <= Math.min(horizonCount || 0, 4); i++) {
       await cdp.hoverSelector(`.horizon-node:nth-of-type(${i})`);
-      await sleep(110);
+      await sleep(100);
       await snap(3);
     }
 
-    // Scene 2: Focus Claude Code & hover across 7-Day Activity bars live inspector
+    // Scene 2: Focus Claude Code & inspect 7-Day Activity bars
     await cdp.clickSelector(".pulse-strip .pulse-card:nth-child(3)");
     await sleep(220);
-    await snap(5);
-    for (const dayIdx of [2, 3, 5, 7]) {
-      await cdp.hoverSelector(`.activity-bars-grid .activity-bar-col:nth-child(${dayIdx})`);
+    await snap(4);
+    for (const dayIdx of [2, 5, 7]) {
+      await cdp.hoverSelector(
+        `.activity-bars-grid .activity-bar-col:nth-child(${dayIdx})`,
+      );
       await sleep(90);
       await snap(3);
     }
 
-    // Scene 3: Switch to My Arsenal -> hover capsule -> LIVE DRAG Plasma Slidebar!
-    await cdp.clickSelector(".nav-tabs .nav-tab:nth-child(2)");
-    await sleep(220);
-    await snap(6);
+    // Scene 3: Slide into AI Credit Vault -> Google Flow / Higgsfield AI -> LIVE Plasma Slidebar drag!
+    await cdp.clickSelector(".nav-tabs button.nav-tab:nth-of-type(2)");
+    await sleep(280);
+    await snap(7);
 
     const railBox = await cdp.evalJS(`(() => {
       const el = document.querySelector(".manual-card:first-of-type .sb-rail-wrap");
@@ -746,7 +809,7 @@ async function run() {
     })()`);
 
     if (railBox) {
-      const startX = railBox.left + railBox.width * 0.77;
+      const startX = railBox.left + railBox.width * 0.68;
       await cdp.send("Input.dispatchMouseEvent", {
         type: "mouseMoved",
         x: startX,
@@ -762,8 +825,8 @@ async function run() {
       await sleep(50);
       await snap(2);
 
-      // Sweep smoothly into crimson low-health warning (<20%)
-      for (const ratio of [0.68, 0.56, 0.44, 0.32, 0.22, 0.14]) {
+      // Sweep into crimson <20% warning
+      for (const ratio of [0.56, 0.42, 0.28, 0.14]) {
         const x = railBox.left + railBox.width * ratio;
         await cdp.send("Input.dispatchMouseEvent", {
           type: "mouseMoved",
@@ -776,8 +839,8 @@ async function run() {
       }
       await snap(4);
 
-      // Sweep smoothly back up to 86%
-      for (const ratio of [0.28, 0.46, 0.64, 0.78, 0.86]) {
+      // Sweep smoothly back up to 80%
+      for (const ratio of [0.34, 0.58, 0.80]) {
         const x = railBox.left + railBox.width * ratio;
         await cdp.send("Input.dispatchMouseEvent", {
           type: "mouseMoved",
@@ -791,45 +854,50 @@ async function run() {
 
       await cdp.send("Input.dispatchMouseEvent", {
         type: "mouseReleased",
-        x: railBox.left + railBox.width * 0.86,
+        x: railBox.left + railBox.width * 0.80,
         y: railBox.cy,
         button: "left",
         clickCount: 1,
       });
       await sleep(100);
-      await snap(5);
+      await snap(4);
     }
 
-    // Scene 4: Settings Studio — CLIs & Data -> Alerts & Sound Visualizer -> 4-Theme Morph
-    await cdp.clickSelector(".nav-tabs .nav-tab:nth-child(3)");
-    await sleep(200);
-    await snap(5);
-
-    await cdp.clickSelector(".settings-subnav .settings-subtab:nth-child(3)"); // CLIs & Data
-    await sleep(200);
+    // Scene 4: Open Command Palette (Ctrl+K) -> type "cyber" -> switch to Cyber neon theme!
+    await cdp.clickSelector(".top-actions .chrome-btn:first-child");
+    await sleep(220);
+    await snap(6);
+    await cdp.typeText("cyber");
+    await sleep(160);
+    await snap(6);
+    await cdp.clickSelector(".palette-item.is-active");
+    await sleep(260);
     await snap(8);
 
-    await cdp.clickSelector(".settings-subnav .settings-subtab:nth-child(2)"); // Alerts & Sound
-    await sleep(200);
-    await cdp.clickSelector(".notif-test-grid .secondary-btn:first-child"); // Trigger sound visualizer!
+    // Scene 5: Settings Studio -> Acoustic Visualizer -> Theme Skin Live Morph (Glass -> Light -> Obsidian)
+    await cdp.clickSelector(".nav-tabs button.nav-tab:nth-of-type(3)");
+    await sleep(260);
+    await snap(5);
+
+    await cdp.clickSelector(".settings-subnav button.settings-subtab:nth-of-type(2)"); // Alerts & Sound
+    await sleep(240);
+    await cdp.clickSelector(".notif-test-grid .secondary-btn:first-child");
     for (let i = 0; i < 6; i++) {
       await sleep(90);
       await snap(1);
     }
 
-    await cdp.clickSelector(".settings-subnav .settings-subtab:nth-child(1)"); // General -> Theme morph
-    await sleep(180);
-    await cdp.clickSelector(".segmented-pills .seg-pill:nth-child(2)"); // Midnight
-    await sleep(180);
+    await cdp.clickSelector(".settings-subnav button.settings-subtab:nth-of-type(1)"); // General -> Theme Skins
+    await sleep(240);
+    await snap(4);
+    await cdp.clickSelector(".theme-swatch-grid .theme-skin-btn:nth-of-type(3)"); // Glass
+    await sleep(200);
     await snap(6);
-    await cdp.clickSelector(".segmented-pills .seg-pill:nth-child(3)"); // Glass
-    await sleep(180);
+    await cdp.clickSelector(".theme-swatch-grid .theme-skin-btn:nth-of-type(5)"); // Light
+    await sleep(200);
     await snap(6);
-    await cdp.clickSelector(".segmented-pills .seg-pill:nth-child(4)"); // Light
-    await sleep(180);
-    await snap(7);
-    await cdp.clickSelector(".segmented-pills .seg-pill:nth-child(1)"); // Obsidian
-    await sleep(180);
+    await cdp.clickSelector(".theme-swatch-grid .theme-skin-btn:nth-of-type(1)"); // Obsidian
+    await sleep(200);
     await snap(4);
 
     const gifPath = path.join(OUT_DIR, "ai-arsenal-motion.gif");
@@ -849,9 +917,17 @@ async function run() {
     try {
       server.close();
     } catch {}
-    fs.rmSync(FRAMES_DIR, { recursive: true, force: true });
-    fs.rmSync(HERO_FRAMES_DIR, { recursive: true, force: true });
-    fs.rmSync(USER_DATA_DIR, { recursive: true, force: true });
+    await sleep(300);
+    for (const dir of [FRAMES_DIR, HERO_FRAMES_DIR, USER_DATA_DIR]) {
+      try {
+        fs.rmSync(dir, {
+          recursive: true,
+          force: true,
+          maxRetries: 4,
+          retryDelay: 200,
+        });
+      } catch {}
+    }
   }
 }
 

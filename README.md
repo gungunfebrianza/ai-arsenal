@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="docs/assets/hero-banner.gif" alt="AI Arsenal — Animated Native macOS Menu Bar & Windows System Tray HUD" width="100%" />
+<img src="docs/assets/hero-banner.gif" alt="AI Arsenal — Animated Native Windows System Tray & macOS Menu Bar Mission-Control HUD" width="100%" />
 
 <br />
 
@@ -9,15 +9,16 @@
 ![Tauri v2](https://img.shields.io/badge/Tauri-v2-24C8DB?style=flat-square&logo=tauri&logoColor=white)
 ![Rust](https://img.shields.io/badge/Rust-Native%20Core-F74C00?style=flat-square&logo=rust&logoColor=white)
 ![React 19](https://img.shields.io/badge/React-19%20%2B%20TS-61DAFB?style=flat-square&logo=react&logoColor=black)
+![Windows 11](https://img.shields.io/badge/Windows-11%20Acrylic%20%2F%20Win10-0078D6?style=flat-square&logo=windows&logoColor=white)
 ![macOS](https://img.shields.io/badge/macOS-12%2B%20Apple%20Silicon%20%2F%20Intel-000000?style=flat-square&logo=apple&logoColor=white)
-![Windows 11](https://img.shields.io/badge/Windows-10%20%2F%2011-0078D6?style=flat-square&logo=windows&logoColor=white)
-![macOS App](https://img.shields.io/badge/macOS%20App-5.7%20MB-10B981?style=flat-square)
-![Tests](https://img.shields.io/badge/Tests-34%20Passing-10B981?style=flat-square)
+![Themes](https://img.shields.io/badge/Themes-5%20Skins%20%2B%20Cyber-EC4899?style=flat-square)
+![Tests](https://img.shields.io/badge/Tests-39%20Passing-10B981?style=flat-square)
 ![Audit](https://img.shields.io/badge/npm%20audit-0%20vulnerabilities-10B981?style=flat-square)
 
-**A razor-sharp, native macOS menu bar & Windows system tray mission-control HUD for live AI quotas — Antigravity, OpenAI Codex, Claude Code, and every custom AI credit pool in your stack.**
+**Never let unused AI credits expire or hit a wall mid-flow again.**
+A razor-sharp native Windows system tray & macOS menu bar cockpit for **Antigravity**, **OpenAI Codex**, **Claude Code**, **live DeepSeek / OpenRouter API balances**, and your **AI Credit Vault** (**Google Flow**, **Higgsfield AI**, **Claude / OpenAI / Gemini API balances**, **Cursor**, **Midjourney**).
 
-[Motion Preview](#-live-motion-preview) · [4 Themes](#-four-crafted-themes) · [UI Gallery](#-feature-gallery) · [Capabilities](#-key-features) · [Engineering](#-performance--data-integrity) · [Quick Start](#-quick-start)
+[Live Motion](#-live-motion-preview) · [5 Theme Skins](#-five-crafted-themes) · [Feature Gallery](#-feature-gallery) · [AI Credit Vault](#-ai-credit-vault--expiry-reminders) · [Shortcuts](#-controls--shortcuts) · [Quick Start](#-quick-start)
 
 </div>
 
@@ -28,31 +29,33 @@
 <table>
   <tr>
     <td align="center" width="440">
-      <img src="docs/assets/ai-arsenal-motion.gif" alt="AI Arsenal live motion preview: Bento HUD, Reset Horizon hover, Claude 7-Day Activity inspector, Plasma Slidebar crimson warning drag, Settings Studio CLI diagnostics, acoustic visualizer, and 4-theme morph" width="420" />
+      <img src="docs/assets/ai-arsenal-motion.gif" alt="AI Arsenal live motion preview: Bento HUD, Reset Horizon hover, Claude 7-Day Activity inspector, Google Flow Plasma Slidebar drag, Ctrl+K Command Palette to Cyber neon theme morph, acoustic sound studio, and live theme skin switching" width="420" />
     </td>
     <td valign="middle">
-      <h3>Real Interactive Capture — Every Pixel Live</h3>
-      <p><strong>1. Zero-Scroll Bento HUD &amp; Reset Horizon</strong><br />
-      Glance at Antigravity, Codex, and Claude together, then glide across the logarithmic <code>Now → 5h → 24h → 7d</code> Reset Horizon dots for exact local reset clocks.</p>
-      <p><strong>2. Claude Code 7-Day Activity Inspector</strong><br />
-      Focus Claude via Arsenal Pulse (or press <code>3</code>), inspect daily token &amp; turn peaks on hover, and spot crimson early-depletion forecasts instantly.</p>
-      <p><strong>3. 24-Cell Plasma Slidebar</strong><br />
-      Scrub custom pools smoothly with magnetic 25% ticks, a floating real-time delta pill, hover-revealed glass action capsules, and pulsing crimson <code>&lt;20%</code> alerts.</p>
-      <p><strong>4. Settings Studio &amp; 4-Theme Morph</strong><br />
-      Inspect live detected CLI paths (<code>~/.local/bin/agy</code>, <code>codex</code>, <code>~/.claude</code>), preview tones with the 7-bar acoustic visualizer, and switch instantly between <strong>Obsidian</strong>, <strong>Midnight</strong>, <strong>Frosted Glass</strong>, and <strong>Light</strong>.</p>
+      <h3>Real Interactive Capture — Zero Mockups, Every Pixel Live</h3>
+      <p><strong>1. Live Bento HUD, Fleet Vibe &amp; Unified Reset Horizon</strong><br />
+      See Antigravity, Codex, and Claude at a 0.5-second glance with a live <strong>Fleet Readiness Spectrum</strong>, dynamic status badge (<code>LOCKED IN</code> / <code>COOKING</code> / <code>USE CREDITS</code> / <code>LOW FUEL</code>), and a unified logarithmic <code>Now → 5h → 24h → 7d</code> timeline plotting both coding agents and expiring Vault credits.</p>
+      <p><strong>2. Claude Code 7-Day Activity &amp; Sparkline Scrubbing</strong><br />
+      Focus Claude with <code>3</code>, hover daily spark-bars for token/turn peaks, scrub any sparkline for exact historical &amp; forecasted %, and spot crimson early-depletion alerts instantly.</p>
+      <p><strong>3. AI Credit Vault — 24-Cell Plasma Slidebar</strong><br />
+      Track <strong>Google Flow</strong>, <strong>Higgsfield AI</strong>, <strong>Claude / OpenAI / DeepSeek / Gemini API</strong> balances with custom SVG brand marks, unit-smart chips (<code>-100</code> / <code>-25</code> / <code>-cr</code> / <code>-$</code>), 72h expiry countdowns, and pulsing crimson <code>&lt;20%</code> alerts.</p>
+      <p><strong>4. <code>Ctrl+K</code> Command Palette &amp; Live Cyber Morph</strong><br />
+      Hit <code>Ctrl+K</code> anywhere to jump straight to any provider or Vault tool, toggle <strong>Mini HUD</strong> (<code>Ctrl+M</code>), copy a fleet status snapshot, or live-preview all <strong>5 themes</strong> (including electric neon <strong>Cyber</strong>).</p>
     </td>
   </tr>
 </table>
 
 ---
 
-## 🎨 Four Crafted Themes
+## 🎨 Five Crafted Themes
 
-### Obsidian · Midnight · Frosted Glass · Light *(+ System Auto)*
+### Obsidian · Cyber Neon · Midnight · Frosted Glass *(+ Win11 DWM Acrylic)* · Light *(+ System Auto)*
 
 <div align="center">
-  <img src="docs/assets/screen-themes-trio.png" alt="AI Arsenal themes: Obsidian, Midnight, Frosted Glass, and Light" width="100%" />
+  <img src="docs/assets/screen-themes-trio.png" alt="AI Arsenal 5-theme lineup: Obsidian, Cyber Neon, Midnight, Frosted Glass, and Light" width="100%" />
 </div>
+
+> Hover over any theme skin in **Settings** or **`Ctrl+K`** for an instant live preview before committing. On **Windows 11**, DWM rounded corners, theme-matched hairline borders, and optional native **Acrylic translucency** sync automatically in real time.
 
 ---
 
@@ -61,79 +64,92 @@
 <table>
   <tr>
     <td align="center" width="50%">
-      <img src="docs/assets/screen-live-quota.png" alt="Bento HUD, Tactical Agent Advisor, and Reset Horizon" width="100%" />
+      <img src="docs/assets/screen-live-quota.png" alt="Bento HUD, Fleet Vibe, Tactical Advisor, Reset Horizon, and Vault Mini-Glance" width="100%" />
       <br />
-      <strong>Bento HUD · Tactical Advisor · Reset Horizon</strong>
+      <strong>Live Bento HUD · Reset Horizon · Vault Glance</strong>
       <br />
-      <sub>3-provider radial Pulse strip, live optimal-routing pill, logarithmic reset timeline, paired 5h/weekly Bento cards &amp; predictive sparklines.</sub>
+      <sub>Animated sliding tab glider, Fleet Readiness Spectrum bar, radial Pulse gauges, Tactical Advisor pill, unified Reset Horizon, and 1-click AI Credit Vault summary.</sub>
     </td>
     <td align="center" width="50%">
-      <img src="docs/assets/screen-claude-activity.png" alt="Claude Code 7-Day Activity Inspector & Early-Depletion Forecast" width="100%" />
+      <img src="docs/assets/screen-manual-slidebar.png" alt="AI Credit Vault in Cyber Theme with Google Flow, Higgsfield AI, and Claude API" width="100%" />
       <br />
-      <strong>Claude Code + 7-Day Inspector &amp; Depletion Forecast</strong>
+      <strong>AI Credit Vault (Cyber Skin) — Flow, Higgsfield &amp; API $</strong>
       <br />
-      <sub>Deduplicated 5h/7d token telemetry, interactive daily spark-bars, context window %, and crimson dashed trajectory when burn rate outpaces reset.</sub>
+      <sub>Bespoke AI brand icons, Vault Bento totals (<code>$ API cash</code> · <code>cr</code> · <code>spent/mo</code> · <code>expiring</code>), unit-smart chips, 1-click <code>↗</code> billing deep-link &amp; auto-renew prompts.</sub>
     </td>
   </tr>
   <tr>
     <td align="center" width="50%">
-      <img src="docs/assets/screen-manual-slidebar.png" alt="My Arsenal Plasma Slidebar with Pool Summary & Hover Action Capsule" width="100%" />
+      <img src="docs/assets/screen-command-palette.png" alt="Ctrl+K Command Palette floating over Cyber theme" width="100%" />
       <br />
-      <strong>My Arsenal — 24-Cell Plasma Slidebar</strong>
+      <strong><code>Ctrl+K</code> Command Palette &amp; Mini HUD</strong>
       <br />
-      <sub>Prepaid USD &amp; low-balance summary strip, grip-handle drag-and-drop reorder, hover glass action capsules, tinted status pills &amp; crimson &lt;20% pulse.</sub>
+      <sub>Fuzzy-search any live provider, Vault card, theme skin (with live hover preview), Mini HUD mode (<code>Ctrl+M</code>), or one-click Fleet Status clipboard report.</sub>
     </td>
     <td align="center" width="50%">
-      <img src="docs/assets/screen-settings-studio.png" alt="Segmented Settings Studio & Live CLI Diagnostics" width="100%" />
+      <img src="docs/assets/screen-settings-studio.png" alt="Settings Studio with Live CLI Diagnostics and Live API Balance Sync" width="100%" />
       <br />
-      <strong>Settings Studio &amp; Live CLI Diagnostics</strong>
+      <strong>Settings Studio · CLI Diagnostics · Live API Sync</strong>
       <br />
-      <sub>3 zero-scroll sub-tabs, auto-detected CLI paths (<code>agy</code>, <code>codex</code>, <code>~/.claude</code>) with 1-click Re-scan, Claude statusline bridge &amp; JSON backups.</sub>
+      <sub>Auto-detected Windows &amp; macOS CLIs (<code>agy</code>, <code>codex</code>, <code>~/.claude</code>), optional live <strong>DeepSeek</strong> &amp; <strong>OpenRouter</strong> balance API keys, Claude statusline bridge &amp; redacted JSON backups.</sub>
     </td>
   </tr>
 </table>
 
+<details>
+  <summary><strong>View Claude Code 7-Day Activity Inspector &amp; Depletion Forecast (2× Retina)</strong></summary>
+  <br />
+  <div align="center">
+    <img src="docs/assets/screen-claude-activity.png" alt="Claude Code 7-Day Activity Inspector & Early-Depletion Forecast" width="440" />
+  </div>
+</details>
+
 ---
 
-## ✨ Key Features
+## ✨ What Makes AI Arsenal Hit Different
 
-### 1. Live Multi-Provider Telemetry & Mission Control (Official Interfaces Only)
+### 1. Live Multi-Provider Telemetry (Official Interfaces Only)
 
 | Provider | Data Source | What It Tracks | Refresh Strategy |
 | :--- | :--- | :--- | :--- |
-| **Google Antigravity** | Official `agy usage --json` CLI (auto-discovered on macOS & Windows) | **Gemini Models** (5h & weekly) + **Partner Models via Antigravity** (5h & weekly), reset countdowns, burn rate & predictive sparklines | Concurrent background poll (30s–10m) |
-| **OpenAI Codex** | Persistent official `codex app-server --stdio` JSON-RPC (`account/rateLimits/read`) | ChatGPT plan tier, **5-hour** & **weekly** remaining %, reset countdowns, credits, access & stderr diagnostics | Persistent background stdout/stderr reader (`<50ms` reads, clean `Drop` shutdown) |
-| **Claude Code** | Incremental `~/.claude/projects/**/*.jsonl` scanner (`d_type` pre-filtered) + PID-safe `statusline-toolkit` plugin | Deduplicated **5h & 7d** tokens/turns, interactive **7-Day Activity Bars**, active model, context %, session cost & exact **Anthropic 5h/7d %** quota | Incremental byte-offset cache + zero-polling native **FSEvents / OS file watcher** (`<200ms`) |
+| **Google Antigravity** | Official `agy usage --json` CLI (auto-discovered on Windows & macOS) | **Gemini Models** (`5h` & `weekly`) + **Partner Models** (`5h` & `weekly`), reset timers, burn rate & interactive sparklines | Concurrent background poll (30s–10m) |
+| **OpenAI Codex** | Persistent official `codex app-server --stdio` JSON-RPC (`account/rateLimits/read`) | ChatGPT plan tier, **5-hour** & **weekly** remaining %, reset countdowns, credits & stderr diagnostics | Persistent background reader (`<50ms` reads, clean shutdown) |
+| **Claude Code** | Incremental `~/.claude/projects/**/*.jsonl` scanner + PID-safe `statusline-toolkit` plugin | Deduplicated **5h & 7d** tokens/turns, **7-Day Activity Bars**, active model, context %, session cost & exact **Anthropic 5h/7d %** | Incremental byte-offset cache + native **FSEvents / ReadDirectoryChangesW** watcher (`<200ms`) |
+| **DeepSeek API** *(Optional)* | Official `GET https://api.deepseek.com/user/balance` (local API key) | Live USD/CNY balance, topped-up vs. granted credits & availability status | Concurrent `tokio::join!` poll alongside live CLIs |
+| **OpenRouter** *(Optional)* | Official `GET https://openrouter.ai/api/v1/credits` (local API key) | Exact remaining USD credits, total spend & remaining bar | Concurrent `tokio::join!` poll alongside live CLIs |
 
-- **Zero-Scroll Bento / Detailed HUD Toggle**: Pair `5h` and `Weekly` buckets side-by-side in Bento mode or expand to full 20-segment Detailed cards with one click.
-- **Tactical Agent Advisor**: Live routing pill highlighting unused expiring weekly quota (**`BURN FIRST`**), hot burn rates (**`SWITCH TO`**), or strongest healthy reserve (**`OPTIMAL`**).
-- **Reset Horizon Timeline**: Logarithmic `Now → 5h → 24h → 7d` visual radar with pulsing amber urgency dots and instant local-time hover readouts.
-- **Predictive Sparklines**: Auto-scaled trend lines with dashed forward trajectory projections and **`DEPLETES EARLY`** warnings when current burn pace will hit `0%` before reset.
+- **Zero-Scroll Bento / Detailed HUD + Compact Mini HUD (`Ctrl+M`)**: Flip between paired Bento cards, full 20-segment Detailed cards, or a sleek **`440×196` Mini HUD** cockpit strip pinned in the corner of your screen.
+- **Tactical Agent Advisor**: Live routing bar that surfaces expiring Vault/weekly credits (**`BURN FIRST`**), hot burn rates (**`SWITCH TO`**), or strongest healthy reserve (**`OPTIMAL`**).
+- **Interactive Sparklines**: Hover directly across any sparkline to scrub exact historical `%` and dashed depletion forecasts.
+- **1-Click Fleet Status Snapshot (`Ctrl+Shift+C`)**: Copies a crisp formatted summary of every live agent and Vault pool to your clipboard.
 
-### 2. Unique 24-Cell Plasma Slidebar (`My Arsenal`)
-Track **Cursor Pro**, **OpenRouter Credits**, **Midjourney GPU Minutes**, **DeepSeek API**, **Perplexity**, or any custom AI pool (`%`, `Credits`, `USD ($)`, or `Requests`):
-- **Tactile Energy Rail**: 24 illuminated LED cells with magnetic 25% milestone snaps (hold `Shift` for free precision) and `180ms` debounced MacBook trackpad commits.
-- **Floating Telemetry Pill**: Tracks the thumb while dragging with live value + real-time delta (`-120 req`, `+$4.50`), edge-clamped so it never clips.
-- **Adaptive Health Glow**: Preserves your service's brand accent normally, then switches to a pulsing crimson warning glow below `20%`.
-- **Clean Card Ergonomics**: Live prepaid USD + low-balance pool summary strip, grip-handle drag-and-drop reordering, hover-revealed glass action capsules (`↺ ✎ 🗑`), quick `-10% / - / + / +10%` chips, click-to-type exact value, and instant **Refill/Reset** shimmer.
+### 2. AI Credit Vault & Expiry Reminders
+Track every paid AI subscription, video credit pack, and prepaid API wallet in one glowing vault — with **10 bespoke SVG brand icons** built in:
+- **Video & Gen Credits**: **Google Flow** (Veo credits), **Higgsfield AI** (Cinema credits), **Midjourney** — armed with **72h (3-day) / 48h / 24h / 12h / hourly** desktop + sound reset reminders so unused monthly credits never go to waste.
+- **Prepaid API Balances (`$`)**: **Claude API**, **OpenAI API**, **DeepSeek API**, **Gemini API**, **OpenRouter** — with low-balance alerts, monthly spend tracking (`$XX.XX/mo`), and optional **weekly stale check-in nudges** (persisted across restarts).
+- **Coding Tools**: **Cursor Pro**, **Perplexity Pro**, or any custom pool (`cr`, `$`, `req`, `%`).
+- **Built for Speed**:
+  - **Unit-Smart Chips + Log Spend**: Exact `-100` / `-25` / `-cr` or `-$5` / `-$1` / `-$` chips — no awkward percentage math.
+  - **1-Click Billing Deep-Links (`↗`)**: Every preset ships with its official billing/credits URL (launched safely via Win32 `ShellExecuteW` on Windows / `open` on macOS).
+  - **Smart Auto-Renew Prompt**: When a monthly cycle ends, an inline banner offers 1-click **"Renew +1 mo"** refill & rollover.
+  - **5.5-Second Undo Delete**: Accidentally delete a card? Hit **Undo** to restore it back into its exact original slot.
 
-### 3. Native macOS Menu Bar & Windows System Tray Craft
-- **5 Built-In Themes**: **Obsidian**, **Midnight**, **Frosted Glass** (macOS translucency + specular rim), **Light**, and **System**.
-- **Dynamic 64×64 High-DPI Tray / Menu Bar Icon**: Pure Rust anti-aliased RGBA radial ring with bold `5×7` percentage digits — emerald (`≥50%`), amber (`20–49%`), crimson (`<20%`), memoized to skip redundant redraws.
-- **Native Rounded Flyout & Mixed-DPI Multi-Monitor**: Dock-hidden `ActivationPolicy::Accessory` popover visible across all macOS Spaces (Retina 2× + 1× display aware, native `⌘C/⌘V/⌘X/⌘A/⌘Z` Edit menu routing), and hardware-accelerated Windows 11 `DWMWCP_ROUND` corners on Windows.
-- **Audio & Reset Reminders**: Zero-dependency synthesized `Chime` / `Ping` / `Radar` PCM16 audio + OS system sounds (`afplay -v` on macOS, `winmm` on Windows) with a 7-bar acoustic visualizer, low-quota alerts, and 24h / 12h / hourly unused-quota reset reminders.
+### 3. Native Windows 11 & macOS Craft
+- **Windows 11 Native Chrome**: Hardware-accelerated `DWMWCP_ROUND` corners, live `DWMWA_USE_IMMERSIVE_DARK_MODE` + theme-matched `DWMWA_BORDER_COLOR`, optional native **DWM Acrylic translucency** (`DWMSBT_TRANSIENTWINDOW`), `CREATE_NO_WINDOW` background CLI polling, `.cmd`/`.bat` npm shim support, and automatic **Start with Windows** (`--minimized` in tray).
+- **macOS Native Menu Bar**: Dock-hidden `ActivationPolicy::Accessory` popover visible across all Spaces, mixed-DPI Retina positioning, and native `⌘C/⌘V/⌘X/⌘A/⌘Z` Edit menu routing.
+- **Dynamic 64×64 High-DPI Tray Icon**: Pure Rust anti-aliased RGBA radial ring with bold `5×7` percentage digits + glowing amber badge when any agent or Vault tool is expiring soon.
+- **Synthesized Audio Studio**: Zero-dependency PCM16 `Chime` / `Ping` / `Radar` + OS system tones (`winmm` on Windows, `afplay` on macOS) with a 7-bar acoustic visualizer.
 
 ---
 
-## 🛡 Performance & Data Integrity
+## 🛡 Performance, Security & Data Integrity
 
-| Engineering Layer | How AI Arsenal Stays Fast & Bulletproof |
+| Engineering Layer | How AI Arsenal Stays Fast, Safe & Bulletproof |
 | :--- | :--- |
-| **Zero Idle Wakeups** | Native macOS **FSEvents** / Windows `ReadDirectoryChangesW` watcher replaces 1s polling; `arsenal://visibility` pauses the WKWebView clock deterministically when hidden (`0` ticks on `--minimized` login launch) |
-| **Leaf-Node Render Isolation** | `useSyncExternalStore` with 1s `CountdownText` leaves + 60s `useMinuteClockMs` for cards/timelines + memoized tray PNG rendering |
-| **Crash-Safe APFS / NTFS Storage** | Unique temp staging + `sync_all()` before atomic rename, rolling atomic `.bak` snapshots, corrupt-file quarantine (`*.corrupt.<ts>.json`) with auto-recovery |
-| **Race-Free Concurrency** | Async `write_lock` serialization off-lock via `spawn_blocking`, commit-after-save ordering, rollback-safe backup imports, monotonic payload `revision` & `AtomicU64` history sequence guards |
-| **Featherweight Native Bundle** | ThinLTO + `codegen-units = 1` + symbol stripping → **`5.7 MB` Apple Silicon `.app`** |
+| **Zero Idle Wakeups** | Native **ReadDirectoryChangesW** / **FSEvents** watcher; CSS animations pause via `.is-window-hidden` and clock ticks drop to `0` while hidden in the tray |
+| **60× Lighter Bento Renders** | `useSyncExternalStore` quantizes compact Bento countdowns & timelines to 60s, while memoized `ManualServiceCard` isolates 60fps slider drags to a single card |
+| **Security Hardened** | Direct Win32 `ShellExecuteW` URL launching (zero `cmd.exe` injection risk); backup exports automatically redact local DeepSeek/OpenRouter API keys while imports preserve them |
+| **Crash-Safe Storage** | Unique temp staging + `sync_all()` + atomic rename with Defender lock retries, rolling `.bak` snapshots, corrupt-file quarantine, and persisted reminder/check-in state |
 
 ---
 
@@ -141,29 +157,31 @@ Track **Cursor Pro**, **OpenRouter Credits**, **Midjourney GPU Minutes**, **Deep
 
 ```mermaid
 flowchart LR
-    subgraph Sources["Official Local Sources"]
+    subgraph Sources["Live Telemetry & Local APIs"]
         AGY["agy usage --json<br/>(Antigravity CLI)"]
         CDX["codex app-server --stdio<br/>(Persistent JSON-RPC)"]
-        CLD["~/.claude/projects/*.jsonl<br/>+ PID-Safe Statusline Bridge"]
+        CLD["~/.claude/projects/*.jsonl<br/>+ Statusline Bridge"]
+        API["DeepSeek &amp; OpenRouter<br/>Live Balance REST APIs"]
     end
 
     subgraph Rust["Rust Native Core (src-tauri)"]
-        PROV["UsageProvider Trait<br/>(Cached CLI Discovery + Poller)"]
-        WATCH["Native FSEvents Watcher<br/>+ Wake-from-Sleep Sync"]
-        STORE["Crash-Safe Atomic Storage<br/>(sync_all + .bak Recovery + Burn Rate)"]
-        TRAY["Memoized 64×64 RGBA Tray<br/>+ Accessory Menu Bar / Win11 DWM"]
-        ALERT["Threshold &amp; Reset Reminders<br/>+ PCM16 Audio (afplay / winmm)"]
+        PROV["UsageProvider + Concurrent Poller<br/>(Windows/macOS CLI Auto-Discovery)"]
+        WATCH["OS File Watcher<br/>(ReadDirectoryChangesW / FSEvents)"]
+        STORE["Crash-Safe Atomic Storage<br/>(.bak Recovery + Check-In State)"]
+        TRAY["64×64 RGBA Radial Tray<br/>+ Win11 DWM Acrylic / macOS Bar"]
+        ALERT["72h/24h/12h/1h Reminders<br/>+ Stale Nudges + PCM16 Audio"]
     end
 
     subgraph UI["React 19 + TypeScript Flyout"]
-        PULSE["Arsenal Pulse, Tactical Advisor<br/>&amp; Reset Horizon Radar"]
-        BENTO["Bento / Detailed Quota Cards<br/>&amp; Predictive Sparklines"]
-        SLIDE["My Arsenal Plasma Slidebar<br/>&amp; Segmented Settings Studio"]
+        HUD["Bento / Mini HUD · Fleet Vibe<br/>Tactical Advisor · Reset Horizon"]
+        VAULT["AI Credit Vault (Flow, Higgsfield, API $)<br/>Plasma Slidebar · Brand Icons"]
+        CMD["Ctrl+K Command Palette<br/>5 Themes · Settings Studio"]
     end
 
     AGY --> PROV
     CDX --> PROV
     CLD --> PROV
+    API --> PROV
     CLD --> WATCH
     WATCH --> PROV
     PROV --> STORE
@@ -180,26 +198,29 @@ flowchart LR
 | Action | Shortcut / Interaction |
 | :--- | :--- |
 | Toggle AI Arsenal from anywhere | `Ctrl + Shift + A` (`⌃⇧A` on macOS, customizable in Settings) |
-| Switch tabs (`Live Quota` / `My Arsenal` / `Settings`) | `⌘1` / `⌘2` / `⌘3` or `⌘,` (`Ctrl+1/2/3` on Windows) |
-| Refresh now / Pin flyout open | `⌘R` / `⌘P` (`Ctrl+R` / `Ctrl+P` on Windows) |
-| Focus Antigravity / Codex / Claude / All | `1` / `2` / `3` / `0` on Live Quota (or click Pulse ring) |
-| Close drawer or hide to menu bar / tray | `Esc` |
+| Open **`Ctrl+K` Command Palette** | `Ctrl + K` (`⌘K` on macOS) |
+| Toggle **Compact Mini HUD** | `Ctrl + M` (`⌘M` on macOS) |
+| Copy **Fleet Status Snapshot** | `Ctrl + Shift + C` (`⌘⇧C` on macOS) or click `Copy` in footer |
+| Switch tabs (`Live Quota` / `My Arsenal` / `Settings`) | `Ctrl+1` / `Ctrl+2` / `Ctrl+3` (`⌘1` / `⌘2` / `⌘,` on macOS) |
+| Refresh now / Pin flyout open | `Ctrl + R` / `Ctrl + P` (`⌘R` / `⌘P` on macOS) |
+| Focus Live Provider `1–5` / Show All | `1`–`5` / `0` on Live Quota (or click any Pulse ring) |
+| Close drawer, palette, or hide to tray | `Esc` |
 | Free-precision slidebar drag (bypass 25% snaps) | Hold `Shift` while dragging |
-| Fine-tune slidebar via trackpad / scroll wheel | Click/focus rail (or hold `Shift`/`Alt`) + scroll |
-| Keyboard scrub on slidebar | `←` / `→` (`Shift` for 5×), `Home` (0%), `End` (100%) |
-| Type exact numeric value | Click the numeric readout under any slidebar |
+| Fine-tune slidebar via scroll wheel / keys | Focus rail (or hold `Shift`/`Alt`) + scroll · `←`/`→` · `Home`/`End` |
+| Type exact balance or quick-deduct spend | Click numeric readout to edit · click `-$` / `-cr` to log spend |
 
 ---
 
 ## 🚀 Quick Start
 
 ### Prerequisites
-- **macOS 12+** (Apple Silicon or Intel, Xcode Command Line Tools) **or** **Windows 10 / 11** (WebView2 runtime)
+- **Windows 10 / 11** (WebView2 runtime) **or** **macOS 12+** (Apple Silicon or Intel)
 - **Node.js 20+** and **Rust / Cargo**
-- Optional live providers (AI Arsenal works with any subset you have installed):
+- Optional live providers (works with any subset you use):
   - **Antigravity CLI**: `agy login` (verify with `agy usage --json`)
   - **OpenAI Codex CLI**: `codex login`
-  - **Claude Code**: Run Claude Code locally; optionally enable the 1-click non-invasive `statusline-toolkit` plugin in **Settings → CLIs & Data**
+  - **Claude Code**: Run Claude Code locally; optionally enable the 1-click statusline bridge in **Settings → CLIs & Data**
+  - **DeepSeek / OpenRouter Live Balance**: Paste an optional read-only API key in **Settings → CLIs & Data**
 
 ### Run & Build
 
@@ -212,52 +233,30 @@ npm install
 # 2. Run in hot-reload development mode
 npm run tauri:dev
 
-# 3a. Build native macOS .app bundle (~5.7 MB, Apple Silicon / Intel)
+# 3a. Build standalone Windows release executable
+npx tauri build --no-bundle
+.\src-tauri\target\release\ai-arsenal.exe
+
+# 3b. Build native macOS .app bundle
 npx tauri build --bundles app
 open "src-tauri/target/release/bundle/macos/AI Arsenal.app"
-
-# Optional: install to /Applications on macOS
-cp -R "src-tauri/target/release/bundle/macos/AI Arsenal.app" /Applications/
-
-# 3b. Build standalone Windows executable
-npx tauri build --no-bundle
-./src-tauri/target/release/ai-arsenal.exe &
 ```
 
-### Testing
+### Testing & Regenerating Showcase Assets
 
 ```bash
-# Frontend unit tests (Vitest)
+# Frontend unit tests (Vitest — 6 tests)
 npm test
 
-# Offline Rust unit tests (CI-safe, 0.03s)
+# Rust unit tests (CI-safe — 33 tests)
 cd src-tauri && cargo test --lib
 
 # Live provider integration tests (requires local agy/codex/claude)
 cd src-tauri && cargo test --lib -- --ignored
+
+# Re-render animated GIFs & 2x Retina screenshots from live built app
+node scripts/capture-showcase.mjs
 ```
-
----
-
-## 🔌 Add Your Own Live Provider
-
-AI Arsenal is built around a clean async `UsageProvider` trait in [`src-tauri/src/providers/mod.rs`](src-tauri/src/providers/mod.rs):
-
-```rust
-pub trait UsageProvider: Send + Sync {
-    fn id(&self) -> &'static str;
-
-    fn fetch<'a>(
-        &'a self,
-        settings: &'a AppSettings,
-    ) -> Pin<Box<dyn Future<Output = ProviderSnapshot> + Send + 'a>>;
-}
-```
-
-To add a new live AI monitor:
-1. Create `src-tauri/src/providers/<your_provider>.rs` implementing `UsageProvider`.
-2. Register `Box::new(your_provider::YourProvider)` inside `build_live_providers()` in `src-tauri/src/providers/mod.rs`.
-3. It automatically gets concurrent polling, Arsenal Pulse ring integration, Tactical Advisor routing, Reset Horizon timeline nodes, predictive burn-rate sparklines, low-quota alerts, and menu bar summaries!
 
 ---
 
@@ -266,39 +265,39 @@ To add a new live AI monitor:
 ```text
 ai-arsenal/
 ├── .github/workflows/ci.yml        # Automated Windows & macOS CI (Vitest + Rust + Tauri)
-├── docs/assets/                    # Animated hero GIF, live motion GIF & 2x Retina gallery
+├── docs/assets/                    # Animated hero GIF, interactive motion GIF & 2x Retina gallery
 ├── scripts/
-│   ├── generate-icons.mjs          # Generates PNG, ICO & ICNS app icon assets
-│   └── capture-showcase.mjs        # Reproducible macOS/Windows motion GIF & 2x capture
-├── src/                            # React 19 + TypeScript menu bar / tray flyout
+│   ├── generate-icons.mjs          # Generates PNG, ICO & ICNS app icons
+│   └── capture-showcase.mjs        # Reproducible headless Chrome + ffmpeg GIF & 2x capture
+├── src/                            # React 19 + TypeScript flyout HUD
 │   ├── components/
-│   │   ├── ArsenalSlidebar.tsx     # 24-cell glowing Plasma Slidebar (debounced trackpad)
+│   │   ├── ArsenalSlidebar.tsx     # 24-cell Plasma Slidebar + unit-smart chips & spend popover
+│   │   ├── BrandIcons.tsx          # 10 custom SVG AI brand marks (Flow, Higgsfield, Claude, etc.)
 │   │   ├── ClockText.tsx           # Visibility-aware 1s & 60s quantized clock hooks
-│   │   ├── LiveProvidersTab.tsx    # Bento/Detailed HUD, Pulse strip & 7-Day inspector
-│   │   ├── ManualServicesTab.tsx   # Custom AI tracker with drag-reorder & hover capsules
-│   │   ├── ResetHorizon.tsx        # Logarithmic Now → 5h → 24h → 7d reset radar
-│   │   ├── SettingsTab.tsx         # 3-tab Settings Studio, acoustic visualizer & CLI status
-│   │   ├── Sparkline.tsx           # Auto-scaled SVG sparkline + depletion forecast
-│   │   └── TacticalAdvisor.tsx     # Live optimal coding-agent routing pill
-│   ├── utils/
-│   │   ├── format.ts               # Formatters + Vitest suite (format.test.ts)
-│   │   └── platform.ts             # macOS / Windows runtime platform helpers
+│   │   ├── CommandPalette.tsx      # Ctrl+K fuzzy launcher, Vault jump & live theme preview
+│   │   ├── LiveProvidersTab.tsx    # Bento/Mini HUD, Pulse rings, Vault Glance & 7-Day inspector
+│   │   ├── ManualServicesTab.tsx   # AI Credit Vault with 10 presets, 72h reminders & auto-renew
+│   │   ├── ResetHorizon.tsx        # Unified logarithmic Now → 5h → 24h → 7d reset timeline
+│   │   ├── SettingsTab.tsx         # 3-tab Studio, Theme Skins, Win11 Acrylic & Live API keys
+│   │   ├── Sparkline.tsx           # Interactive hover-scrubbing SVG sparkline + forecast
+│   │   └── TacticalAdvisor.tsx     # Live optimal routing & BURN FIRST credit advisor
+│   ├── utils/format.ts             # Formatters + Fleet Status report + Vitest suite
 │   ├── api.ts                      # Typed Tauri IPC bridge (+ browser demo preview)
-│   └── styles.css                  # Obsidian, Midnight, Frosted Glass & Light themes
+│   └── styles.css                  # Obsidian, Cyber, Midnight, Frosted Glass & Light skins
 └── src-tauri/                      # Rust native backend (Tauri v2)
-    ├── tauri.conf.json             # Base Tauri v2 configuration (Windows & macOS)
-    ├── tauri.macos.conf.json       # macOS transparent rounded flyout overrides
+    ├── tauri.conf.json             # Cross-platform Tauri v2 config (Win11 Acrylic + macOS)
     └── src/
         ├── providers/
-        │   ├── mod.rs              # UsageProvider trait, cached CLI discovery & diagnostics
+        │   ├── mod.rs              # UsageProvider trait, .cmd/.bat runner & CLI discovery
         │   ├── antigravity.rs      # Official `agy usage --json` monitor
-        │   ├── codex.rs            # Persistent `codex app-server` JSON-RPC + stderr tail
-        │   └── claude.rs           # d_type JSONL dedup + PID-safe statusline bridge
-        ├── monitor.rs              # FSEvents watcher, wake sync, tray memoization & alerts
-        ├── sound.rs                # Zero-dependency PCM16 synth (afplay -v / winmm)
-        ├── storage.rs              # Crash-safe sync_all + .bak recovery & per-bucket cap
-        ├── tray_icon.rs            # 64×64 high-DPI dynamic RGBA radial icon renderer
-        └── lib.rs                  # Menu bar/tray, Accessory policy, Edit menu & IPC
+        │   ├── codex.rs            # Persistent `codex app-server` JSON-RPC client
+        │   ├── claude.rs           # Incremental JSONL dedup + NTFS-safe statusline bridge
+        │   └── balances.rs         # Concurrent live DeepSeek & OpenRouter balance APIs
+        ├── monitor.rs              # Native OS watcher, 72h/24h/hourly alerts & check-in nudges
+        ├── sound.rs                # Zero-dependency PCM16 synth (winmm / afplay)
+        ├── storage.rs              # Crash-safe atomic storage + .bak recovery
+        ├── tray_icon.rs            # 64×64 high-DPI dynamic RGBA radial tray icon renderer
+        └── lib.rs                  # Win11 DWM Acrylic, ShellExecuteW, Mini HUD & IPC commands
 ```
 
 ---
@@ -310,5 +309,5 @@ Distributed under the **MIT License**. See [LICENSE](LICENSE) for details.
 ---
 
 <div align="center">
-  <sub>Built with Rust, Tauri v2, and React 19 — designed to stay out of your way until your quota matters.</sub>
+  <sub>Built with Rust, Tauri v2, and React 19 — stay locked in, never waste a credit.</sub>
 </div>
