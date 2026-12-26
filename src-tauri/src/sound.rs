@@ -1,9 +1,21 @@
 use std::f32::consts::TAU;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Condvar, Mutex, OnceLock};
 
 const SAMPLE_RATE: u32 = 44_100;
-static PLAY_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Clone)]
+struct SoundRequest {
+    style: String,
+    cue: SoundCue,
+    volume_pct: u8,
+}
+
+struct SoundWorker {
+    pending: Mutex<Option<SoundRequest>>,
+    wake: Condvar,
+}
+
+static SOUND_WORKER: OnceLock<&'static SoundWorker> = OnceLock::new();
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SoundCue {
@@ -23,10 +35,47 @@ struct NoteSpec {
     overtone_mix: f32,
 }
 
-static AUDIO_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+fn sound_worker() -> &'static SoundWorker {
+    SOUND_WORKER.get_or_init(|| {
+        let worker: &'static SoundWorker = Box::leak(Box::new(SoundWorker {
+            pending: Mutex::new(None),
+            wake: Condvar::new(),
+        }));
 
-fn audio_lock() -> &'static Mutex<()> {
-    AUDIO_LOCK.get_or_init(|| Mutex::new(()))
+        let _ = std::thread::Builder::new()
+            .name("arsenal-sound".into())
+            .spawn(move || {
+                // Owned exclusively by this worker thread so SND_ASYNC playback
+                // always reads valid memory until stop_sound() halts it before replacement.
+                let mut active_wav: Vec<u8> = Vec::new();
+                loop {
+                    let req = {
+                        let mut slot = worker.pending.lock().unwrap_or_else(|e| e.into_inner());
+                        while slot.is_none() {
+                            slot = worker.wake.wait(slot).unwrap_or_else(|e| e.into_inner());
+                        }
+                        slot.take().unwrap()
+                    };
+
+                    platform::stop_sound();
+                    if req.style == "system" {
+                        active_wav.clear();
+                        let alias = match req.cue {
+                            SoundCue::ResetUrgent | SoundCue::LowQuotaCritical => {
+                                "SystemExclamation"
+                            }
+                            _ => "SystemNotification",
+                        };
+                        platform::play_system_alias_async(alias);
+                    } else {
+                        active_wav = build_wav_pcm16(&req.style, req.cue, req.volume_pct);
+                        platform::play_wav_async(&active_wav);
+                    }
+                }
+            });
+
+        worker
+    })
 }
 
 fn notes_for(style: &str, cue: SoundCue) -> Vec<NoteSpec> {
@@ -329,7 +378,7 @@ pub fn build_wav_pcm16(style: &str, cue: SoundCue, volume_pct: u8) -> Vec<u8> {
 mod platform {
     use std::ffi::c_void;
 
-    const SND_SYNC: u32 = 0x0000;
+    const SND_ASYNC: u32 = 0x0001;
     const SND_NODEFAULT: u32 = 0x0002;
     const SND_MEMORY: u32 = 0x0004;
     const SND_ALIAS: u32 = 0x0001_0000;
@@ -339,7 +388,9 @@ mod platform {
         fn PlaySoundW(psz_sound: *const c_void, hmod: isize, fdw_sound: u32) -> i32;
     }
 
-    pub fn play_wav_sync(wav: &[u8]) {
+    /// SAFETY: Caller must guarantee `wav` remains alive and unmodified until
+    /// `stop_sound()` is called before mutating or dropping it.
+    pub fn play_wav_async(wav: &[u8]) {
         if wav.is_empty() {
             return;
         }
@@ -347,18 +398,18 @@ mod platform {
             let _ = PlaySoundW(
                 wav.as_ptr().cast::<c_void>(),
                 0,
-                SND_MEMORY | SND_SYNC | SND_NODEFAULT,
+                SND_MEMORY | SND_ASYNC | SND_NODEFAULT,
             );
         }
     }
 
-    pub fn play_system_alias_sync(alias: &str) {
+    pub fn play_system_alias_async(alias: &str) {
         let wide: Vec<u16> = alias.encode_utf16().chain(std::iter::once(0)).collect();
         unsafe {
             let _ = PlaySoundW(
                 wide.as_ptr().cast::<c_void>(),
                 0,
-                SND_ALIAS | SND_SYNC | SND_NODEFAULT,
+                SND_ALIAS | SND_ASYNC | SND_NODEFAULT,
             );
         }
     }
@@ -372,43 +423,23 @@ mod platform {
 
 #[cfg(not(target_os = "windows"))]
 mod platform {
-    pub fn play_wav_sync(_wav: &[u8]) {}
-    pub fn play_system_alias_sync(_alias: &str) {}
+    pub fn play_wav_async(_wav: &[u8]) {}
+    pub fn play_system_alias_async(_alias: &str) {}
     pub fn stop_sound() {}
 }
 
-/// Plays a notification sound asynchronously on a background OS thread so it never
-/// blocks Tokio tasks and works even when the tray flyout window is hidden.
-/// Rapidly triggered previews cancel any superseded playback immediately.
+/// Enqueues a notification sound on the single background audio worker.
+/// Never blocks Tokio threads, never spawns unbounded threads, and immediately
+/// supersedes any previous playback when triggered rapidly.
 pub fn play_notification_sound(style: &str, cue: SoundCue, volume_pct: u8) {
-    let generation = PLAY_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
-    platform::stop_sound();
-
-    let style_owned = style.to_string();
-    let _ = std::thread::Builder::new()
-        .name("arsenal-sound".into())
-        .spawn(move || {
-            if PLAY_GENERATION.load(Ordering::SeqCst) != generation {
-                return;
-            }
-            let _guard = audio_lock().lock().unwrap_or_else(|e| e.into_inner());
-            if PLAY_GENERATION.load(Ordering::SeqCst) != generation {
-                return;
-            }
-            if style_owned == "system" {
-                let alias = match cue {
-                    SoundCue::ResetUrgent | SoundCue::LowQuotaCritical => "SystemExclamation",
-                    _ => "SystemNotification",
-                };
-                platform::play_system_alias_sync(alias);
-            } else {
-                let wav = build_wav_pcm16(&style_owned, cue, volume_pct);
-                if PLAY_GENERATION.load(Ordering::SeqCst) != generation {
-                    return;
-                }
-                platform::play_wav_sync(&wav);
-            }
-        });
+    let worker = sound_worker();
+    let mut slot = worker.pending.lock().unwrap_or_else(|e| e.into_inner());
+    *slot = Some(SoundRequest {
+        style: style.to_string(),
+        cue,
+        volume_pct,
+    });
+    worker.wake.notify_one();
 }
 
 #[cfg(test)]

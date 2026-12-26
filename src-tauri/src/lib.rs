@@ -36,6 +36,7 @@ const MENU_SUMMARY: &str = "summary";
 const MENU_RESET_WATCH: &str = "reset_watch";
 const MENU_OPEN: &str = "open";
 const MENU_REFRESH: &str = "refresh";
+const MENU_NOTIFICATIONS: &str = "notifications";
 const MENU_SOUND: &str = "sound";
 const MENU_RESET_REMINDERS: &str = "reset_reminders";
 const MENU_AUTOSTART: &str = "autostart";
@@ -329,9 +330,15 @@ async fn update_settings(
 
     let (providers_snapshot, should_repoll, tray_handles) = {
         let mut guard = state.inner.lock().await;
+        let reminder_activated =
+            (!guard.settings.notifications_enabled && cleaned.notifications_enabled)
+                || (!guard.settings.reset_reminders_enabled && cleaned.reset_reminders_enabled)
+                || (cleaned.reset_reminder_min_remaining_pct
+                    < guard.settings.reset_reminder_min_remaining_pct);
         let needs_poll = cleaned.poll_interval_secs != guard.settings.poll_interval_secs
             || cleaned.agy_path_override != guard.settings.agy_path_override
-            || cleaned.codex_path_override != guard.settings.codex_path_override;
+            || cleaned.codex_path_override != guard.settings.codex_path_override
+            || reminder_activated;
 
         guard.storage.save_settings(&cleaned)?;
         guard.settings = cleaned.clone();
@@ -578,9 +585,16 @@ async fn import_backup_json(app: AppHandle, json_text: String) -> Result<Dashboa
 
     let (providers_snapshot, should_repoll, tray_handles) = {
         let mut guard = state.inner.lock().await;
+        let reminder_activated =
+            (!guard.settings.notifications_enabled && cleaned_settings.notifications_enabled)
+                || (!guard.settings.reset_reminders_enabled
+                    && cleaned_settings.reset_reminders_enabled)
+                || (cleaned_settings.reset_reminder_min_remaining_pct
+                    < guard.settings.reset_reminder_min_remaining_pct);
         let needs_poll = cleaned_settings.poll_interval_secs != guard.settings.poll_interval_secs
             || cleaned_settings.agy_path_override != guard.settings.agy_path_override
-            || cleaned_settings.codex_path_override != guard.settings.codex_path_override;
+            || cleaned_settings.codex_path_override != guard.settings.codex_path_override
+            || reminder_activated;
 
         guard.storage.save_settings(&cleaned_settings)?;
         guard.storage.save_manual_services(&cleaned_services)?;
@@ -720,10 +734,16 @@ pub fn run() {
                 .expect("failed to resolve app data dir");
             let storage = AppStorage::new(app_data_dir);
             let app_state = AppState::new(storage);
-            let (initial_shortcut, initial_sound_on, initial_reset_reminders_on) = {
+            let (
+                initial_shortcut,
+                initial_notifications_on,
+                initial_sound_on,
+                initial_reset_reminders_on,
+            ) = {
                 let inner = app_state.inner.blocking_lock();
                 (
                     inner.settings.global_shortcut.clone(),
+                    inner.settings.notifications_enabled,
                     inner.settings.notification_sound_enabled,
                     inner.settings.reset_reminders_enabled,
                 )
@@ -767,6 +787,14 @@ pub fn run() {
             let refresh_item =
                 MenuItem::with_id(app, MENU_REFRESH, "Refresh Now", true, None::<&str>)?;
             let sep1 = PredefinedMenuItem::separator(app)?;
+            let notifications_item = CheckMenuItem::with_id(
+                app,
+                MENU_NOTIFICATIONS,
+                "Desktop Notifications",
+                true,
+                initial_notifications_on,
+                None::<&str>,
+            )?;
             let sound_item = CheckMenuItem::with_id(
                 app,
                 MENU_SOUND,
@@ -801,6 +829,7 @@ pub fn run() {
                 inner.tray_handles = TrayMenuHandles {
                     summary_item: Some(summary_item.clone()),
                     reset_item: Some(reset_watch_item.clone()),
+                    notifications_item: Some(notifications_item.clone()),
                     sound_item: Some(sound_item.clone()),
                     reset_reminders_item: Some(reset_reminders_item.clone()),
                 };
@@ -816,6 +845,7 @@ pub fn run() {
                     &open_item,
                     &refresh_item,
                     &sep1,
+                    &notifications_item,
                     &sound_item,
                     &reset_reminders_item,
                     &autostart_item,
@@ -837,6 +867,36 @@ pub fn run() {
                         let handle = app.clone();
                         tauri::async_runtime::spawn(async move {
                             let _ = poll_once(&handle).await;
+                        });
+                    }
+                    MENU_NOTIFICATIONS => {
+                        let handle = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let state = handle.state::<AppState>();
+                            let (providers_snapshot, updated_settings, tray_handles, wake_poll) = {
+                                let mut guard = state.inner.lock().await;
+                                guard.settings.notifications_enabled =
+                                    !guard.settings.notifications_enabled;
+                                let next = guard.settings.clone();
+                                let _ = guard.storage.save_settings(&next);
+                                (
+                                    guard.providers.clone(),
+                                    next.clone(),
+                                    guard.tray_handles.clone(),
+                                    next.notifications_enabled,
+                                )
+                            };
+                            update_tray_appearance(
+                                &handle,
+                                &providers_snapshot,
+                                &updated_settings,
+                                &tray_handles,
+                            );
+                            if wake_poll {
+                                state.poll_trigger.notify_one();
+                            }
+                            let payload = state.build_payload(&handle).await;
+                            let _ = handle.emit(EVENT_STATE_UPDATED, &payload);
                         });
                     }
                     MENU_SOUND => {
@@ -865,13 +925,18 @@ pub fn run() {
                         let handle = app.clone();
                         tauri::async_runtime::spawn(async move {
                             let state = handle.state::<AppState>();
-                            let (providers_snapshot, updated_settings, tray_handles) = {
+                            let (providers_snapshot, updated_settings, tray_handles, wake_poll) = {
                                 let mut guard = state.inner.lock().await;
                                 guard.settings.reset_reminders_enabled =
                                     !guard.settings.reset_reminders_enabled;
                                 let next = guard.settings.clone();
                                 let _ = guard.storage.save_settings(&next);
-                                (guard.providers.clone(), next, guard.tray_handles.clone())
+                                (
+                                    guard.providers.clone(),
+                                    next.clone(),
+                                    guard.tray_handles.clone(),
+                                    next.notifications_enabled && next.reset_reminders_enabled,
+                                )
                             };
                             update_tray_appearance(
                                 &handle,
@@ -879,6 +944,9 @@ pub fn run() {
                                 &updated_settings,
                                 &tray_handles,
                             );
+                            if wake_poll {
+                                state.poll_trigger.notify_one();
+                            }
                             let payload = state.build_payload(&handle).await;
                             let _ = handle.emit(EVENT_STATE_UPDATED, &payload);
                         });

@@ -31,6 +31,7 @@ const RESET_CYCLE_TOLERANCE_SECS: i64 = 1_800;
 pub struct TrayMenuHandles {
     pub summary_item: Option<MenuItem<Wry>>,
     pub reset_item: Option<MenuItem<Wry>>,
+    pub notifications_item: Option<CheckMenuItem<Wry>>,
     pub sound_item: Option<CheckMenuItem<Wry>>,
     pub reset_reminders_item: Option<CheckMenuItem<Wry>>,
 }
@@ -277,8 +278,12 @@ fn format_title_window_label(secs_until_reset: i64) -> String {
         "Final Hour Before Reset".to_string()
     } else if secs_until_reset >= 23 * 3_600 {
         "1 Day Before Reset".to_string()
+    } else if secs_until_reset > 43_200 {
+        // Still in the 24h-band (> 12h): never prematurely claim "12 Hours Before Reset"
+        let rounded_hours = ((secs_until_reset + 1_800) / 3_600).max(13);
+        format!("{}h Left Before Reset", rounded_hours)
     } else {
-        let rounded_hours = ((secs_until_reset + 1_800) / 3_600).max(1);
+        let rounded_hours = ((secs_until_reset + 1_800) / 3_600).clamp(1, 12);
         if rounded_hours == 12 {
             "12 Hours Before Reset".to_string()
         } else {
@@ -628,6 +633,10 @@ pub fn update_tray_appearance(
             "Reset Watch: No resets within 24h".to_string()
         };
         let _ = item.set_text(text);
+    }
+
+    if let Some(ref item) = handles.notifications_item {
+        let _ = item.set_checked(settings.notifications_enabled);
     }
 
     if let Some(ref item) = handles.sound_item {
@@ -1160,6 +1169,25 @@ mod tests {
         let (title, body, _) = build_reset_reminder_notification(&due, now).unwrap();
         assert!(title.starts_with("14h Left Before Reset"), "got title: {}", title);
         assert!(body.contains("14h 10m"), "got body: {}", body);
+
+        // 12h 20m left (milestone 24) must NOT claim "12 Hours Before Reset" before entering <=12h
+        let mut tracker2 = HashMap::new();
+        let providers2 = vec![make_provider(
+            "antigravity",
+            "Antigravity",
+            "gemini-weekly",
+            "weekly",
+            0.85,
+            Some((now + ChronoDuration::hours(12) + ChronoDuration::minutes(20)).to_rfc3339()),
+        )];
+        let (due2, _) = evaluate_reset_reminders(&providers2, &settings, now, &mut tracker2);
+        assert_eq!(due2[0].milestone_hour, 24);
+        let (title2, _, _) = build_reset_reminder_notification(&due2, now).unwrap();
+        assert!(
+            title2.starts_with("13h Left Before Reset"),
+            "got title: {}",
+            title2
+        );
     }
 
     #[test]
