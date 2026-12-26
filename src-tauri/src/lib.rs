@@ -357,6 +357,7 @@ async fn update_settings(
     settings: AppSettings,
 ) -> Result<DashboardPayload, String> {
     let state = app.state::<AppState>();
+    let _write_guard = state.write_lock.lock().await;
     let cleaned = clean_settings(settings);
 
     let (prev_shortcut, shortcut_changed, storage) = {
@@ -450,6 +451,7 @@ async fn upsert_manual_service(
     }
 
     let state = app.state::<AppState>();
+    let _write_guard = state.write_lock.lock().await;
     let now = Utc::now().to_rfc3339();
     let (storage, services_to_save, saved_svc) = {
         let guard = state.inner.lock().await;
@@ -504,11 +506,11 @@ async fn upsert_manual_service(
         (guard.storage.clone(), next_services, saved_svc)
     };
 
-    storage
-        .save_manual_services_async(services_to_save.clone())
-        .await?;
+    if saved_svc.is_some() {
+        storage
+            .save_manual_services_async(services_to_save.clone())
+            .await?;
 
-    {
         let mut guard = state.inner.lock().await;
         guard.manual_services = services_to_save;
         guard.revision = guard.revision.wrapping_add(1);
@@ -532,10 +534,12 @@ async fn update_manual_service_value(
     }
 
     let state = app.state::<AppState>();
+    let _write_guard = state.write_lock.lock().await;
     let now = Utc::now().to_rfc3339();
     let (storage, services_to_save, updated) = {
-        let mut guard = state.inner.lock().await;
-        let updated = if let Some(svc) = guard.manual_services.iter_mut().find(|s| s.id == id) {
+        let guard = state.inner.lock().await;
+        let mut next_services = guard.manual_services.clone();
+        let updated = if let Some(svc) = next_services.iter_mut().find(|s| s.id == id) {
             let (cur_val, max_val) = sanitize_bounds(current_value, svc.max_value);
             svc.max_value = max_val;
             svc.current_value = cur_val;
@@ -544,16 +548,19 @@ async fn update_manual_service_value(
         } else {
             None
         };
-        guard.revision = guard.revision.wrapping_add(1);
-        if let Some(ref svc) = updated {
-            let settings_clone = guard.settings.clone();
-            check_manual_service_alert(&app, svc, &settings_clone, &mut guard.alert_levels_sent);
-        }
-        (guard.storage.clone(), guard.manual_services.clone(), updated)
+        (guard.storage.clone(), next_services, updated)
     };
 
-    if updated.is_some() {
-        storage.save_manual_services_async(services_to_save).await?;
+    if let Some(ref svc) = updated {
+        storage
+            .save_manual_services_async(services_to_save.clone())
+            .await?;
+
+        let mut guard = state.inner.lock().await;
+        guard.manual_services = services_to_save;
+        guard.revision = guard.revision.wrapping_add(1);
+        let settings_clone = guard.settings.clone();
+        check_manual_service_alert(&app, svc, &settings_clone, &mut guard.alert_levels_sent);
     }
 
     Ok(state.build_payload(&app).await)
@@ -565,21 +572,29 @@ async fn reorder_manual_services(
     ordered_ids: Vec<String>,
 ) -> Result<DashboardPayload, String> {
     let state = app.state::<AppState>();
+    let _write_guard = state.write_lock.lock().await;
     let (storage, services_to_save) = {
-        let mut guard = state.inner.lock().await;
-        let mut reordered = Vec::with_capacity(guard.manual_services.len());
+        let guard = state.inner.lock().await;
+        let mut remaining = guard.manual_services.clone();
+        let mut reordered = Vec::with_capacity(remaining.len());
         for id in &ordered_ids {
-            if let Some(pos) = guard.manual_services.iter().position(|s| s.id == *id) {
-                reordered.push(guard.manual_services.remove(pos));
+            if let Some(pos) = remaining.iter().position(|s| s.id == *id) {
+                reordered.push(remaining.remove(pos));
             }
         }
-        reordered.append(&mut guard.manual_services);
-        guard.manual_services = reordered;
-        guard.revision = guard.revision.wrapping_add(1);
-        (guard.storage.clone(), guard.manual_services.clone())
+        reordered.append(&mut remaining);
+        (guard.storage.clone(), reordered)
     };
 
-    storage.save_manual_services_async(services_to_save).await?;
+    storage
+        .save_manual_services_async(services_to_save.clone())
+        .await?;
+
+    {
+        let mut guard = state.inner.lock().await;
+        guard.manual_services = services_to_save;
+        guard.revision = guard.revision.wrapping_add(1);
+    }
 
     Ok(state.build_payload(&app).await)
 }
@@ -587,15 +602,26 @@ async fn reorder_manual_services(
 #[tauri::command]
 async fn delete_manual_service(app: AppHandle, id: String) -> Result<DashboardPayload, String> {
     let state = app.state::<AppState>();
-    let (storage, services_to_save) = {
-        let mut guard = state.inner.lock().await;
-        guard.manual_services.retain(|s| s.id != id);
-        guard.alert_levels_sent.remove(&format!("manual:{}", id));
-        guard.revision = guard.revision.wrapping_add(1);
-        (guard.storage.clone(), guard.manual_services.clone())
+    let _write_guard = state.write_lock.lock().await;
+    let (storage, services_to_save, existed) = {
+        let guard = state.inner.lock().await;
+        let mut next_services = guard.manual_services.clone();
+        let before = next_services.len();
+        next_services.retain(|s| s.id != id);
+        let existed = next_services.len() != before;
+        (guard.storage.clone(), next_services, existed)
     };
 
-    storage.save_manual_services_async(services_to_save).await?;
+    if existed {
+        storage
+            .save_manual_services_async(services_to_save.clone())
+            .await?;
+
+        let mut guard = state.inner.lock().await;
+        guard.manual_services = services_to_save;
+        guard.alert_levels_sent.remove(&format!("manual:{}", id));
+        guard.revision = guard.revision.wrapping_add(1);
+    }
 
     Ok(state.build_payload(&app).await)
 }
@@ -661,6 +687,7 @@ async fn import_backup_json(app: AppHandle, json_text: String) -> Result<Dashboa
     let (mut cleaned_settings, cleaned_services) = sanitize_backup_payload(backup)?;
 
     let state = app.state::<AppState>();
+    let _write_guard = state.write_lock.lock().await;
     let (prev_settings, storage) = {
         let guard = state.inner.lock().await;
         (guard.settings.clone(), guard.storage.clone())
@@ -770,14 +797,19 @@ async fn set_claude_bridge(app: AppHandle, enabled: bool) -> Result<DashboardPay
 #[tauri::command]
 async fn clear_usage_history(app: AppHandle) -> Result<DashboardPayload, String> {
     let state = app.state::<AppState>();
-    let storage = {
+    let _write_guard = state.write_lock.lock().await;
+    let (storage, clear_rev) = {
+        let guard = state.inner.lock().await;
+        (guard.storage.clone(), guard.revision.wrapping_add(1))
+    };
+    storage.clear_history_async(clear_rev).await?;
+
+    {
         let mut guard = state.inner.lock().await;
         guard.history.clear();
         guard.cached_burn_rates.clear();
-        guard.revision = guard.revision.wrapping_add(1);
-        guard.storage.clone()
-    };
-    storage.clear_history_async().await?;
+        guard.revision = guard.revision.wrapping_add(1).max(clear_rev);
+    }
 
     Ok(state.build_payload(&app).await)
 }
@@ -1046,25 +1078,30 @@ pub fn run() {
                         let handle = app.clone();
                         tauri::async_runtime::spawn(async move {
                             let state = handle.state::<AppState>();
-                            let (storage, providers_snapshot, updated_settings, tray_handles, wake_poll) = {
+                            let _write_guard = state.write_lock.lock().await;
+                            let (storage, next_settings) = {
+                                let guard = state.inner.lock().await;
+                                let mut next = guard.settings.clone();
+                                next.notifications_enabled = !next.notifications_enabled;
+                                (guard.storage.clone(), next)
+                            };
+                            if storage.save_settings_async(next_settings.clone()).await.is_err() {
+                                return;
+                            }
+                            let (providers_snapshot, tray_handles, wake_poll) = {
                                 let mut guard = state.inner.lock().await;
-                                guard.settings.notifications_enabled =
-                                    !guard.settings.notifications_enabled;
+                                guard.settings = next_settings.clone();
                                 guard.revision = guard.revision.wrapping_add(1);
-                                let next = guard.settings.clone();
                                 (
-                                    guard.storage.clone(),
                                     guard.providers.clone(),
-                                    next.clone(),
                                     guard.tray_handles.clone(),
-                                    next.notifications_enabled,
+                                    next_settings.notifications_enabled,
                                 )
                             };
-                            let _ = storage.save_settings_async(updated_settings.clone()).await;
                             update_tray_appearance(
                                 &handle,
                                 &providers_snapshot,
-                                &updated_settings,
+                                &next_settings,
                                 &tray_handles,
                             );
                             if wake_poll {
@@ -1078,24 +1115,26 @@ pub fn run() {
                         let handle = app.clone();
                         tauri::async_runtime::spawn(async move {
                             let state = handle.state::<AppState>();
-                            let (storage, providers_snapshot, updated_settings, tray_handles) = {
-                                let mut guard = state.inner.lock().await;
-                                guard.settings.notification_sound_enabled =
-                                    !guard.settings.notification_sound_enabled;
-                                guard.revision = guard.revision.wrapping_add(1);
-                                let next = guard.settings.clone();
-                                (
-                                    guard.storage.clone(),
-                                    guard.providers.clone(),
-                                    next,
-                                    guard.tray_handles.clone(),
-                                )
+                            let _write_guard = state.write_lock.lock().await;
+                            let (storage, next_settings) = {
+                                let guard = state.inner.lock().await;
+                                let mut next = guard.settings.clone();
+                                next.notification_sound_enabled = !next.notification_sound_enabled;
+                                (guard.storage.clone(), next)
                             };
-                            let _ = storage.save_settings_async(updated_settings.clone()).await;
+                            if storage.save_settings_async(next_settings.clone()).await.is_err() {
+                                return;
+                            }
+                            let (providers_snapshot, tray_handles) = {
+                                let mut guard = state.inner.lock().await;
+                                guard.settings = next_settings.clone();
+                                guard.revision = guard.revision.wrapping_add(1);
+                                (guard.providers.clone(), guard.tray_handles.clone())
+                            };
                             update_tray_appearance(
                                 &handle,
                                 &providers_snapshot,
-                                &updated_settings,
+                                &next_settings,
                                 &tray_handles,
                             );
                             let payload = state.build_payload(&handle).await;
@@ -1106,25 +1145,31 @@ pub fn run() {
                         let handle = app.clone();
                         tauri::async_runtime::spawn(async move {
                             let state = handle.state::<AppState>();
-                            let (storage, providers_snapshot, updated_settings, tray_handles, wake_poll) = {
+                            let _write_guard = state.write_lock.lock().await;
+                            let (storage, next_settings) = {
+                                let guard = state.inner.lock().await;
+                                let mut next = guard.settings.clone();
+                                next.reset_reminders_enabled = !next.reset_reminders_enabled;
+                                (guard.storage.clone(), next)
+                            };
+                            if storage.save_settings_async(next_settings.clone()).await.is_err() {
+                                return;
+                            }
+                            let (providers_snapshot, tray_handles, wake_poll) = {
                                 let mut guard = state.inner.lock().await;
-                                guard.settings.reset_reminders_enabled =
-                                    !guard.settings.reset_reminders_enabled;
+                                guard.settings = next_settings.clone();
                                 guard.revision = guard.revision.wrapping_add(1);
-                                let next = guard.settings.clone();
                                 (
-                                    guard.storage.clone(),
                                     guard.providers.clone(),
-                                    next.clone(),
                                     guard.tray_handles.clone(),
-                                    next.notifications_enabled && next.reset_reminders_enabled,
+                                    next_settings.notifications_enabled
+                                        && next_settings.reset_reminders_enabled,
                                 )
                             };
-                            let _ = storage.save_settings_async(updated_settings.clone()).await;
                             update_tray_appearance(
                                 &handle,
                                 &providers_snapshot,
-                                &updated_settings,
+                                &next_settings,
                                 &tray_handles,
                             );
                             if wake_poll {

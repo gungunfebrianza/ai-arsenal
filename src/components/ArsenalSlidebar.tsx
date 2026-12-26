@@ -69,6 +69,47 @@ export const ArsenalSlidebar: React.FC<ArsenalSlidebarProps> = React.memo(
     onChangeRef.current = onChange;
     const onCommitRef = useRef(onCommit);
     onCommitRef.current = onCommit;
+    const commitTimerRef = useRef<number | null>(null);
+    const pendingCommitRef = useRef<number | null>(null);
+
+    const flushPendingCommit = useCallback(() => {
+      if (commitTimerRef.current !== null) {
+        window.clearTimeout(commitTimerRef.current);
+        commitTimerRef.current = null;
+      }
+      if (pendingCommitRef.current !== null) {
+        const val = pendingCommitRef.current;
+        pendingCommitRef.current = null;
+        onCommitRef.current?.(val);
+      }
+    }, []);
+
+    const cancelPendingCommit = useCallback(() => {
+      if (commitTimerRef.current !== null) {
+        window.clearTimeout(commitTimerRef.current);
+        commitTimerRef.current = null;
+      }
+      pendingCommitRef.current = null;
+    }, []);
+
+    const scheduleDebouncedCommit = useCallback((val: number) => {
+      pendingCommitRef.current = val;
+      if (commitTimerRef.current !== null) {
+        window.clearTimeout(commitTimerRef.current);
+      }
+      commitTimerRef.current = window.setTimeout(() => {
+        commitTimerRef.current = null;
+        const pending = pendingCommitRef.current;
+        pendingCommitRef.current = null;
+        if (pending !== null) {
+          onCommitRef.current?.(pending);
+        }
+      }, 180);
+    }, []);
+
+    useEffect(() => {
+      return () => flushPendingCommit();
+    }, [flushPendingCommit]);
 
     useEffect(() => {
       if (pulseKey <= 0) return;
@@ -117,13 +158,13 @@ export const ArsenalSlidebar: React.FC<ArsenalSlidebarProps> = React.memo(
         if (next !== latestValRef.current) {
           latestValRef.current = next;
           onChangeRef.current(next);
-          onCommitRef.current?.(next);
+          scheduleDebouncedCommit(next);
         }
       };
 
       el.addEventListener("wheel", onNativeWheel, { passive: false });
       return () => el.removeEventListener("wheel", onNativeWheel);
-    }, [computedStep, roundToStep]);
+    }, [computedStep, roundToStep, scheduleDebouncedCommit]);
 
     const valueFromClientX = useCallback(
       (clientX: number, shiftKey: boolean) => {
@@ -152,6 +193,7 @@ export const ArsenalSlidebar: React.FC<ArsenalSlidebarProps> = React.memo(
 
     const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
       if (e.button !== 0) return;
+      cancelPendingCommit();
       e.currentTarget.focus();
       e.currentTarget.setPointerCapture(e.pointerId);
       setDragging(true);
@@ -187,12 +229,14 @@ export const ArsenalSlidebar: React.FC<ArsenalSlidebarProps> = React.memo(
       if (e.key === "ArrowRight" || e.key === "ArrowUp") delta = computedStep * big;
       if (e.key === "ArrowLeft" || e.key === "ArrowDown") delta = -computedStep * big;
       if (e.key === "Home") {
+        cancelPendingCommit();
         onChange(safeMin);
         onCommit?.(safeMin);
         e.preventDefault();
         return;
       }
       if (e.key === "End") {
+        cancelPendingCommit();
         onChange(safeMax);
         onCommit?.(safeMax);
         e.preventDefault();
@@ -201,13 +245,16 @@ export const ArsenalSlidebar: React.FC<ArsenalSlidebarProps> = React.memo(
       if (delta !== 0) {
         e.preventDefault();
         const next = roundToStep(latestValRef.current + delta);
+        latestValRef.current = next;
         onChange(next);
-        onCommit?.(next);
+        scheduleDebouncedCommit(next);
       }
     };
 
     const nudge = (pctDelta: number) => {
+      cancelPendingCommit();
       const next = roundToStep(latestValRef.current + safeMax * pctDelta);
+      latestValRef.current = next;
       onChange(next);
       onCommit?.(next);
     };
@@ -221,6 +268,7 @@ export const ArsenalSlidebar: React.FC<ArsenalSlidebarProps> = React.memo(
     }, [clamped, editingNumber, unit]);
 
     const commitManualInput = () => {
+      cancelPendingCommit();
       const parsed = parseFloat(draftNumber);
       if (!Number.isNaN(parsed)) {
         const next = Math.max(safeMin, Math.min(safeMax, parsed));
@@ -261,6 +309,7 @@ export const ArsenalSlidebar: React.FC<ArsenalSlidebarProps> = React.memo(
           onPointerUp={handlePointerUp}
           onPointerCancel={handlePointerUp}
           onKeyDown={handleKeyDown}
+          onBlur={flushPendingCommit}
           title="Drag, click + scroll wheel, or use arrow keys (hold Shift for fine precision)"
         >
           <div

@@ -81,6 +81,9 @@ pub struct SharedInner {
 
 pub struct AppState {
     pub inner: Mutex<SharedInner>,
+    /// Serializes read-modify-persist-commit operations across settings & manual services
+    /// without holding `inner` during blocking disk `sync_all()` writes.
+    pub write_lock: Mutex<()>,
     pub poll_trigger: Arc<Notify>,
     pub watcher_trigger: Arc<Notify>,
     /// Single-flight lock prevents overlapping poll runs & duplicate history rows
@@ -114,6 +117,7 @@ impl AppState {
                 tray_handles: TrayMenuHandles::default(),
                 last_blur_hide_at: None,
             }),
+            write_lock: Mutex::new(()),
             poll_trigger: Arc::new(Notify::new()),
             watcher_trigger: Arc::new(Notify::new()),
             poll_lock: Mutex::new(()),
@@ -781,6 +785,7 @@ async fn apply_snapshots(
     let mut alerts_to_send: Vec<(String, String, SoundCue)> = Vec::new();
     let (
         storage_handle,
+        snapshot_rev,
         history_to_save,
         reminders_to_save,
         settings_snapshot,
@@ -788,6 +793,7 @@ async fn apply_snapshots(
     ) = {
         let mut guard = state.inner.lock().await;
         guard.revision = guard.revision.wrapping_add(1);
+        let snapshot_rev = guard.revision;
         guard.providers = snapshots.clone();
         guard.last_poll_at = Some(now_str);
 
@@ -884,6 +890,7 @@ async fn apply_snapshots(
 
         (
             guard.storage.clone(),
+            snapshot_rev,
             history_to_save,
             reminders_to_save,
             guard.settings.clone(),
@@ -891,9 +898,10 @@ async fn apply_snapshots(
         )
     };
 
-    // Persist off-lock on a blocking pool thread so APFS `sync_all()` never stalls Tokio workers
+    // Persist off-lock on a blocking pool thread so APFS `sync_all()` never stalls Tokio workers;
+    // monotonic `snapshot_rev` guarantees a delayed poll never overwrites a newer `clear_history`.
     if let Some(hist) = history_to_save {
-        let _ = storage_handle.save_history_async(hist).await;
+        let _ = storage_handle.save_history_async(snapshot_rev, hist).await;
     }
     if let Some(rem) = reminders_to_save {
         let _ = storage_handle.save_reset_reminder_state_async(rem).await;
@@ -1137,15 +1145,15 @@ pub fn spawn_background_poller(app: AppHandle) {
                 )
             };
 
-            // Sleep in <=30s slices when interval > 30s so waking from macOS sleep
-            // (where monotonic timers pause) detects wall-clock drift promptly.
+            // Sleep in <=120s slices when interval > 2m so waking from macOS sleep catches
+            // wall-clock drift without excessive idle wakeups (opening the flyout refreshes immediately).
             let deadline_utc = Utc::now() + chrono::Duration::seconds(interval_secs as i64);
             loop {
                 let remaining_secs = (deadline_utc - Utc::now()).num_seconds();
                 if remaining_secs <= 0 {
                     break;
                 }
-                let slice = Duration::from_secs((remaining_secs as u64).min(30));
+                let slice = Duration::from_secs((remaining_secs as u64).min(120));
                 tokio::select! {
                     _ = tokio::time::sleep(slice) => {}
                     _ = notify.notified() => break,

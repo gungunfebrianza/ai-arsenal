@@ -19,12 +19,17 @@ const HISTORY_RETENTION_DAYS: i64 = 7;
 /// Minimum interval before re-recording an unchanged quota reading.
 const HISTORY_HEARTBEAT_SECS: i64 = 300;
 
+#[derive(Default)]
+struct StorageIoState {
+    last_history_rev: u64,
+}
+
 #[derive(Clone)]
 pub struct AppStorage {
     base_dir: PathBuf,
     /// Serializes disk writes across `spawn_blocking` tasks so concurrent saves
-    /// never race on the target file or its `.bak` snapshot.
-    io_lock: Arc<StdMutex<()>>,
+    /// never race on the target file, its `.bak` snapshot, or history revisions.
+    io_state: Arc<StdMutex<StorageIoState>>,
 }
 
 impl AppStorage {
@@ -34,7 +39,7 @@ impl AppStorage {
         Self::cleanup_stale_tmp_files(&base_dir);
         Self {
             base_dir,
-            io_lock: Arc::new(StdMutex::new(())),
+            io_state: Arc::new(StdMutex::new(StorageIoState::default())),
         }
     }
 
@@ -241,7 +246,7 @@ impl AppStorage {
     }
 
     pub fn save_settings(&self, settings: &AppSettings) -> Result<(), String> {
-        let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = self.io_state.lock().unwrap_or_else(|e| e.into_inner());
         Self::write_json_atomic(&self.settings_path(), settings, true, true)
     }
 
@@ -257,7 +262,7 @@ impl AppStorage {
     }
 
     pub fn save_manual_services(&self, services: &[ManualService]) -> Result<(), String> {
-        let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = self.io_state.lock().unwrap_or_else(|e| e.into_inner());
         Self::write_json_atomic(&self.manual_services_path(), &services, true, true)
     }
 
@@ -348,14 +353,25 @@ impl AppStorage {
         true
     }
 
-    pub fn save_history(&self, history: &[HistorySample]) -> Result<(), String> {
-        let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
-        Self::write_json_atomic(&self.history_path(), &history, false, false)
+    pub fn save_history(&self, rev: u64, history: &[HistorySample]) -> Result<(), String> {
+        let mut guard = self.io_state.lock().unwrap_or_else(|e| e.into_inner());
+        if rev > 0 && rev < guard.last_history_rev {
+            return Ok(());
+        }
+        Self::write_json_atomic(&self.history_path(), &history, false, false)?;
+        if rev > guard.last_history_rev {
+            guard.last_history_rev = rev;
+        }
+        Ok(())
     }
 
-    pub async fn save_history_async(&self, history: Vec<HistorySample>) -> Result<(), String> {
+    pub async fn save_history_async(
+        &self,
+        rev: u64,
+        history: Vec<HistorySample>,
+    ) -> Result<(), String> {
         let storage = self.clone();
-        tokio::task::spawn_blocking(move || storage.save_history(&history))
+        tokio::task::spawn_blocking(move || storage.save_history(rev, &history))
             .await
             .map_err(|e| format!("Storage task failed: {}", e))?
     }
@@ -368,26 +384,33 @@ impl AppStorage {
         providers: &[ProviderSnapshot],
     ) -> bool {
         if Self::record_snapshot_history(history, providers) {
-            let _ = self.save_history(history);
+            let _ = self.save_history(0, history);
             true
         } else {
             false
         }
     }
 
-    pub fn clear_history(&self) -> Result<(), String> {
-        let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+    pub fn clear_history(&self, rev: u64) -> Result<(), String> {
+        let mut guard = self.io_state.lock().unwrap_or_else(|e| e.into_inner());
+        if rev > 0 && rev < guard.last_history_rev {
+            return Ok(());
+        }
         Self::write_json_atomic(
             &self.history_path(),
             &Vec::<HistorySample>::new(),
             false,
             false,
-        )
+        )?;
+        if rev > guard.last_history_rev {
+            guard.last_history_rev = rev;
+        }
+        Ok(())
     }
 
-    pub async fn clear_history_async(&self) -> Result<(), String> {
+    pub async fn clear_history_async(&self, rev: u64) -> Result<(), String> {
         let storage = self.clone();
-        tokio::task::spawn_blocking(move || storage.clear_history())
+        tokio::task::spawn_blocking(move || storage.clear_history(rev))
             .await
             .map_err(|e| format!("Storage task failed: {}", e))?
     }
@@ -400,7 +423,7 @@ impl AppStorage {
         &self,
         state: &HashMap<String, ResetReminderState>,
     ) -> Result<(), String> {
-        let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = self.io_state.lock().unwrap_or_else(|e| e.into_inner());
         Self::write_json_atomic(&self.notification_state_path(), state, false, false)
     }
 
@@ -702,5 +725,31 @@ mod tests {
         assert_eq!(b_samples.len(), 3);
         // Kept newest 5 of bucket-a (15..20)
         assert!((a_samples[0].remaining_fraction - 0.75).abs() < 0.001);
+    }
+
+    #[test]
+    fn stale_history_revision_write_is_skipped_after_newer_clear() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "ai-arsenal-history-rev-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let storage = AppStorage::new(tmp_dir.clone());
+        let sample = vec![HistorySample {
+            timestamp: Utc::now().to_rfc3339(),
+            bucket_id: "gemini-5h".to_string(),
+            remaining_fraction: 0.75,
+        }];
+
+        // Newer clear (rev 10) commits first
+        storage.clear_history(10).unwrap();
+        // Delayed older poll write (rev 9) arrives late -> must NOT resurrect deleted history
+        storage.save_history(9, &sample).unwrap();
+        assert!(storage.load_history().is_empty());
+
+        // Newer write (rev 11) succeeds normally
+        storage.save_history(11, &sample).unwrap();
+        assert_eq!(storage.load_history().len(), 1);
+
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }
