@@ -7,8 +7,11 @@ use chrono::Utc;
 use serde::Deserialize;
 use tokio::process::Command;
 
-use crate::models::{AppSettings, ProviderSnapshot, QuotaBucket, QuotaGroup};
-use crate::providers::{configure_cli_command, resolve_cli_binary, user_home_dir, UsageProvider};
+use crate::models::{AppSettings, CliDiagnostic, ProviderSnapshot, QuotaBucket, QuotaGroup};
+use crate::providers::{
+    configure_cli_command, format_display_path, is_executable_file, resolve_cli_binary,
+    user_home_dir, UsageProvider,
+};
 
 pub struct AntigravityProvider;
 
@@ -87,6 +90,17 @@ fn resolve_agy_binary(settings: &AppSettings) -> PathBuf {
     }
 
     resolve_cli_binary(settings.agy_path_override.as_deref(), "agy", &candidates)
+}
+
+pub fn detect_agy_diagnostic(settings: &AppSettings) -> CliDiagnostic {
+    let bin = resolve_agy_binary(settings);
+    let found = is_executable_file(&bin);
+    CliDiagnostic {
+        id: "antigravity".to_string(),
+        label: "Antigravity CLI (agy)".to_string(),
+        found,
+        resolved_path: found.then(|| format_display_path(&bin)),
+    }
 }
 
 fn slugify(input: &str) -> String {

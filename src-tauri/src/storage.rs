@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use chrono::{DateTime, Duration, Utc};
@@ -30,6 +31,8 @@ pub struct AppStorage {
     /// Serializes disk writes across `spawn_blocking` tasks so concurrent saves
     /// never race on the target file, its `.bak` snapshot, or history revisions.
     io_state: Arc<StdMutex<StorageIoState>>,
+    /// Strictly monotonic sequence generator for `history.json` writes & clears.
+    history_seq: Arc<AtomicU64>,
 }
 
 impl AppStorage {
@@ -40,7 +43,12 @@ impl AppStorage {
         Self {
             base_dir,
             io_state: Arc::new(StdMutex::new(StorageIoState::default())),
+            history_seq: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    pub fn next_history_seq(&self) -> u64 {
+        self.history_seq.fetch_add(1, Ordering::AcqRel) + 1
     }
 
     /// Removes orphaned `.*.tmp` staging files older than 5 minutes left behind by

@@ -5,10 +5,21 @@ interface SparklineProps {
   color: string;
   width?: number;
   height?: number;
+  /** Optional burn rate in %/hr to render a dashed forward trajectory line */
+  burnRatePctPerHr?: number;
+  /** Optional hours remaining until quota reset for depletion comparison */
+  hoursUntilReset?: number | null;
 }
 
 export const Sparkline: React.FC<SparklineProps> = React.memo(
-  ({ points, color, width = 116, height = 28 }) => {
+  ({
+    points,
+    color,
+    width = 116,
+    height = 28,
+    burnRatePctPerHr = 0,
+    hoursUntilReset = null,
+  }) => {
     const uid = useId().replace(/:/g, "");
     const safePoints =
       points.length >= 2
@@ -17,16 +28,54 @@ export const Sparkline: React.FC<SparklineProps> = React.memo(
           ? [points[0], points[0]]
           : [1, 1];
 
+    const hasProjection = burnRatePctPerHr > 0.15;
     const padX = 2;
     const padY = 4;
-    const innerW = width - padX * 2;
+    const fullW = width - padX * 2;
+    const historyW = hasProjection ? fullW * 0.74 : fullW;
     const innerH = height - padY * 2;
 
+    const latestFrac = Math.max(
+      0,
+      Math.min(1, safePoints[safePoints.length - 1]),
+    );
+
+    // Project forward to reset window (capped at 6h horizon) or depletion
+    let projectedFrac = latestFrac;
+    let depletesBeforeReset = false;
+    if (hasProjection) {
+      const horizonHrs =
+        hoursUntilReset !== null && hoursUntilReset > 0
+          ? Math.min(hoursUntilReset, 8)
+          : 3;
+      const dropFrac = (burnRatePctPerHr / 100) * horizonHrs;
+      projectedFrac = Math.max(0, latestFrac - dropFrac);
+
+      if (hoursUntilReset !== null && hoursUntilReset > 0) {
+        const hoursToZero = (latestFrac * 100) / burnRatePctPerHr;
+        depletesBeforeReset = hoursToZero < hoursUntilReset;
+      }
+    }
+
+    // Dynamic Y scaling: gently zoom in when history is narrow so real slopes are legible
+    const allVals = hasProjection
+      ? [...safePoints, projectedFrac]
+      : safePoints;
+    const minVal = allVals.reduce((m, v) => Math.min(m, v), 1);
+    const maxVal = allVals.reduce((m, v) => Math.max(m, v), 0);
+    const span = maxVal - minVal;
+    const yMin = span < 0.35 ? Math.max(0, minVal - 0.14) : 0;
+    const yMax = span < 0.35 ? Math.min(1, maxVal + 0.08) : 1;
+    const yRange = Math.max(0.15, yMax - yMin);
+
+    const mapY = (val: number) => {
+      const clamped = Math.max(yMin, Math.min(yMax, val));
+      return padY + (1 - (clamped - yMin) / yRange) * innerH;
+    };
+
     const coords = safePoints.map((val, idx) => {
-      const x = padX + (idx / (safePoints.length - 1)) * innerW;
-      const clamped = Math.max(0, Math.min(1, val));
-      const y = padY + (1 - clamped) * innerH;
-      return { x, y };
+      const x = padX + (idx / (safePoints.length - 1)) * historyW;
+      return { x, y: mapY(val) };
     });
 
     const linePath = coords
@@ -38,6 +87,9 @@ export const Sparkline: React.FC<SparklineProps> = React.memo(
     const areaPath = `${linePath} L${coords[coords.length - 1].x.toFixed(1)},${height} L${coords[0].x.toFixed(1)},${height} Z`;
     const gradId = `spark-${uid}`;
     const last = coords[coords.length - 1];
+    const projX = padX + fullW;
+    const projY = mapY(projectedFrac);
+    const projColor = depletesBeforeReset ? "#ef4444" : color;
 
     return (
       <svg
@@ -62,6 +114,28 @@ export const Sparkline: React.FC<SparklineProps> = React.memo(
           strokeLinecap="round"
           strokeLinejoin="round"
         />
+        {hasProjection && (
+          <>
+            <line
+              x1={last.x.toFixed(1)}
+              y1={last.y.toFixed(1)}
+              x2={projX.toFixed(1)}
+              y2={projY.toFixed(1)}
+              stroke={projColor}
+              strokeWidth="1.35"
+              strokeDasharray="2.5 2.5"
+              strokeOpacity="0.82"
+              strokeLinecap="round"
+            />
+            <circle
+              cx={projX}
+              cy={projY}
+              r="1.7"
+              fill={projColor}
+              opacity="0.85"
+            />
+          </>
+        )}
         <circle
           cx={last.x}
           cy={last.y}

@@ -218,6 +218,15 @@ pub struct BackupPayload {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct CliDiagnostic {
+    pub id: String,
+    pub label: String,
+    pub found: bool,
+    pub resolved_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DashboardPayload {
     #[serde(default)]
     pub revision: u64,
@@ -225,6 +234,8 @@ pub struct DashboardPayload {
     pub manual_services: Vec<ManualService>,
     pub burn_rates: Vec<BurnRateStats>,
     pub expiring_quotas: Vec<ExpiringQuotaInfo>,
+    #[serde(default)]
+    pub cli_diagnostics: Vec<CliDiagnostic>,
     pub settings: AppSettings,
     pub autostart_enabled: bool,
     pub claude_bridge_installed: bool,

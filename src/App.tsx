@@ -3,10 +3,12 @@ import {
   Activity,
   AlertCircle,
   CheckCircle2,
+  LayoutGrid,
   Minus,
   Pin,
   PinOff,
   RefreshCw,
+  Rows3,
   Settings,
   SlidersHorizontal,
   X,
@@ -43,7 +45,10 @@ import {
   RelativeTimeText,
   setNativeWindowVisible,
 } from "./components/ClockText";
-import { LiveProvidersTab } from "./components/LiveProvidersTab";
+import {
+  LiveProvidersTab,
+  type HudDensity,
+} from "./components/LiveProvidersTab";
 import { ManualServicesTab } from "./components/ManualServicesTab";
 import { SettingsTab } from "./components/SettingsTab";
 import { isMacOS } from "./utils/platform";
@@ -80,12 +85,23 @@ export const App: React.FC = () => {
     if (q === "manual" || q === "settings" || q === "live") return q;
     return "live";
   });
+  const [hudDensity, setHudDensity] = useState<HudDensity>(() => {
+    try {
+      const saved = window.localStorage.getItem("arsenal:hud-density");
+      if (saved === "detailed" || saved === "bento") return saved;
+    } catch {
+      // ignore storage errors
+    }
+    return "bento";
+  });
+  const [providerFilterId, setProviderFilterId] = useState<string>("all");
   const [data, setData] = useState<DashboardPayload>({
     revision: 0,
     providers: [],
     manualServices: [],
     burnRates: [],
     expiringQuotas: [],
+    cliDiagnostics: [],
     settings: DEFAULT_SETTINGS,
     autostartEnabled: false,
     claudeBridgeInstalled: false,
@@ -194,16 +210,16 @@ export const App: React.FC = () => {
     };
   }, []);
 
-  // Escape hides flyout to tray unless already handled by a modal/input
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key !== "Escape" || e.defaultPrevented) return;
-      const tag = (e.target as HTMLElement | null)?.tagName;
-      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
-      hideWindow().catch(() => {});
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
+  const toggleHudDensity = useCallback(() => {
+    setHudDensity((prev) => {
+      const next: HudDensity = prev === "bento" ? "detailed" : "bento";
+      try {
+        window.localStorage.setItem("arsenal:hud-density", next);
+      } catch {
+        // ignore
+      }
+      return next;
+    });
   }, []);
 
   useEffect(() => {
@@ -269,6 +285,75 @@ export const App: React.FC = () => {
       pinWindow: !data.settings.pinWindow,
     });
   }, [data.settings, handleUpdateSettings]);
+
+  // Keyboard-first navigation: Esc hides flyout, Cmd/Ctrl+1/2/3/, switches tabs,
+  // Cmd/Ctrl+R refreshes, Cmd/Ctrl+P pins, and 1/2/3/0 focuses providers on Live tab
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      const inEditable =
+        tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+
+      if (e.key === "Escape") {
+        if (inEditable) return;
+        hideWindow().catch(() => {});
+        return;
+      }
+
+      const mod = isMac ? e.metaKey : e.ctrlKey;
+      if (mod && !e.altKey) {
+        if (e.key === "1") {
+          e.preventDefault();
+          setTab("live");
+          return;
+        }
+        if (e.key === "2") {
+          e.preventDefault();
+          setTab("manual");
+          return;
+        }
+        if (e.key === "3" || e.key === ",") {
+          e.preventDefault();
+          setTab("settings");
+          return;
+        }
+        if (e.key.toLowerCase() === "r") {
+          e.preventDefault();
+          handleRefresh();
+          return;
+        }
+        if (e.key.toLowerCase() === "p") {
+          e.preventDefault();
+          handleTogglePin();
+          return;
+        }
+      }
+
+      if (
+        !mod &&
+        !e.altKey &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !inEditable &&
+        tab === "live"
+      ) {
+        if (e.key === "0") {
+          setProviderFilterId("all");
+        } else if (e.key === "1" || e.key === "2" || e.key === "3") {
+          const idx = Number(e.key) - 1;
+          const target = data.providers[idx];
+          if (target) {
+            setProviderFilterId((prev) =>
+              prev === target.id ? "all" : target.id,
+            );
+          }
+        }
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [data.providers, handleRefresh, handleTogglePin, isMac, tab]);
 
   const handleToggleAutostart = useCallback(
     (enabled: boolean) => runPayloadAction(() => setAutostart(enabled)),
@@ -386,12 +471,30 @@ export const App: React.FC = () => {
         </div>
 
         <div className="top-actions">
+          {tab === "live" && (
+            <button
+              type="button"
+              className={`chrome-btn ${hudDensity === "bento" ? "is-active-soft" : ""}`}
+              onClick={toggleHudDensity}
+              title={
+                hudDensity === "bento"
+                  ? "Switch to Detailed HUD view"
+                  : "Switch to Compact Bento HUD view"
+              }
+            >
+              {hudDensity === "bento" ? (
+                <Rows3 size={13} />
+              ) : (
+                <LayoutGrid size={13} />
+              )}
+            </button>
+          )}
           <button
             type="button"
             className="chrome-btn"
             onClick={handleRefresh}
             disabled={refreshing}
-            title="Refresh now"
+            title={isMac ? "Refresh now (⌘R)" : "Refresh now (Ctrl+R)"}
           >
             <RefreshCw size={13} className={refreshing ? "spin" : ""} />
           </button>
@@ -401,8 +504,12 @@ export const App: React.FC = () => {
             onClick={handleTogglePin}
             title={
               data.settings.pinWindow
-                ? "Unpin window (hide on blur)"
-                : "Pin flyout window open"
+                ? isMac
+                  ? "Unpin window (⌘P)"
+                  : "Unpin window (Ctrl+P)"
+                : isMac
+                  ? "Pin flyout open (⌘P)"
+                  : "Pin flyout open (Ctrl+P)"
             }
           >
             {data.settings.pinWindow ? <Pin size={13} /> : <PinOff size={13} />}
@@ -427,6 +534,7 @@ export const App: React.FC = () => {
           type="button"
           className={`nav-tab ${tab === "live" ? "is-active" : ""}`}
           onClick={() => setTab("live")}
+          title={isMac ? "Live Quota (⌘1)" : "Live Quota (Ctrl+1)"}
         >
           <Activity size={13} />
           <span>Live Quota</span>
@@ -435,6 +543,7 @@ export const App: React.FC = () => {
           type="button"
           className={`nav-tab ${tab === "manual" ? "is-active" : ""}`}
           onClick={() => setTab("manual")}
+          title={isMac ? "My Arsenal (⌘2)" : "My Arsenal (Ctrl+2)"}
         >
           <SlidersHorizontal size={13} />
           <span>My Arsenal</span>
@@ -446,6 +555,7 @@ export const App: React.FC = () => {
           type="button"
           className={`nav-tab ${tab === "settings" ? "is-active" : ""}`}
           onClick={() => setTab("settings")}
+          title={isMac ? "Settings (⌘,)" : "Settings (Ctrl+3)"}
         >
           <Settings size={13} />
           <span>Settings</span>
@@ -494,6 +604,9 @@ export const App: React.FC = () => {
             }
             claudeBridgeInstalled={data.claudeBridgeInstalled}
             refreshing={refreshing}
+            density={hudDensity}
+            filterId={providerFilterId}
+            onFilterChange={setProviderFilterId}
             onRefresh={handleRefresh}
             onToggleClaudeBridge={handleToggleClaudeBridge}
             onJumpToManual={() => setTab("manual")}
@@ -515,9 +628,12 @@ export const App: React.FC = () => {
             settings={data.settings}
             autostartEnabled={data.autostartEnabled}
             claudeBridgeInstalled={data.claudeBridgeInstalled}
+            cliDiagnostics={data.cliDiagnostics}
+            rescanning={refreshing}
             onUpdateSettings={handleUpdateSettings}
             onToggleAutostart={handleToggleAutostart}
             onToggleClaudeBridge={handleToggleClaudeBridge}
+            onRescanClis={handleRefresh}
             onPlayTestSound={handlePlayTestSound}
             onSendTestAlert={handleSendTestAlert}
             onSaveBackupFile={handleSaveBackupFile}

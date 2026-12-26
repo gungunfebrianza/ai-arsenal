@@ -428,7 +428,9 @@ export const ArsenalSlidebar: React.FC<ArsenalSlidebarProps> = React.memo(
                       / {formatUnitValue(safeMax, unit)}
                     </span>
                   )}
-                  <span className="sb-value-pct">
+                  <span
+                    className={`sb-value-pct ${isLowHealth ? "is-low" : isWarnHealth ? "is-warn" : ""}`}
+                  >
                     {pctDisplay}% {displayMode === "remaining" ? "left" : "used"}
                   </span>
                 </button>

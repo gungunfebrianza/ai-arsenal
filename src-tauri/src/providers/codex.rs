@@ -15,8 +15,13 @@ use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{oneshot, Mutex, Notify};
 use tokio::task::JoinHandle;
 
-use crate::models::{AppSettings, ProviderMetric, ProviderSnapshot, QuotaBucket, QuotaGroup};
-use crate::providers::{configure_cli_command, resolve_cli_binary, user_home_dir, UsageProvider};
+use crate::models::{
+    AppSettings, CliDiagnostic, ProviderMetric, ProviderSnapshot, QuotaBucket, QuotaGroup,
+};
+use crate::providers::{
+    configure_cli_command, format_display_path, is_executable_file, resolve_cli_binary,
+    user_home_dir, UsageProvider,
+};
 
 pub struct CodexProvider;
 
@@ -227,6 +232,17 @@ fn resolve_codex_binary(settings: &AppSettings) -> PathBuf {
         "codex",
         &candidates,
     )
+}
+
+pub fn detect_codex_diagnostic(settings: &AppSettings) -> CliDiagnostic {
+    let bin = resolve_codex_binary(settings);
+    let found = is_executable_file(&bin);
+    CliDiagnostic {
+        id: "codex".to_string(),
+        label: "OpenAI Codex CLI (codex)".to_string(),
+        found,
+        resolved_path: found.then(|| format_display_path(&bin)),
+    }
 }
 
 async fn connect_codex(binary: &PathBuf) -> Result<PersistentCodexConn, String> {

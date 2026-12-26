@@ -1,13 +1,13 @@
 import React, { useEffect, useMemo, useState } from "react";
 import {
-  ArrowDown,
-  ArrowUp,
+  AlertTriangle,
   Bell,
   Bot,
   Cpu,
   Edit3,
   Flame,
   Globe,
+  GripVertical,
   Layers,
   LayoutGrid,
   List,
@@ -16,6 +16,7 @@ import {
   Sparkles,
   Terminal,
   Trash2,
+  Wallet,
   X,
   Zap,
 } from "lucide-react";
@@ -179,6 +180,8 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [form, setForm] = useState<ManualServiceInput>(DEFAULT_FORM);
   const [saving, setSaving] = useState(false);
+  const [draggingId, setDraggingId] = useState<string | null>(null);
+  const [dragOverId, setDragOverId] = useState<string | null>(null);
 
   // Escape closes the drawer without hiding the flyout window
   useEffect(() => {
@@ -278,6 +281,7 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
     setDraftValues((prev) => ({ ...prev, [id]: val }));
     await onUpdateValue(id, val);
     setDraftValues((prev) => {
+      if (prev[id] !== val) return prev;
       const next = { ...prev };
       delete next[id];
       return next;
@@ -298,6 +302,42 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
     ids.splice(nextIdx, 0, moved);
     await onReorder(ids);
   };
+
+  const handleDropReorder = async (sourceId: string, targetId: string) => {
+    setDraggingId(null);
+    setDragOverId(null);
+    if (sourceId === targetId) return;
+    const ids = services.map((s) => s.id);
+    const fromIdx = ids.indexOf(sourceId);
+    const toIdx = ids.indexOf(targetId);
+    if (fromIdx < 0 || toIdx < 0) return;
+    const [moved] = ids.splice(fromIdx, 1);
+    ids.splice(toIdx, 0, moved);
+    await onReorder(ids);
+  };
+
+  const poolSummary = useMemo(() => {
+    if (services.length === 0) return null;
+    let usdRemaining = 0;
+    let usdCount = 0;
+    let lowCount = 0;
+    for (const s of services) {
+      const val =
+        draftValues[s.id] !== undefined ? draftValues[s.id] : s.currentValue;
+      const ratio = Math.max(0, Math.min(1, val / Math.max(1, s.maxValue)));
+      const remRatio = s.displayMode === "remaining" ? ratio : 1 - ratio;
+      const threshold = (s.alertBelowPct ?? 20) / 100;
+      if (remRatio <= threshold) lowCount += 1;
+      if (s.unit === "usd") {
+        usdCount += 1;
+        usdRemaining +=
+          s.displayMode === "remaining"
+            ? val
+            : Math.max(0, s.maxValue - val);
+      }
+    }
+    return { usdRemaining, usdCount, lowCount };
+  }, [services, draftValues]);
 
   const trackedCountLabel = useMemo(() => {
     if (services.length === 0) return "No custom AI services yet";
@@ -368,19 +408,88 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
         </div>
       )}
 
+      {poolSummary && (poolSummary.usdCount > 0 || poolSummary.lowCount > 0) && (
+        <div className="pool-summary-strip">
+          {poolSummary.usdCount > 0 && (
+            <span className="pool-stat-pill">
+              <Wallet size={11} />
+              <strong>${poolSummary.usdRemaining.toFixed(2)}</strong>
+              <span>prepaid left</span>
+            </span>
+          )}
+          {poolSummary.lowCount > 0 ? (
+            <span className="pool-stat-pill is-warn">
+              <AlertTriangle size={11} />
+              <strong>{poolSummary.lowCount}</strong>
+              <span>low balance</span>
+            </span>
+          ) : (
+            <span className="pool-stat-pill is-ok">
+              <span>All pools healthy</span>
+            </span>
+          )}
+        </div>
+      )}
+
       {services.map((svc, idx) => {
         const activeValue =
           draftValues[svc.id] !== undefined
             ? draftValues[svc.id]
             : svc.currentValue;
+        const isDraggingCard = draggingId === svc.id;
+        const isDropTarget =
+          dragOverId === svc.id && draggingId !== null && draggingId !== svc.id;
         return (
           <article
             key={svc.id}
-            className={`manual-card ${compactView ? "is-compact-card" : ""}`}
+            className={`manual-card ${compactView ? "is-compact-card" : ""} ${isDraggingCard ? "is-card-dragging" : ""} ${isDropTarget ? "is-drop-target" : ""}`}
             style={{ "--card-accent": svc.accentColor } as React.CSSProperties}
+            draggable={services.length > 1}
+            onDragStart={(e) => {
+              setDraggingId(svc.id);
+              e.dataTransfer.effectAllowed = "move";
+              e.dataTransfer.setData("text/plain", svc.id);
+            }}
+            onDragOver={(e) => {
+              if (!draggingId || draggingId === svc.id) return;
+              e.preventDefault();
+              e.dataTransfer.dropEffect = "move";
+              if (dragOverId !== svc.id) setDragOverId(svc.id);
+            }}
+            onDragLeave={() => {
+              if (dragOverId === svc.id) setDragOverId(null);
+            }}
+            onDrop={(e) => {
+              e.preventDefault();
+              const src = draggingId || e.dataTransfer.getData("text/plain");
+              if (src) handleDropReorder(src, svc.id);
+            }}
+            onDragEnd={() => {
+              setDraggingId(null);
+              setDragOverId(null);
+            }}
           >
             <div className="manual-card-head">
               <div className="manual-card-identity">
+                {services.length > 1 && (
+                  <button
+                    type="button"
+                    className="drag-grip-btn"
+                    title="Drag card to reorder (or press ↑ / ↓)"
+                    aria-label={`Reorder ${svc.name}`}
+                    onKeyDown={(e) => {
+                      if (e.key === "ArrowUp") {
+                        e.preventDefault();
+                        handleMove(idx, -1);
+                      } else if (e.key === "ArrowDown") {
+                        e.preventDefault();
+                        handleMove(idx, 1);
+                      }
+                    }}
+                  >
+                    <GripVertical size={12} />
+                  </button>
+                )}
                 <div className="manual-icon-badge">
                   {renderServiceIcon(svc.iconKey, 14)}
                 </div>
@@ -409,29 +518,7 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
                 </div>
               </div>
 
-              <div className="manual-card-actions">
-                {services.length > 1 && (
-                  <>
-                    <button
-                      type="button"
-                      className="icon-ghost-btn"
-                      disabled={idx === 0}
-                      onClick={() => handleMove(idx, -1)}
-                      title="Move up"
-                    >
-                      <ArrowUp size={11} />
-                    </button>
-                    <button
-                      type="button"
-                      className="icon-ghost-btn"
-                      disabled={idx === services.length - 1}
-                      onClick={() => handleMove(idx, 1)}
-                      title="Move down"
-                    >
-                      <ArrowDown size={11} />
-                    </button>
-                  </>
-                )}
+              <div className="manual-action-capsule">
                 <button
                   type="button"
                   className="icon-ghost-btn"

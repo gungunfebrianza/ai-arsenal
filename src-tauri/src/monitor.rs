@@ -13,10 +13,10 @@ use tauri_plugin_notification::NotificationExt;
 use tokio::sync::{mpsc, Mutex, Notify};
 
 use crate::models::{
-    AppSettings, BurnRateStats, DashboardPayload, ExpiringQuotaInfo, HistorySample, ManualService,
-    ProviderSnapshot, QuotaBucket, ResetReminderState,
+    AppSettings, BurnRateStats, CliDiagnostic, DashboardPayload, ExpiringQuotaInfo, HistorySample,
+    ManualService, ProviderSnapshot, QuotaBucket, ResetReminderState,
 };
-use crate::providers::build_live_providers;
+use crate::providers::{build_live_providers, collect_cli_diagnostics};
 use crate::providers::claude::{
     is_bridge_installed, telemetry_file_path, upgrade_bridge_plugin_if_outdated, TELEMETRY_FILENAME,
 };
@@ -65,6 +65,7 @@ pub struct SharedInner {
     pub manual_services: Vec<ManualService>,
     pub history: Vec<HistorySample>,
     pub cached_burn_rates: Vec<BurnRateStats>,
+    pub cli_diagnostics: Vec<CliDiagnostic>,
     pub settings: AppSettings,
     pub last_poll_at: Option<String>,
     pub autostart_enabled_cache: Option<bool>,
@@ -96,6 +97,7 @@ impl AppState {
         let manual_services = storage.load_manual_services();
         let history = storage.load_history();
         let cached_burn_rates = compute_burn_rates(&history);
+        let cli_diagnostics = collect_cli_diagnostics(&settings);
         let reset_reminders_sent = storage.load_reset_reminder_state();
         upgrade_bridge_plugin_if_outdated();
         let claude_bridge_installed_cache = is_bridge_installed();
@@ -107,6 +109,7 @@ impl AppState {
                 manual_services,
                 history,
                 cached_burn_rates,
+                cli_diagnostics,
                 settings,
                 last_poll_at: None,
                 autostart_enabled_cache: None,
@@ -141,6 +144,7 @@ impl AppState {
             manual_services: guard.manual_services.clone(),
             burn_rates: guard.cached_burn_rates.clone(),
             expiring_quotas,
+            cli_diagnostics: guard.cli_diagnostics.clone(),
             settings: guard.settings.clone(),
             autostart_enabled,
             claude_bridge_installed: guard.claude_bridge_installed_cache,
@@ -785,7 +789,6 @@ async fn apply_snapshots(
     let mut alerts_to_send: Vec<(String, String, SoundCue)> = Vec::new();
     let (
         storage_handle,
-        snapshot_rev,
         history_to_save,
         reminders_to_save,
         settings_snapshot,
@@ -793,7 +796,6 @@ async fn apply_snapshots(
     ) = {
         let mut guard = state.inner.lock().await;
         guard.revision = guard.revision.wrapping_add(1);
-        let snapshot_rev = guard.revision;
         guard.providers = snapshots.clone();
         guard.last_poll_at = Some(now_str);
 
@@ -813,7 +815,8 @@ async fn apply_snapshots(
             AppStorage::record_snapshot_history(&mut history_clone, &fresh_snapshots);
         let history_to_save = if history_changed {
             guard.cached_burn_rates = compute_burn_rates(&history_clone);
-            Some(history_clone.clone())
+            let seq = guard.storage.next_history_seq();
+            Some((seq, history_clone.clone()))
         } else {
             None
         };
@@ -890,7 +893,6 @@ async fn apply_snapshots(
 
         (
             guard.storage.clone(),
-            snapshot_rev,
             history_to_save,
             reminders_to_save,
             guard.settings.clone(),
@@ -899,9 +901,9 @@ async fn apply_snapshots(
     };
 
     // Persist off-lock on a blocking pool thread so APFS `sync_all()` never stalls Tokio workers;
-    // monotonic `snapshot_rev` guarantees a delayed poll never overwrites a newer `clear_history`.
-    if let Some(hist) = history_to_save {
-        let _ = storage_handle.save_history_async(snapshot_rev, hist).await;
+    // dedicated `AtomicU64` sequence guarantees a delayed poll never overwrites a newer `clear_history`.
+    if let Some((seq, hist)) = history_to_save {
+        let _ = storage_handle.save_history_async(seq, hist).await;
     }
     if let Some(rem) = reminders_to_save {
         let _ = storage_handle.save_reset_reminder_state_async(rem).await;
@@ -944,6 +946,10 @@ pub async fn poll_once(app: &AppHandle) -> DashboardPayload {
     };
 
     let live_providers = build_live_providers();
+    let cfg_for_diag = settings_snapshot.clone();
+    let diag_handle =
+        tokio::task::spawn_blocking(move || collect_cli_diagnostics(&cfg_for_diag));
+
     let mut handles = Vec::with_capacity(live_providers.len());
     for provider in live_providers {
         let cfg = settings_snapshot.clone();
@@ -955,6 +961,11 @@ pub async fn poll_once(app: &AppHandle) -> DashboardPayload {
         if let Ok(snap) = h.await {
             snapshots.push(snap);
         }
+    }
+
+    if let Ok(diags) = diag_handle.await {
+        let mut guard = state.inner.lock().await;
+        guard.cli_diagnostics = diags;
     }
 
     apply_snapshots(app, snapshots, None).await

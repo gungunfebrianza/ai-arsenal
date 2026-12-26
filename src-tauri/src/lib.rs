@@ -257,7 +257,7 @@ fn clean_settings(mut settings: AppSettings) -> AppSettings {
     }
     if !matches!(
         settings.theme.as_str(),
-        "obsidian" | "midnight" | "light" | "system"
+        "obsidian" | "midnight" | "glass" | "light" | "system"
     ) {
         settings.theme = "obsidian".to_string();
     }
@@ -798,17 +798,18 @@ async fn set_claude_bridge(app: AppHandle, enabled: bool) -> Result<DashboardPay
 async fn clear_usage_history(app: AppHandle) -> Result<DashboardPayload, String> {
     let state = app.state::<AppState>();
     let _write_guard = state.write_lock.lock().await;
-    let (storage, clear_rev) = {
+    let (storage, clear_seq) = {
         let guard = state.inner.lock().await;
-        (guard.storage.clone(), guard.revision.wrapping_add(1))
+        let seq = guard.storage.next_history_seq();
+        (guard.storage.clone(), seq)
     };
-    storage.clear_history_async(clear_rev).await?;
+    storage.clear_history_async(clear_seq).await?;
 
     {
         let mut guard = state.inner.lock().await;
         guard.history.clear();
         guard.cached_burn_rates.clear();
-        guard.revision = guard.revision.wrapping_add(1).max(clear_rev);
+        guard.revision = guard.revision.wrapping_add(1);
     }
 
     Ok(state.build_payload(&app).await)

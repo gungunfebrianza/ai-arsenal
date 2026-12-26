@@ -15,7 +15,8 @@ export function createDemoPayload(): DashboardPayload {
   const params = new URLSearchParams(window.location.search);
   const themeParam = params.get("theme") as ThemeMode | null;
   const theme: ThemeMode =
-    themeParam && ["obsidian", "midnight", "light", "system"].includes(themeParam)
+    themeParam &&
+    ["obsidian", "midnight", "glass", "light", "system"].includes(themeParam)
       ? themeParam
       : "obsidian";
 
@@ -47,6 +48,26 @@ export function createDemoPayload(): DashboardPayload {
       codexPathOverride: null,
     },
     expiringQuotas: [],
+    cliDiagnostics: [
+      {
+        id: "antigravity",
+        label: "Antigravity CLI (agy)",
+        found: true,
+        resolvedPath: "~/.local/bin/agy",
+      },
+      {
+        id: "codex",
+        label: "OpenAI Codex CLI (codex)",
+        found: true,
+        resolvedPath: "~/.local/bin/codex",
+      },
+      {
+        id: "claude",
+        label: "Claude Code (~/.claude)",
+        found: true,
+        resolvedPath: "~/.claude",
+      },
+    ],
     providers: [
       {
         id: "antigravity",

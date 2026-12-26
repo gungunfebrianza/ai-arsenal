@@ -11,9 +11,10 @@ use chrono::{DateTime, Duration, Local, NaiveDate, Utc};
 use serde::Deserialize;
 
 use crate::models::{
-    AppSettings, DailyActivityPoint, ProviderMetric, ProviderSnapshot, QuotaBucket, QuotaGroup,
+    AppSettings, CliDiagnostic, DailyActivityPoint, ProviderMetric, ProviderSnapshot, QuotaBucket,
+    QuotaGroup,
 };
-use crate::providers::{user_home_dir, UsageProvider};
+use crate::providers::{format_display_path, user_home_dir, UsageProvider};
 
 pub struct ClaudeProvider;
 
@@ -145,6 +146,19 @@ pub fn telemetry_file_path() -> Option<PathBuf> {
 
 pub fn is_bridge_installed() -> bool {
     bridge_plugin_path().map(|p| p.exists()).unwrap_or(false)
+}
+
+pub fn detect_claude_diagnostic() -> CliDiagnostic {
+    let home = claude_home();
+    let found = home.as_ref().map(|p| p.exists()).unwrap_or(false);
+    CliDiagnostic {
+        id: "claude".to_string(),
+        label: "Claude Code (~/.claude)".to_string(),
+        found,
+        resolved_path: home
+            .filter(|p| p.exists())
+            .map(|p| format_display_path(&p)),
+    }
 }
 
 pub fn install_bridge_plugin() -> Result<PathBuf, String> {

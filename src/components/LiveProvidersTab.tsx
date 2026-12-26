@@ -14,6 +14,7 @@ import {
   ShieldCheck,
   Sparkles,
   Terminal,
+  X,
 } from "lucide-react";
 import type {
   BurnRateStats,
@@ -24,7 +25,11 @@ import type {
 } from "../types";
 import { formatHoursShort, getHealthColor } from "../utils/format";
 import { CountdownText, useWallClockMs } from "./ClockText";
+import { ResetHorizon } from "./ResetHorizon";
 import { Sparkline } from "./Sparkline";
+import { TacticalAdvisor } from "./TacticalAdvisor";
+
+export type HudDensity = "bento" | "detailed";
 
 interface LiveProvidersTabProps {
   providers: ProviderSnapshot[];
@@ -33,22 +38,33 @@ interface LiveProvidersTabProps {
   resetWatchActive: boolean;
   claudeBridgeInstalled: boolean;
   refreshing: boolean;
+  density: HudDensity;
+  filterId: string;
+  onFilterChange: (id: string) => void;
   onRefresh: () => void;
   onToggleClaudeBridge: (enabled: boolean) => Promise<void>;
   onJumpToManual: () => void;
 }
 
-const SEGMENTS = 20;
-const SEGMENT_INDICES = Array.from({ length: SEGMENTS }, (_, i) => i);
+const SEGMENTS_DETAILED = 20;
+const SEGMENTS_BENTO = 12;
+const SEGMENT_INDICES_DETAILED = Array.from(
+  { length: SEGMENTS_DETAILED },
+  (_, i) => i,
+);
+const SEGMENT_INDICES_BENTO = Array.from(
+  { length: SEGMENTS_BENTO },
+  (_, i) => i,
+);
 
 function providerIcon(id: string) {
   switch (id) {
     case "codex":
-      return <Terminal size={14} />;
+      return <Terminal size={13} />;
     case "claude":
-      return <Bot size={14} />;
+      return <Bot size={13} />;
     default:
-      return <Sparkles size={14} />;
+      return <Sparkles size={13} />;
   }
 }
 
@@ -117,13 +133,16 @@ function formatCompactTokens(n: number): string {
 const DailyActivityBars: React.FC<{
   points: DailyActivityPoint[];
   accentColor: string;
-}> = React.memo(({ points, accentColor }) => {
+  compact?: boolean;
+}> = React.memo(({ points, accentColor, compact = false }) => {
+  const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
   const maxTokens = points.reduce((m, p) => Math.max(m, p.tokens), 0);
   const totalTurns = points.reduce((s, p) => s + p.turns, 0);
+  const hovered = hoveredIdx !== null ? points[hoveredIdx] : null;
 
   return (
     <div
-      className="activity-bars-card"
+      className={`activity-bars-card ${compact ? "is-compact" : ""}`}
       style={{ "--bar-accent": accentColor } as React.CSSProperties}
     >
       <div className="activity-bars-head">
@@ -131,23 +150,43 @@ const DailyActivityBars: React.FC<{
           <BarChart3 size={11} />
           <span>7-Day Activity</span>
         </span>
-        <span className="activity-bars-summary">
-          {totalTurns} {totalTurns === 1 ? "turn" : "turns"}
-          {maxTokens > 0 ? ` · peak ${formatCompactTokens(maxTokens)}` : ""}
+        <span
+          className={`activity-bars-summary ${hovered ? "is-inspecting" : ""}`}
+        >
+          {hovered ? (
+            <>
+              <strong>{hovered.label === "Today" ? "Today" : hovered.date.slice(5)}</strong>
+              {" · "}
+              {formatCompactTokens(hovered.tokens)}
+              {" · "}
+              {hovered.turns}t
+            </>
+          ) : (
+            <>
+              {totalTurns} {totalTurns === 1 ? "turn" : "turns"}
+              {maxTokens > 0 ? ` · peak ${formatCompactTokens(maxTokens)}` : ""}
+            </>
+          )}
         </span>
       </div>
       <div className="activity-bars-grid">
-        {points.map((pt) => {
+        {points.map((pt, idx) => {
           const pct =
             maxTokens > 0 && pt.tokens > 0
               ? Math.max(10, Math.round((pt.tokens / maxTokens) * 100))
               : 4;
           const isToday = pt.label === "Today";
+          const isActive = hoveredIdx === idx;
           return (
             <div
               key={pt.date}
-              className={`activity-bar-col ${isToday ? "is-today" : ""}`}
-              title={`${pt.date}: ${formatCompactTokens(pt.tokens)} tokens (${pt.turns} turns)`}
+              className={`activity-bar-col ${isToday ? "is-today" : ""} ${isActive ? "is-hovered" : ""}`}
+              tabIndex={0}
+              onMouseEnter={() => setHoveredIdx(idx)}
+              onMouseLeave={() => setHoveredIdx(null)}
+              onFocus={() => setHoveredIdx(idx)}
+              onBlur={() => setHoveredIdx(null)}
+              aria-label={`${pt.date}: ${formatCompactTokens(pt.tokens)} tokens, ${pt.turns} turns`}
             >
               <div className="activity-bar-track">
                 <div
@@ -170,16 +209,133 @@ const BucketCard: React.FC<{
   bucket: QuotaBucket;
   stats?: BurnRateStats;
   expiring?: ExpiringQuotaInfo;
-}> = React.memo(({ bucket, stats, expiring }) => {
+  bento?: boolean;
+}> = React.memo(({ bucket, stats, expiring, bento = false }) => {
+  const nowMs = useWallClockMs();
   const pct = Math.max(0, Math.min(100, bucket.remainingFraction * 100));
   const color = getHealthColor(bucket.remainingFraction);
-  const litCount = Math.round(bucket.remainingFraction * SEGMENTS);
-  const windowLabel =
+  const segCount = bento ? SEGMENTS_BENTO : SEGMENTS_DETAILED;
+  const segIndices = bento ? SEGMENT_INDICES_BENTO : SEGMENT_INDICES_DETAILED;
+  const litCount = Math.round(bucket.remainingFraction * segCount);
+
+  const windowShort =
     bucket.window === "5h"
-      ? "5-HOUR WINDOW"
+      ? "5H WINDOW"
       : bucket.window === "weekly"
         ? "WEEKLY CAP"
         : bucket.window.toUpperCase();
+
+  const hoursUntilReset = useMemo(() => {
+    if (!bucket.resetTime || bucket.expired) return null;
+    const ts = Date.parse(bucket.resetTime);
+    if (Number.isNaN(ts)) return null;
+    const hrs = (ts - nowMs) / 3_600_000;
+    return hrs > 0 ? hrs : null;
+  }, [bucket.resetTime, bucket.expired, nowMs]);
+
+  const burnRate = stats?.percentPerHour ?? 0;
+  const depletesBeforeReset =
+    burnRate > 0.15 &&
+    stats?.estimatedHoursLeft !== null &&
+    stats?.estimatedHoursLeft !== undefined &&
+    hoursUntilReset !== null &&
+    stats.estimatedHoursLeft < hoursUntilReset;
+
+  const sparkPoints =
+    stats && stats.sparkline.length > 0
+      ? stats.sparkline
+      : [bucket.remainingFraction, bucket.remainingFraction];
+
+  if (bento) {
+    return (
+      <div
+        className={`bucket-card is-bento ${bucket.expired ? "is-expired" : ""} ${expiring ? "is-expiring-soon" : ""}`}
+        style={{ "--bucket-accent": color } as React.CSSProperties}
+      >
+        <div className="bento-head">
+          <div className="bucket-pill-row">
+            <span className="bucket-window-pill">{windowShort}</span>
+            {expiring && (
+              <span
+                className={`bucket-reset-badge ${expiring.milestoneHour <= 12 ? "is-hourly" : ""}`}
+                title="Unused quota expiring soon — alerts active"
+              >
+                <BellRing size={8} />
+              </span>
+            )}
+          </div>
+          <div className="bucket-pct is-bento" style={{ color }}>
+            {pct.toFixed(pct < 10 ? 1 : 0)}
+            <span className="bucket-pct-sym">%</span>
+          </div>
+        </div>
+
+        <div className="bucket-bar-track is-bento" aria-hidden="true">
+          {segIndices.map((idx) => {
+            const lit = idx < litCount;
+            return (
+              <span
+                key={idx}
+                className={`bucket-seg ${lit ? "is-lit" : ""}`}
+                style={
+                  lit
+                    ? {
+                        backgroundColor: color,
+                        opacity: 0.45 + (0.55 * (idx + 1)) / segCount,
+                      }
+                    : undefined
+                }
+              />
+            );
+          })}
+        </div>
+
+        <div className="bento-foot">
+          <div className="bento-meta-col">
+            <span className="bento-stat-line">
+              <Clock size={9} />
+              <CountdownText
+                isoTime={bucket.resetTime}
+                expired={bucket.expired}
+                compact
+                fallback="Idle"
+              />
+            </span>
+            <span
+              className={`bento-stat-line ${depletesBeforeReset ? "is-danger" : "is-muted"}`}
+            >
+              <Flame size={9} />
+              {burnRate > 0.15 ? (
+                <span>
+                  -{burnRate.toFixed(1)}%/h
+                  {depletesBeforeReset ? " !" : ""}
+                </span>
+              ) : (
+                <span>Steady</span>
+              )}
+            </span>
+          </div>
+          <div
+            className="bucket-spark-wrap is-bento"
+            title={
+              depletesBeforeReset
+                ? "Current burn rate projects depletion before reset"
+                : "Recent trend & projected trajectory"
+            }
+          >
+            <Sparkline
+              points={sparkPoints}
+              color={color}
+              width={64}
+              height={20}
+              burnRatePctPerHr={burnRate}
+              hoursUntilReset={hoursUntilReset}
+            />
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div
@@ -189,7 +345,7 @@ const BucketCard: React.FC<{
       <div className="bucket-top">
         <div className="bucket-meta">
           <div className="bucket-pill-row">
-            <span className="bucket-window-pill">{windowLabel}</span>
+            <span className="bucket-window-pill">{windowShort}</span>
             {expiring && (
               <span
                 className={`bucket-reset-badge ${expiring.milestoneHour <= 12 ? "is-hourly" : ""}`}
@@ -203,6 +359,14 @@ const BucketCard: React.FC<{
                 </span>
               </span>
             )}
+            {depletesBeforeReset && (
+              <span
+                className="bucket-deplete-badge"
+                title="At current pace, quota is projected to hit 0% before reset"
+              >
+                DEPLETES EARLY
+              </span>
+            )}
           </div>
           <span className="bucket-name">{bucket.name}</span>
         </div>
@@ -213,7 +377,7 @@ const BucketCard: React.FC<{
       </div>
 
       <div className="bucket-bar-track" aria-hidden="true">
-        {SEGMENT_INDICES.map((idx) => {
+        {segIndices.map((idx) => {
           const lit = idx < litCount;
           return (
             <span
@@ -223,7 +387,7 @@ const BucketCard: React.FC<{
                 lit
                   ? {
                       backgroundColor: color,
-                      opacity: 0.45 + (0.55 * (idx + 1)) / SEGMENTS,
+                      opacity: 0.45 + (0.55 * (idx + 1)) / segCount,
                     }
                   : undefined
               }
@@ -243,9 +407,9 @@ const BucketCard: React.FC<{
           </div>
           <div className="bucket-stat-line is-muted">
             <Flame size={11} />
-            {stats && stats.percentPerHour > 0.15 ? (
+            {stats && burnRate > 0.15 ? (
               <span>
-                -{stats.percentPerHour.toFixed(1)}%/hr
+                -{burnRate.toFixed(1)}%/hr
                 {stats.estimatedHoursLeft !== null
                   ? ` · ~${formatHoursShort(stats.estimatedHoursLeft)} left`
                   : ""}
@@ -260,14 +424,19 @@ const BucketCard: React.FC<{
           </div>
         </div>
 
-        <div className="bucket-spark-wrap" title="Recent remaining quota trend">
+        <div
+          className="bucket-spark-wrap"
+          title={
+            depletesBeforeReset
+              ? "Dashed red line indicates projected depletion before reset"
+              : "Recent remaining quota trend & forecast"
+          }
+        >
           <Sparkline
-            points={
-              stats && stats.sparkline.length > 0
-                ? stats.sparkline
-                : [bucket.remainingFraction, bucket.remainingFraction]
-            }
+            points={sparkPoints}
             color={color}
+            burnRatePctPerHr={burnRate}
+            hoursUntilReset={hoursUntilReset}
           />
         </div>
       </div>
@@ -340,12 +509,13 @@ export const LiveProvidersTab: React.FC<LiveProvidersTabProps> = ({
   resetWatchActive,
   claudeBridgeInstalled,
   refreshing,
+  density,
+  filterId,
+  onFilterChange,
   onRefresh,
   onToggleClaudeBridge,
   onJumpToManual,
 }) => {
-  const [filterId, setFilterId] = useState<string>("all");
-
   const burnMap = useMemo(
     () => new Map(burnRates.map((b) => [b.bucketId, b])),
     [burnRates],
@@ -360,6 +530,11 @@ export const LiveProvidersTab: React.FC<LiveProvidersTabProps> = ({
   );
 
   const activeExpiring = resetWatchActive ? expiringQuotas : [];
+  const isBento = density === "bento";
+
+  const toggleFocus = (pid: string) => {
+    onFilterChange(filterId === pid ? "all" : pid);
+  };
 
   if (providers.length === 0) {
     return (
@@ -381,8 +556,12 @@ export const LiveProvidersTab: React.FC<LiveProvidersTabProps> = ({
   return (
     <div className="tab-stack">
       {/* Arsenal Pulse — 0.5-second glance strip across all live providers */}
-      <div className="pulse-strip" role="tablist" aria-label="Provider quick filter">
-        {providers.map((p) => {
+      <div
+        className="pulse-strip"
+        role="tablist"
+        aria-label="Provider quick filter"
+      >
+        {providers.map((p, idx) => {
           const activeBuckets = p.groups
             .flatMap((g) => g.buckets)
             .filter((b) => !b.expired);
@@ -397,6 +576,7 @@ export const LiveProvidersTab: React.FC<LiveProvidersTabProps> = ({
           const ringColor =
             minFrac !== null ? getHealthColor(minFrac) : p.accentColor;
           const isSelected = filterId === p.id;
+          const isDimmed = filterId !== "all" && !isSelected;
           const subText = isError
             ? "Offline"
             : minFrac !== null
@@ -409,13 +589,13 @@ export const LiveProvidersTab: React.FC<LiveProvidersTabProps> = ({
             <button
               key={p.id}
               type="button"
-              className={`pulse-card ${isSelected ? "is-selected" : ""}`}
+              className={`pulse-card ${isSelected ? "is-selected" : ""} ${isDimmed ? "is-dimmed" : ""}`}
               style={{ "--pulse-accent": p.accentColor } as React.CSSProperties}
-              onClick={() => setFilterId(isSelected ? "all" : p.id)}
+              onClick={() => toggleFocus(p.id)}
               title={
                 isSelected
-                  ? "Click to show all providers"
-                  : `Focus ${shortProviderLabel(p)}`
+                  ? `Showing ${shortProviderLabel(p)} only — click or press 0 to show all`
+                  : `Focus ${shortProviderLabel(p)} (shortcut: ${idx + 1})`
               }
             >
               <MiniRadialGauge
@@ -427,40 +607,36 @@ export const LiveProvidersTab: React.FC<LiveProvidersTabProps> = ({
                 <span className="pulse-name">{shortProviderLabel(p)}</span>
                 <span className="pulse-sub">{subText}</span>
               </div>
+              {isSelected && (
+                <span className="pulse-clear-chip" aria-hidden="true">
+                  <X size={9} />
+                </span>
+              )}
             </button>
           );
         })}
       </div>
 
+      {/* Tactical Agent Advisor — live optimal routing recommendation */}
+      <TacticalAdvisor
+        providers={providers}
+        burnRates={burnRates}
+        expiringQuotas={activeExpiring}
+        activeFilterId={filterId}
+        onFocusProvider={toggleFocus}
+      />
+
+      {/* Reset Horizon — logarithmic visual timeline of all active reset windows */}
+      {filterId === "all" && (
+        <ResetHorizon providers={providers} onFocusProvider={toggleFocus} />
+      )}
+
       {activeExpiring.length > 0 && (
         <ExpiringResetBanner
           items={activeExpiring}
           filterId={filterId}
-          onToggleFilter={(pid) =>
-            setFilterId((prev) => (prev === pid ? "all" : pid))
-          }
+          onToggleFilter={toggleFocus}
         />
-      )}
-
-      {filterId !== "all" && (
-        <div className="filter-active-bar">
-          <span>
-            Showing{" "}
-            <strong>
-              {shortProviderLabel(
-                providers.find((p) => p.id === filterId) ?? providers[0],
-              )}
-            </strong>{" "}
-            only
-          </span>
-          <button
-            type="button"
-            className="filter-clear-btn"
-            onClick={() => setFilterId("all")}
-          >
-            Show All ({providers.length})
-          </button>
-        </div>
       )}
 
       {visibleProviders.map((provider) => {
@@ -468,8 +644,10 @@ export const LiveProvidersTab: React.FC<LiveProvidersTabProps> = ({
         return (
           <section
             key={provider.id}
-            className="provider-panel"
-            style={{ "--prov-accent": provider.accentColor } as React.CSSProperties}
+            className={`provider-panel ${isBento ? "is-bento" : ""}`}
+            style={
+              { "--prov-accent": provider.accentColor } as React.CSSProperties
+            }
           >
             <div className="provider-header">
               <div className="provider-title-group">
@@ -486,9 +664,11 @@ export const LiveProvidersTab: React.FC<LiveProvidersTabProps> = ({
                       {provider.badge ?? (isOk ? "LIVE" : "OFFLINE")}
                     </span>
                   </div>
-                  <p className="provider-sub">
-                    {provider.sourceLabel ?? "Live local telemetry"}
-                  </p>
+                  {!isBento && (
+                    <p className="provider-sub">
+                      {provider.sourceLabel ?? "Live local telemetry"}
+                    </p>
+                  )}
                 </div>
               </div>
               <button
@@ -498,7 +678,7 @@ export const LiveProvidersTab: React.FC<LiveProvidersTabProps> = ({
                 disabled={refreshing}
                 title={`Refresh ${provider.name} now`}
               >
-                <RefreshCw size={13} className={refreshing ? "spin" : ""} />
+                <RefreshCw size={12} className={refreshing ? "spin" : ""} />
               </button>
             </div>
 
@@ -521,7 +701,9 @@ export const LiveProvidersTab: React.FC<LiveProvidersTabProps> = ({
             )}
 
             {isOk && provider.metrics.length > 0 && (
-              <div className="metric-chip-grid">
+              <div
+                className={`metric-chip-grid ${isBento ? "is-bento" : ""}`}
+              >
                 {provider.metrics.map((m) => (
                   <div key={m.label} className="metric-chip">
                     <span className="metric-chip-label">{m.label}</span>
@@ -537,38 +719,45 @@ export const LiveProvidersTab: React.FC<LiveProvidersTabProps> = ({
               <DailyActivityBars
                 points={provider.dailyActivity}
                 accentColor={provider.accentColor}
+                compact={isBento}
               />
             )}
 
             {isOk &&
-              provider.groups.map((group) => (
-                <div key={group.id} className="quota-group">
-                  <div className="quota-group-head">
-                    <span className="quota-group-name">{group.name}</span>
-                    {group.description && (
-                      <span
-                        className="quota-group-hint"
-                        title={group.description}
-                      >
-                        {group.description.replace(
-                          /^Models within this group:\s*/i,
-                          "",
-                        )}
-                      </span>
-                    )}
+              provider.groups.map((group) => {
+                const useTwoCol = isBento && group.buckets.length >= 2;
+                return (
+                  <div key={group.id} className="quota-group">
+                    <div className="quota-group-head">
+                      <span className="quota-group-name">{group.name}</span>
+                      {group.description && (
+                        <span
+                          className="quota-group-hint"
+                          title={group.description}
+                        >
+                          {group.description.replace(
+                            /^Models within this group:\s*/i,
+                            "",
+                          )}
+                        </span>
+                      )}
+                    </div>
+                    <div
+                      className={`bucket-list ${useTwoCol ? "is-bento-grid" : ""}`}
+                    >
+                      {group.buckets.map((bucket) => (
+                        <BucketCard
+                          key={bucket.id}
+                          bucket={bucket}
+                          stats={burnMap.get(bucket.id)}
+                          expiring={expiringMap.get(bucket.id)}
+                          bento={isBento}
+                        />
+                      ))}
+                    </div>
                   </div>
-                  <div className="bucket-list">
-                    {group.buckets.map((bucket) => (
-                      <BucketCard
-                        key={bucket.id}
-                        bucket={bucket}
-                        stats={burnMap.get(bucket.id)}
-                        expiring={expiringMap.get(bucket.id)}
-                      />
-                    ))}
-                  </div>
-                </div>
-              ))}
+                );
+              })}
 
             {isOk &&
               provider.id === "claude" &&

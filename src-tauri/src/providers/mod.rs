@@ -12,7 +12,7 @@ use std::sync::{Mutex as StdMutex, OnceLock};
 
 use tokio::process::Command;
 
-use crate::models::{AppSettings, ProviderSnapshot};
+use crate::models::{AppSettings, CliDiagnostic, ProviderSnapshot};
 
 static CACHED_PATH_ENV: OnceLock<StdMutex<Option<OsString>>> = OnceLock::new();
 static CACHED_CLI_BINS: OnceLock<StdMutex<HashMap<(String, Option<String>), PathBuf>>> =
@@ -92,7 +92,26 @@ pub fn expand_tilde(raw: &str) -> PathBuf {
     PathBuf::from(trimmed)
 }
 
-fn is_executable_file(path: &Path) -> bool {
+pub fn collect_cli_diagnostics(settings: &AppSettings) -> Vec<CliDiagnostic> {
+    vec![
+        antigravity::detect_agy_diagnostic(settings),
+        codex::detect_codex_diagnostic(settings),
+        claude::detect_claude_diagnostic(),
+    ]
+}
+
+/// Formats a resolved path compactly using `~` for the user's home directory on Unix/macOS.
+pub fn format_display_path(path: &Path) -> String {
+    #[cfg(not(target_os = "windows"))]
+    if let Some(home) = user_home_dir() {
+        if let Ok(rel) = path.strip_prefix(&home) {
+            return format!("~/{}", rel.display());
+        }
+    }
+    path.display().to_string()
+}
+
+pub fn is_executable_file(path: &Path) -> bool {
     let Ok(meta) = fs::metadata(path) else {
         return false;
     };

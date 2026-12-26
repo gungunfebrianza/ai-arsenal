@@ -1,4 +1,4 @@
-export type ThemeMode = "obsidian" | "midnight" | "light" | "system";
+export type ThemeMode = "obsidian" | "midnight" | "glass" | "light" | "system";
 export type NotificationSoundStyle = "chime" | "ping" | "radar" | "system";
 
 export interface QuotaBucket {
@@ -118,12 +118,20 @@ export interface AppSettings {
   codexPathOverride: string | null;
 }
 
+export interface CliDiagnostic {
+  id: string;
+  label: string;
+  found: boolean;
+  resolvedPath: string | null;
+}
+
 export interface DashboardPayload {
   revision: number;
   providers: ProviderSnapshot[];
   manualServices: ManualService[];
   burnRates: BurnRateStats[];
   expiringQuotas: ExpiringQuotaInfo[];
+  cliDiagnostics: CliDiagnostic[];
   settings: AppSettings;
   autostartEnabled: boolean;
   claudeBridgeInstalled: boolean;
