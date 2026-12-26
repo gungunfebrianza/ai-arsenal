@@ -32,7 +32,7 @@ use crate::monitor::{
 };
 use crate::providers::claude::{install_bridge_plugin, remove_bridge_plugin};
 use crate::providers::codex::{shutdown_codex_client, shutdown_codex_client_sync};
-use crate::providers::invalidate_cli_cache;
+use crate::providers::{collect_cli_diagnostics, invalidate_cli_cache};
 use crate::sound::{cleanup_sound, play_notification_sound, SoundCue};
 use crate::storage::AppStorage;
 use crate::tray_icon::render_quota_tray_icon;
@@ -410,6 +410,13 @@ async fn update_settings(
 
     if path_changed {
         invalidate_cli_cache();
+        let cfg_for_diag = cleaned.clone();
+        if let Ok(diags) =
+            tokio::task::spawn_blocking(move || collect_cli_diagnostics(&cfg_for_diag)).await
+        {
+            let mut guard = state.inner.lock().await;
+            guard.cli_diagnostics = diags;
+        }
     }
     update_tray_appearance(&app, &providers_snapshot, &cleaned, &tray_handles);
     if should_repoll {
@@ -762,6 +769,13 @@ async fn import_backup_json(app: AppHandle, json_text: String) -> Result<Dashboa
 
     if path_changed {
         invalidate_cli_cache();
+        let cfg_for_diag = cleaned_settings.clone();
+        if let Ok(diags) =
+            tokio::task::spawn_blocking(move || collect_cli_diagnostics(&cfg_for_diag)).await
+        {
+            let mut guard = state.inner.lock().await;
+            guard.cli_diagnostics = diags;
+        }
     }
     update_tray_appearance(
         &app,

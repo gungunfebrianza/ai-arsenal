@@ -6,7 +6,7 @@ import type {
   ProviderSnapshot,
 } from "../types";
 import { formatCountdownCompact, formatHoursShort } from "../utils/format";
-import { useWallClockMs } from "./ClockText";
+import { useMinuteClockMs } from "./ClockText";
 
 interface TacticalAdvisorProps {
   providers: ProviderSnapshot[];
@@ -39,7 +39,7 @@ export const TacticalAdvisor: React.FC<TacticalAdvisorProps> = React.memo(
     activeFilterId,
     onFocusProvider,
   }) => {
-    const nowMs = useWallClockMs();
+    const nowMs = useMinuteClockMs();
 
     const advice = useMemo<Advice | null>(() => {
       if (providers.length === 0) return null;

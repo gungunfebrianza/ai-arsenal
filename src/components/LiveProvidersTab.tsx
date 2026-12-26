@@ -24,7 +24,7 @@ import type {
   QuotaBucket,
 } from "../types";
 import { formatHoursShort, getHealthColor } from "../utils/format";
-import { CountdownText, useWallClockMs } from "./ClockText";
+import { CountdownText, useMinuteClockMs } from "./ClockText";
 import { ResetHorizon } from "./ResetHorizon";
 import { Sparkline } from "./Sparkline";
 import { TacticalAdvisor } from "./TacticalAdvisor";
@@ -211,7 +211,7 @@ const BucketCard: React.FC<{
   expiring?: ExpiringQuotaInfo;
   bento?: boolean;
 }> = React.memo(({ bucket, stats, expiring, bento = false }) => {
-  const nowMs = useWallClockMs();
+  const nowMs = useMinuteClockMs();
   const pct = Math.max(0, Math.min(100, bucket.remainingFraction * 100));
   const color = getHealthColor(bucket.remainingFraction);
   const segCount = bento ? SEGMENTS_BENTO : SEGMENTS_DETAILED;
@@ -449,7 +449,7 @@ const ExpiringResetBanner: React.FC<{
   filterId: string;
   onToggleFilter: (providerId: string) => void;
 }> = React.memo(({ items, filterId, onToggleFilter }) => {
-  const nowMs = useWallClockMs();
+  const nowMs = useMinuteClockMs();
   const liveItems = items.filter((item) => {
     const ts = Date.parse(item.resetTime);
     return Number.isNaN(ts) || ts > nowMs;
@@ -631,7 +631,9 @@ export const LiveProvidersTab: React.FC<LiveProvidersTabProps> = ({
         <ResetHorizon providers={providers} onFocusProvider={toggleFocus} />
       )}
 
-      {activeExpiring.length > 0 && (
+      {/* Multi-chip expiring banner only when 2+ expiring buckets need individual chips;
+          single expiring quotas are surfaced directly in TacticalAdvisor above */}
+      {activeExpiring.length >= 2 && (
         <ExpiringResetBanner
           items={activeExpiring}
           filterId={filterId}

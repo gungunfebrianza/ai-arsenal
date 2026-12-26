@@ -182,6 +182,18 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
   const [saving, setSaving] = useState(false);
   const [draggingId, setDraggingId] = useState<string | null>(null);
   const [dragOverId, setDragOverId] = useState<string | null>(null);
+  const [armedDragId, setArmedDragId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!armedDragId) return;
+    const disarm = () => setArmedDragId(null);
+    window.addEventListener("pointerup", disarm);
+    window.addEventListener("pointercancel", disarm);
+    return () => {
+      window.removeEventListener("pointerup", disarm);
+      window.removeEventListener("pointercancel", disarm);
+    };
+  }, [armedDragId]);
 
   // Escape closes the drawer without hiding the flyout window
   useEffect(() => {
@@ -444,8 +456,12 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
             key={svc.id}
             className={`manual-card ${compactView ? "is-compact-card" : ""} ${isDraggingCard ? "is-card-dragging" : ""} ${isDropTarget ? "is-drop-target" : ""}`}
             style={{ "--card-accent": svc.accentColor } as React.CSSProperties}
-            draggable={services.length > 1}
+            draggable={services.length > 1 && armedDragId === svc.id}
             onDragStart={(e) => {
+              if (armedDragId !== svc.id) {
+                e.preventDefault();
+                return;
+              }
               setDraggingId(svc.id);
               e.dataTransfer.effectAllowed = "move";
               e.dataTransfer.setData("text/plain", svc.id);
@@ -463,10 +479,12 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
               e.preventDefault();
               const src = draggingId || e.dataTransfer.getData("text/plain");
               if (src) handleDropReorder(src, svc.id);
+              setArmedDragId(null);
             }}
             onDragEnd={() => {
               setDraggingId(null);
               setDragOverId(null);
+              setArmedDragId(null);
             }}
           >
             <div className="manual-card-head">
@@ -477,6 +495,7 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
                     className="drag-grip-btn"
                     title="Drag card to reorder (or press ↑ / ↓)"
                     aria-label={`Reorder ${svc.name}`}
+                    onPointerDown={() => setArmedDragId(svc.id)}
                     onKeyDown={(e) => {
                       if (e.key === "ArrowUp") {
                         e.preventDefault();

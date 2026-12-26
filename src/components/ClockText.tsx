@@ -80,8 +80,20 @@ function getSnapshot() {
   return currentNow;
 }
 
+function getMinuteSnapshot() {
+  return Math.floor(currentNow / 60_000) * 60_000;
+}
+
 export function useWallClockMs(): number {
   return useSyncExternalStore(subscribe, getSnapshot);
+}
+
+/**
+ * Coarse 60-second wall-clock hook for layout/timeline/projection consumers so
+ * cards, sparklines, and timelines avoid unnecessary 1-second re-renders.
+ */
+export function useMinuteClockMs(): number {
+  return useSyncExternalStore(subscribe, getMinuteSnapshot);
 }
 
 export const CountdownText: React.FC<{

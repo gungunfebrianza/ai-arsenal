@@ -5,7 +5,7 @@ import {
   formatCountdownCompact,
   formatLocalResetClock,
 } from "../utils/format";
-import { useWallClockMs } from "./ClockText";
+import { useMinuteClockMs } from "./ClockText";
 
 interface ResetHorizonProps {
   providers: ProviderSnapshot[];
@@ -43,7 +43,7 @@ const TICKS = [
 
 export const ResetHorizon: React.FC<ResetHorizonProps> = React.memo(
   ({ providers, onFocusProvider }) => {
-    const nowMs = useWallClockMs();
+    const nowMs = useMinuteClockMs();
     const [hoveredId, setHoveredId] = useState<string | null>(null);
 
     const nodes = useMemo<HorizonNode[]>(() => {
