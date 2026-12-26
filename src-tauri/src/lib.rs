@@ -54,6 +54,14 @@ const MENU_QUIT: &str = "quit";
 /// Safely no-ops on older Windows versions.
 #[cfg(target_os = "windows")]
 fn apply_windows11_theme_chrome(window: &WebviewWindow, resolved_theme: &str, acrylic: bool) {
+    #[repr(C)]
+    struct Margins {
+        cx_left_width: i32,
+        cx_right_width: i32,
+        cy_top_height: i32,
+        cy_bottom_height: i32,
+    }
+
     #[link(name = "dwmapi")]
     extern "system" {
         fn DwmSetWindowAttribute(
@@ -62,6 +70,7 @@ fn apply_windows11_theme_chrome(window: &WebviewWindow, resolved_theme: &str, ac
             pv_attribute: *const std::ffi::c_void,
             cb_attribute: u32,
         ) -> i32;
+        fn DwmExtendFrameIntoClientArea(hwnd: isize, p_mar_inset: *const Margins) -> i32;
     }
 
     if let Ok(hwnd) = window.hwnd() {
@@ -100,7 +109,26 @@ fn apply_windows11_theme_chrome(window: &WebviewWindow, resolved_theme: &str, ac
         };
         let _ = window.set_background_color(Some(bg));
 
+        // Extend DWM glass sheet across frameless client area when Acrylic is active;
+        // restore 1px bottom margin when off to preserve native drop shadow without halo.
+        let margins = if acrylic_active {
+            Margins {
+                cx_left_width: -1,
+                cx_right_width: -1,
+                cy_top_height: -1,
+                cy_bottom_height: -1,
+            }
+        } else {
+            Margins {
+                cx_left_width: 0,
+                cx_right_width: 0,
+                cy_top_height: 0,
+                cy_bottom_height: 1,
+            }
+        };
+
         unsafe {
+            let _ = DwmExtendFrameIntoClientArea(hwnd.0 as isize, &margins);
             let _ = DwmSetWindowAttribute(
                 hwnd.0 as isize,
                 DWMWA_WINDOW_CORNER_PREFERENCE,
@@ -612,7 +640,7 @@ async fn upsert_manual_service(
     let state = app.state::<AppState>();
     let _write_guard = state.write_lock.lock().await;
     let now = Utc::now().to_rfc3339();
-    let (storage, services_to_save, saved_svc) = {
+    let (storage, services_to_save, saved_svc, reset_schedule_changed) = {
         let guard = state.inner.lock().await;
         let (cur_val, max_val) = sanitize_bounds(input.current_value, input.max_value);
         let unit = sanitize_unit(&input.unit);
@@ -634,11 +662,18 @@ async fn upsert_manual_service(
         let auto_renew_prompt = input.auto_renew_prompt;
 
         let mut next_services = guard.manual_services.clone();
+        let mut reset_schedule_changed = false;
         let saved_svc = if let Some(ref existing_id) = input.id {
             if let Some(existing) = next_services.iter_mut().find(|s| s.id == *existing_id) {
                 let prev_val = existing.current_value;
                 let same_unit = existing.unit == unit;
                 let same_mode = existing.display_mode == display_mode;
+                if existing.reset_at != reset_at
+                    || existing.reminder_lead_hours != reminder_lead_hours
+                    || (!existing.remind_before_reset && remind_before_reset)
+                {
+                    reset_schedule_changed = true;
+                }
                 existing.name = trimmed_name;
                 existing.subtitle = subtitle;
                 existing.icon_key = input.icon_key;
@@ -694,7 +729,12 @@ async fn upsert_manual_service(
             next_services.push(created.clone());
             Some(created)
         };
-        (guard.storage.clone(), next_services, saved_svc)
+        (
+            guard.storage.clone(),
+            next_services,
+            saved_svc,
+            reset_schedule_changed,
+        )
     };
 
     if saved_svc.is_some() {
@@ -702,11 +742,20 @@ async fn upsert_manual_service(
             .save_manual_services_async(services_to_save.clone())
             .await?;
 
-        let (providers_snap, manual_snap, settings_snap, tray_handles) = {
+        let (providers_snap, manual_snap, settings_snap, tray_handles, reminders_to_persist) = {
             let mut guard = state.inner.lock().await;
             guard.manual_services = services_to_save;
             guard.revision = guard.revision.wrapping_add(1);
+            let mut reminders_to_persist = None;
             if let Some(ref svc) = saved_svc {
+                if reset_schedule_changed
+                    && guard
+                        .reset_reminders_sent
+                        .remove(&format!("manual:{}", svc.id))
+                        .is_some()
+                {
+                    reminders_to_persist = Some(guard.reset_reminders_sent.clone());
+                }
                 let settings_clone = guard.settings.clone();
                 check_manual_service_alert(&app, svc, &settings_clone, &mut guard.alert_levels_sent);
             }
@@ -715,8 +764,12 @@ async fn upsert_manual_service(
                 guard.manual_services.clone(),
                 guard.settings.clone(),
                 guard.tray_handles.clone(),
+                reminders_to_persist,
             )
         };
+        if let Some(rem) = reminders_to_persist {
+            let _ = storage.save_reset_reminder_state_async(rem).await;
+        }
         update_tray_appearance(
             &app,
             &providers_snap,
@@ -842,21 +895,36 @@ async fn delete_manual_service(app: AppHandle, id: String) -> Result<DashboardPa
             .save_manual_services_async(services_to_save.clone())
             .await?;
 
-        let (providers_snap, manual_snap, settings_snap, tray_handles) = {
+        let (
+            providers_snap,
+            manual_snap,
+            settings_snap,
+            tray_handles,
+            reminders_to_save,
+            checkins_to_save,
+        ) = {
             let mut guard = state.inner.lock().await;
             guard.manual_services = services_to_save;
             let key = format!("manual:{}", id);
             guard.alert_levels_sent.remove(&key);
-            guard.reset_reminders_sent.remove(&key);
-            guard.stale_checkins_sent.remove(&id);
+            let rem_removed = guard.reset_reminders_sent.remove(&key).is_some();
+            let chk_removed = guard.stale_checkins_sent.remove(&id).is_some();
             guard.revision = guard.revision.wrapping_add(1);
             (
                 guard.providers.clone(),
                 guard.manual_services.clone(),
                 guard.settings.clone(),
                 guard.tray_handles.clone(),
+                rem_removed.then(|| guard.reset_reminders_sent.clone()),
+                chk_removed.then(|| guard.stale_checkins_sent.clone()),
             )
         };
+        if let Some(rem) = reminders_to_save {
+            let _ = storage.save_reset_reminder_state_async(rem).await;
+        }
+        if let Some(chk) = checkins_to_save {
+            let _ = storage.save_stale_checkins_async(chk).await;
+        }
         update_tray_appearance(
             &app,
             &providers_snap,
@@ -996,7 +1064,15 @@ async fn import_backup_json(app: AppHandle, json_text: String) -> Result<Dashboa
         .map(|s| format!("manual:{}", s.id))
         .collect();
 
-    let (providers_snapshot, manual_snapshot, should_repoll, path_changed, tray_handles) = {
+    let (
+        providers_snapshot,
+        manual_snapshot,
+        should_repoll,
+        path_changed,
+        tray_handles,
+        reminders_to_save,
+        checkins_to_save,
+    ) = {
         let mut guard = state.inner.lock().await;
         let reminder_activated =
             (!guard.settings.notifications_enabled && cleaned_settings.notifications_enabled)
@@ -1018,10 +1094,15 @@ async fn import_backup_json(app: AppHandle, json_text: String) -> Result<Dashboa
 
         guard.settings = cleaned_settings.clone();
         guard.manual_services = cleaned_services;
-        // Prune alert & check-in state for any manual services that no longer exist after import
+        // Prune alert, reminder, and check-in state for any manual services that no longer exist
         guard
             .alert_levels_sent
             .retain(|k, _| !k.starts_with("manual:") || valid_manual_keys.contains(k));
+        let rem_before = guard.reset_reminders_sent.len();
+        guard
+            .reset_reminders_sent
+            .retain(|k, _| !k.starts_with("manual:") || valid_manual_keys.contains(k));
+        let chk_before = guard.stale_checkins_sent.len();
         guard
             .stale_checkins_sent
             .retain(|k, _| valid_raw_ids.contains(k));
@@ -1032,8 +1113,19 @@ async fn import_backup_json(app: AppHandle, json_text: String) -> Result<Dashboa
             needs_poll,
             paths_changed,
             guard.tray_handles.clone(),
+            (guard.reset_reminders_sent.len() != rem_before)
+                .then(|| guard.reset_reminders_sent.clone()),
+            (guard.stale_checkins_sent.len() != chk_before)
+                .then(|| guard.stale_checkins_sent.clone()),
         )
     };
+
+    if let Some(rem) = reminders_to_save {
+        let _ = storage.save_reset_reminder_state_async(rem).await;
+    }
+    if let Some(chk) = checkins_to_save {
+        let _ = storage.save_stale_checkins_async(chk).await;
+    }
 
     if path_changed {
         invalidate_cli_cache();
@@ -1052,6 +1144,7 @@ async fn import_backup_json(app: AppHandle, json_text: String) -> Result<Dashboa
         &cleaned_settings,
         &tray_handles,
     );
+    evaluate_manual_reminders_now(&app).await;
     if should_repoll {
         state.poll_trigger.notify_one();
     }

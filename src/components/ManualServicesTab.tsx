@@ -656,8 +656,16 @@ const ManualServiceCard: React.FC<{
         {resetInfo?.expired && svc.autoRenewPrompt && (
           <div className="renew-prompt-bar">
             <span>
-              Cycle ended · Refill {svc.name} to{" "}
-              <strong>{formatUnitValue(svc.maxValue, svc.unit)}</strong>?
+              {svc.displayMode === "used" ? (
+                <>
+                  Cycle ended · Reset {svc.name} usage to <strong>0</strong>?
+                </>
+              ) : (
+                <>
+                  Cycle ended · Refill {svc.name} to{" "}
+                  <strong>{formatUnitValue(svc.maxValue, svc.unit)}</strong>?
+                </>
+              )}
             </span>
             <button
               type="button"

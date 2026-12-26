@@ -176,6 +176,11 @@ export const App: React.FC = () => {
     return () => window.clearTimeout(t);
   }, [deletedUndo]);
 
+  // Clear any transient theme skin hover preview when switching tabs via keyboard
+  useEffect(() => {
+    setPreviewTheme(null);
+  }, [tab]);
+
   // Sync theme token (or live hover preview) & Windows 11 DWM Acrylic chrome
   useEffect(() => {
     const mode = previewTheme ?? data.settings.theme ?? "obsidian";
