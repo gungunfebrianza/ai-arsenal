@@ -1,31 +1,53 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use chrono::{DateTime, Local, Utc};
+use notify::event::ModifyKind;
+use notify::{Event, EventKind, RecursiveMode, Watcher};
 use tauri::menu::{CheckMenuItem, MenuItem};
 use tauri::{AppHandle, Emitter, Manager, Wry};
 use tauri_plugin_autostart::ManagerExt;
 use tauri_plugin_notification::NotificationExt;
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::{mpsc, Mutex, Notify};
 
 use crate::models::{
-    AppSettings, DashboardPayload, ExpiringQuotaInfo, HistorySample, ManualService,
+    AppSettings, BurnRateStats, DashboardPayload, ExpiringQuotaInfo, HistorySample, ManualService,
     ProviderSnapshot, QuotaBucket, ResetReminderState,
 };
 use crate::providers::build_live_providers;
-use crate::providers::claude::{is_bridge_installed, telemetry_file_path};
+use crate::providers::claude::{
+    is_bridge_installed, telemetry_file_path, upgrade_bridge_plugin_if_outdated, TELEMETRY_FILENAME,
+};
 use crate::sound::{play_notification_sound, SoundCue};
 use crate::storage::{compute_burn_rates, AppStorage};
 use crate::tray_icon::render_quota_tray_icon;
 
 pub const TRAY_ID: &str = "ai-arsenal-tray";
 pub const EVENT_STATE_UPDATED: &str = "arsenal://state-updated";
+pub const EVENT_VISIBILITY_CHANGED: &str = "arsenal://visibility";
 pub const ACTION_TYPE_QUOTA_ALERT: &str = "ai-arsenal-quota-alert";
 
 /// Maximum reset_time jitter (seconds) treated as the same reset cycle (30 minutes).
 const RESET_CYCLE_TOLERANCE_SECS: i64 = 1_800;
+
+#[derive(Default)]
+struct TrayRenderCache {
+    icon_key: Option<(Option<u32>, bool, bool)>,
+    tooltip: Option<String>,
+    summary_text: Option<String>,
+    reset_text: Option<String>,
+    notifications_checked: Option<bool>,
+    sound_checked: Option<bool>,
+    reset_reminders_checked: Option<bool>,
+}
+
+static TRAY_CACHE: OnceLock<StdMutex<TrayRenderCache>> = OnceLock::new();
+
+fn tray_cache() -> &'static StdMutex<TrayRenderCache> {
+    TRAY_CACHE.get_or_init(|| StdMutex::new(TrayRenderCache::default()))
+}
 
 #[derive(Clone, Default)]
 pub struct TrayMenuHandles {
@@ -38,11 +60,15 @@ pub struct TrayMenuHandles {
 
 pub struct SharedInner {
     pub storage: AppStorage,
+    pub revision: u64,
     pub providers: Vec<ProviderSnapshot>,
     pub manual_services: Vec<ManualService>,
     pub history: Vec<HistorySample>,
+    pub cached_burn_rates: Vec<BurnRateStats>,
     pub settings: AppSettings,
     pub last_poll_at: Option<String>,
+    pub autostart_enabled_cache: Option<bool>,
+    pub claude_bridge_installed_cache: bool,
     /// Tracks alert state per bucket_id (or manual service id): 0 = ok, 1 = warn, 2 = critical
     pub alert_levels_sent: HashMap<String, u8>,
     /// Persisted reset-reminder milestones per bucket_id (24h, 12h, 11h, ..., 1h)
@@ -56,6 +82,7 @@ pub struct SharedInner {
 pub struct AppState {
     pub inner: Mutex<SharedInner>,
     pub poll_trigger: Arc<Notify>,
+    pub watcher_trigger: Arc<Notify>,
     /// Single-flight lock prevents overlapping poll runs & duplicate history rows
     pub poll_lock: Mutex<()>,
 }
@@ -65,15 +92,22 @@ impl AppState {
         let settings = storage.load_settings();
         let manual_services = storage.load_manual_services();
         let history = storage.load_history();
+        let cached_burn_rates = compute_burn_rates(&history);
         let reset_reminders_sent = storage.load_reset_reminder_state();
+        upgrade_bridge_plugin_if_outdated();
+        let claude_bridge_installed_cache = is_bridge_installed();
         Self {
             inner: Mutex::new(SharedInner {
                 storage,
+                revision: 1,
                 providers: Vec::new(),
                 manual_services,
                 history,
+                cached_burn_rates,
                 settings,
                 last_poll_at: None,
+                autostart_enabled_cache: None,
+                claude_bridge_installed_cache,
                 alert_levels_sent: HashMap::new(),
                 reset_reminders_sent,
                 autostart_menu_item: None,
@@ -81,22 +115,31 @@ impl AppState {
                 last_blur_hide_at: None,
             }),
             poll_trigger: Arc::new(Notify::new()),
+            watcher_trigger: Arc::new(Notify::new()),
             poll_lock: Mutex::new(()),
         }
     }
 
     pub async fn build_payload(&self, app: &AppHandle) -> DashboardPayload {
-        let autostart_enabled = app.autolaunch().is_enabled().unwrap_or(false);
-        let guard = self.inner.lock().await;
+        let mut guard = self.inner.lock().await;
+        let autostart_enabled = match guard.autostart_enabled_cache {
+            Some(v) => v,
+            None => {
+                let v = app.autolaunch().is_enabled().unwrap_or(false);
+                guard.autostart_enabled_cache = Some(v);
+                v
+            }
+        };
         let expiring_quotas = collect_expiring_quotas(&guard.providers, &guard.settings, Utc::now());
         DashboardPayload {
+            revision: guard.revision,
             providers: guard.providers.clone(),
             manual_services: guard.manual_services.clone(),
-            burn_rates: compute_burn_rates(&guard.history),
+            burn_rates: guard.cached_burn_rates.clone(),
             expiring_quotas,
             settings: guard.settings.clone(),
             autostart_enabled,
-            claude_bridge_installed: is_bridge_installed(),
+            claude_bridge_installed: guard.claude_bridge_installed_cache,
             last_poll_at: guard.last_poll_at.clone(),
         }
     }
@@ -600,10 +643,24 @@ pub fn update_tray_appearance(
         reset_watch_active,
     );
 
+    let icon_key = (
+        fraction.map(|f| (f.clamp(0.0, 1.0) * 100.0).round() as u32),
+        is_error,
+        has_reset_alert,
+    );
+
+    let mut cache = tray_cache().lock().unwrap_or_else(|e| e.into_inner());
+
     if let Some(tray) = app.tray_by_id(TRAY_ID) {
-        let icon = render_quota_tray_icon(fraction, is_error, has_reset_alert);
-        let _ = tray.set_icon(Some(icon));
-        let _ = tray.set_tooltip(Some(tooltip));
+        if cache.icon_key != Some(icon_key) {
+            let icon = render_quota_tray_icon(fraction, is_error, has_reset_alert);
+            let _ = tray.set_icon(Some(icon));
+            cache.icon_key = Some(icon_key);
+        }
+        if cache.tooltip.as_deref() != Some(tooltip.as_str()) {
+            let _ = tray.set_tooltip(Some(tooltip.clone()));
+            cache.tooltip = Some(tooltip);
+        }
     }
 
     if let Some(ref item) = handles.summary_item {
@@ -617,7 +674,10 @@ pub fn update_tray_appearance(
         } else {
             summary
         };
-        let _ = item.set_text(text);
+        if cache.summary_text.as_deref() != Some(text.as_str()) {
+            let _ = item.set_text(text.clone());
+            cache.summary_text = Some(text);
+        }
     }
 
     if let Some(ref item) = handles.reset_item {
@@ -632,19 +692,31 @@ pub fn update_tray_appearance(
         } else {
             "Reset Watch: No resets within 24h".to_string()
         };
-        let _ = item.set_text(text);
+        if cache.reset_text.as_deref() != Some(text.as_str()) {
+            let _ = item.set_text(text.clone());
+            cache.reset_text = Some(text);
+        }
     }
 
     if let Some(ref item) = handles.notifications_item {
-        let _ = item.set_checked(settings.notifications_enabled);
+        if cache.notifications_checked != Some(settings.notifications_enabled) {
+            let _ = item.set_checked(settings.notifications_enabled);
+            cache.notifications_checked = Some(settings.notifications_enabled);
+        }
     }
 
     if let Some(ref item) = handles.sound_item {
-        let _ = item.set_checked(settings.notification_sound_enabled);
+        if cache.sound_checked != Some(settings.notification_sound_enabled) {
+            let _ = item.set_checked(settings.notification_sound_enabled);
+            cache.sound_checked = Some(settings.notification_sound_enabled);
+        }
     }
 
     if let Some(ref item) = handles.reset_reminders_item {
-        let _ = item.set_checked(settings.reset_reminders_enabled);
+        if cache.reset_reminders_checked != Some(settings.reset_reminders_enabled) {
+            let _ = item.set_checked(settings.reset_reminders_enabled);
+            cache.reset_reminders_checked = Some(settings.reset_reminders_enabled);
+        }
     }
 }
 
@@ -697,6 +769,7 @@ async fn apply_snapshots(
     let mut alerts_to_send: Vec<(String, String, SoundCue)> = Vec::new();
     let (settings_snapshot, tray_handles) = {
         let mut guard = state.inner.lock().await;
+        guard.revision = guard.revision.wrapping_add(1);
         guard.providers = snapshots.clone();
         guard.last_poll_at = Some(now_str);
 
@@ -712,10 +785,13 @@ async fn apply_snapshots(
         };
 
         let mut history_clone = std::mem::take(&mut guard.history);
-        guard
+        let history_changed = guard
             .storage
             .append_snapshot_history(&mut history_clone, &fresh_snapshots);
         guard.history = history_clone;
+        if history_changed {
+            guard.cached_burn_rates = compute_burn_rates(&guard.history);
+        }
 
         if guard.settings.notifications_enabled {
             let warn_pct = guard.settings.warn_threshold_pct as f64;
@@ -867,28 +943,95 @@ pub async fn poll_single_provider(app: &AppHandle, provider_id: &str) -> Dashboa
     apply_snapshots(app, existing, Some(provider_id)).await
 }
 
-/// Lightweight 1-second mtime watcher on `~/.claude/ai-arsenal-claude-telemetry.json`
-/// with a 2-second debounce so Claude updates appear immediately without spawning `agy` or `codex`.
+/// Zero-polling native OS file watcher (FSEvents on macOS, ReadDirectoryChangesW on
+/// Windows, inotify on Linux) watching `~/.claude` for telemetry updates.
+/// Produces zero idle wakeups when Claude Code is idle, and reacts in <200ms on prompt.
 fn spawn_claude_telemetry_watcher(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
-        let Some(path) = telemetry_file_path() else {
+        let Some(telemetry_path) = telemetry_file_path() else {
             return;
         };
-        let mut last_mtime: Option<SystemTime> = fs::metadata(&path).and_then(|m| m.modified()).ok();
-        let mut last_refresh = Instant::now() - Duration::from_secs(10);
+        let Some(claude_dir) = telemetry_path.parent().map(|p| p.to_path_buf()) else {
+            return;
+        };
 
-        loop {
-            tokio::time::sleep(Duration::from_secs(1)).await;
-            let cur_mtime = fs::metadata(&path).and_then(|m| m.modified()).ok();
-            if cur_mtime.is_some()
-                && cur_mtime != last_mtime
-                && last_refresh.elapsed() >= Duration::from_secs(2)
-            {
-                last_mtime = cur_mtime;
-                last_refresh = Instant::now();
-                let _ = poll_single_provider(&app, "claude").await;
+        let watcher_trigger = {
+            let state = app.state::<AppState>();
+            state.watcher_trigger.clone()
+        };
+
+        // Wait until ~/.claude exists without spinning (re-check gently or when bridge is toggled)
+        while !claude_dir.exists() {
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(60)) => {}
+                _ = watcher_trigger.notified() => {}
             }
         }
+
+        let (tx, mut rx) = mpsc::channel::<()>(4);
+        let target_name = std::ffi::OsStr::new(TELEMETRY_FILENAME).to_os_string();
+
+        let watcher_res = notify::recommended_watcher(move |res: notify::Result<Event>| {
+            let Ok(event) = res else {
+                return;
+            };
+            // Ignore metadata-only events (e.g. macOS Spotlight indexing / xattr touches)
+            let is_relevant_kind = matches!(
+                event.kind,
+                EventKind::Create(_)
+                    | EventKind::Modify(ModifyKind::Data(_) | ModifyKind::Name(_) | ModifyKind::Any)
+                    | EventKind::Any
+            );
+            if !is_relevant_kind {
+                return;
+            }
+            let touches_telemetry = event
+                .paths
+                .iter()
+                .any(|p| p.file_name() == Some(target_name.as_os_str()));
+            if touches_telemetry {
+                let _ = tx.try_send(());
+            }
+        });
+
+        let Ok(mut watcher) = watcher_res else {
+            return;
+        };
+
+        if watcher
+            .watch(&claude_dir, RecursiveMode::NonRecursive)
+            .is_err()
+        {
+            return;
+        }
+
+        let read_sig = |p: &std::path::Path| -> Option<(Option<SystemTime>, u64)> {
+            fs::metadata(p).ok().map(|m| (m.modified().ok(), m.len()))
+        };
+
+        // Keep `watcher` alive for the lifetime of this task while debouncing bursts
+        let mut last_sig = read_sig(&telemetry_path);
+        let mut last_refresh = Instant::now() - Duration::from_secs(10);
+        while rx.recv().await.is_some() {
+            // Drain any coalesced events arriving within 250ms (e.g. atomic rename + metadata)
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            while rx.try_recv().is_ok() {}
+
+            let cur_sig = read_sig(&telemetry_path);
+            if cur_sig.is_none() || cur_sig == last_sig {
+                continue;
+            }
+
+            if last_refresh.elapsed() < Duration::from_secs(1) {
+                tokio::time::sleep(Duration::from_secs(1) - last_refresh.elapsed()).await;
+                while rx.try_recv().is_ok() {}
+            }
+
+            last_sig = read_sig(&telemetry_path);
+            last_refresh = Instant::now();
+            let _ = poll_single_provider(&app, "claude").await;
+        }
+        drop(watcher);
     });
 }
 

@@ -25,6 +25,7 @@ export function createDemoPayload(): DashboardPayload {
     new Date(now - secs * 1000).toISOString();
 
   return {
+    revision: 1,
     lastPollAt: isoMinus(14),
     autostartEnabled: true,
     claudeBridgeInstalled: true,

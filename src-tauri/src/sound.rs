@@ -449,11 +449,15 @@ mod platform {
         }
     }
 
+    fn wav_temp_path() -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("ai-arsenal-audio-{}.wav", std::process::id()))
+    }
+
     pub fn play_wav_async(wav: &[u8]) {
         if wav.is_empty() {
             return;
         }
-        let wav_path = std::env::temp_dir().join("ai-arsenal-notification.wav");
+        let wav_path = wav_temp_path();
         if std::fs::write(&wav_path, wav).is_ok() {
             spawn_afplay(&wav_path);
         }
@@ -488,6 +492,11 @@ mod platform {
             let _ = child.wait();
         }
     }
+
+    pub fn cleanup_temp() {
+        stop_sound();
+        let _ = std::fs::remove_file(wav_temp_path());
+    }
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
@@ -495,6 +504,15 @@ mod platform {
     pub fn play_wav_async(_wav: &[u8]) {}
     pub fn play_system_alias_async(_alias: &str) {}
     pub fn stop_sound() {}
+    pub fn cleanup_temp() {}
+}
+
+/// Stops active playback and cleans up any temporary audio files on app exit.
+pub fn cleanup_sound() {
+    #[cfg(target_os = "macos")]
+    platform::cleanup_temp();
+    #[cfg(not(target_os = "macos"))]
+    platform::stop_sound();
 }
 
 /// Enqueues a notification sound on the single background audio worker.

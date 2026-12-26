@@ -1,14 +1,19 @@
 use std::collections::HashMap;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Duration, Utc};
+use serde::de::DeserializeOwned;
+use uuid::Uuid;
 
 use crate::models::{
     AppSettings, BurnRateStats, HistorySample, ManualService, ProviderSnapshot, ResetReminderState,
 };
 
-const MAX_HISTORY_SAMPLES: usize = 3000;
+/// Per-bucket cap prevents a fast-changing bucket from evicting other providers'
+/// 7-day sparkline & burn-rate history (288 samples/day at 5-min heartbeat -> ~3.5–7d).
+const MAX_SAMPLES_PER_BUCKET: usize = 1_000;
 const HISTORY_RETENTION_DAYS: i64 = 7;
 /// Minimum interval before re-recording an unchanged quota reading.
 const HISTORY_HEARTBEAT_SECS: i64 = 300;
@@ -21,7 +26,36 @@ impl AppStorage {
     pub fn new(base_dir: PathBuf) -> Self {
         let _ = fs::create_dir_all(&base_dir);
         Self::migrate_legacy_dir_if_needed(&base_dir);
+        Self::cleanup_stale_tmp_files(&base_dir);
         Self { base_dir }
+    }
+
+    /// Removes orphaned `.*.tmp` staging files older than 5 minutes left behind by
+    /// an unexpected crash or power loss.
+    fn cleanup_stale_tmp_files(dir: &Path) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        let now = std::time::SystemTime::now();
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if !(name_str.starts_with('.') && name_str.ends_with(".tmp")) {
+                continue;
+            }
+            let is_stale = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|mtime| now.duration_since(mtime).ok())
+                .map(|age| age >= std::time::Duration::from_secs(300))
+                .unwrap_or(false);
+            if is_stale {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
     }
 
     /// Seamlessly migrates user files from legacy `com.aiarsenal.app` data dir
@@ -64,10 +98,37 @@ impl AppStorage {
         self.base_dir.join("notification_state.json")
     }
 
+    fn backup_path(path: &Path) -> PathBuf {
+        let mut os = path.as_os_str().to_os_string();
+        os.push(".bak");
+        PathBuf::from(os)
+    }
+
+    fn unique_tmp_path(path: &Path) -> PathBuf {
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("data.json");
+        let unique_name = format!(
+            ".{}.{}.{}.tmp",
+            file_name,
+            std::process::id(),
+            Uuid::new_v4().simple()
+        );
+        match path.parent() {
+            Some(parent) => parent.join(unique_name),
+            None => PathBuf::from(unique_name),
+        }
+    }
+
+    /// Writes JSON crash-safely via a unique sibling temp file + `sync_all()` +
+    /// atomic rename, optionally preserving a rolling `.bak` copy of the last
+    /// known-good file for user-authored data (`settings.json`, `manual_services.json`).
     fn write_json_atomic<T: serde::Serialize>(
         path: &Path,
         value: &T,
         pretty: bool,
+        keep_backup: bool,
     ) -> Result<(), String> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -77,8 +138,34 @@ impl AppStorage {
         } else {
             serde_json::to_vec(value).map_err(|e| e.to_string())?
         };
-        let tmp_path = path.with_extension("json.tmp");
-        fs::write(&tmp_path, data).map_err(|e| e.to_string())?;
+
+        let tmp_path = Self::unique_tmp_path(path);
+        {
+            let mut file = fs::File::create(&tmp_path).map_err(|e| e.to_string())?;
+            file.write_all(&data).map_err(|e| {
+                let _ = fs::remove_file(&tmp_path);
+                e.to_string()
+            })?;
+            file.sync_all().map_err(|e| {
+                let _ = fs::remove_file(&tmp_path);
+                e.to_string()
+            })?;
+        }
+
+        if keep_backup && path.exists() {
+            let bak_path = Self::backup_path(path);
+            let bak_tmp = Self::unique_tmp_path(&bak_path);
+            if fs::copy(path, &bak_tmp).is_ok() {
+                if let Ok(f) = fs::File::open(&bak_tmp) {
+                    let _ = f.sync_all();
+                }
+                if fs::rename(&bak_tmp, &bak_path).is_err() {
+                    let _ = fs::remove_file(&bak_tmp);
+                }
+            } else {
+                let _ = fs::remove_file(&bak_tmp);
+            }
+        }
 
         // Retry briefly on Windows in case Defender/indexers transiently lock the target file
         let mut last_err = None;
@@ -99,42 +186,76 @@ impl AppStorage {
             .unwrap_or_else(|| "Failed to save file".to_string()))
     }
 
+    /// Loads JSON with automatic `.bak` fallback and corrupt-file quarantine so a
+    /// truncated or hand-edited malformed file is never silently wiped on the next save.
+    fn load_json_with_recovery<T: DeserializeOwned + Default>(
+        path: &Path,
+        quarantine_on_corrupt: bool,
+    ) -> T {
+        if let Ok(raw) = fs::read_to_string(path) {
+            if let Ok(parsed) = serde_json::from_str::<T>(&raw) {
+                return parsed;
+            }
+            if quarantine_on_corrupt && !raw.trim().is_empty() {
+                let stamp = Utc::now().format("%Y%m%d-%H%M%S");
+                let stem = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("data");
+                let corrupt_name = format!("{}.corrupt.{}.json", stem, stamp);
+                let corrupt_path = match path.parent() {
+                    Some(parent) => parent.join(corrupt_name),
+                    None => PathBuf::from(corrupt_name),
+                };
+                // Move (not copy) the corrupt primary away so the next save cannot
+                // accidentally copy the corrupt primary over our known-good `.bak` file.
+                if fs::rename(path, &corrupt_path).is_err() {
+                    let _ = fs::copy(path, &corrupt_path);
+                    let _ = fs::remove_file(path);
+                }
+            } else {
+                let _ = fs::remove_file(path);
+            }
+        }
+
+        let bak_path = Self::backup_path(path);
+        if let Ok(bak_raw) = fs::read_to_string(&bak_path) {
+            if let Ok(recovered) = serde_json::from_str::<T>(&bak_raw) {
+                return recovered;
+            }
+        }
+
+        T::default()
+    }
+
     pub fn load_settings(&self) -> AppSettings {
-        fs::read_to_string(self.settings_path())
-            .ok()
-            .and_then(|s| serde_json::from_str::<AppSettings>(&s).ok())
-            .unwrap_or_default()
+        Self::load_json_with_recovery(&self.settings_path(), true)
     }
 
     pub fn save_settings(&self, settings: &AppSettings) -> Result<(), String> {
-        Self::write_json_atomic(&self.settings_path(), settings, true)
+        Self::write_json_atomic(&self.settings_path(), settings, true, true)
     }
 
     pub fn load_manual_services(&self) -> Vec<ManualService> {
-        fs::read_to_string(self.manual_services_path())
-            .ok()
-            .and_then(|s| serde_json::from_str::<Vec<ManualService>>(&s).ok())
-            .unwrap_or_default()
+        Self::load_json_with_recovery(&self.manual_services_path(), true)
     }
 
     pub fn save_manual_services(&self, services: &[ManualService]) -> Result<(), String> {
-        Self::write_json_atomic(&self.manual_services_path(), &services, true)
+        Self::write_json_atomic(&self.manual_services_path(), &services, true, true)
     }
 
     pub fn load_history(&self) -> Vec<HistorySample> {
-        fs::read_to_string(self.history_path())
-            .ok()
-            .and_then(|s| serde_json::from_str::<Vec<HistorySample>>(&s).ok())
-            .unwrap_or_default()
+        Self::load_json_with_recovery(&self.history_path(), false)
     }
 
     /// Appends changed readings (or a 5-minute heartbeat if unchanged) and persists
     /// compact JSON only when new samples were actually recorded.
+    /// Returns `true` if `history` was modified.
     pub fn append_snapshot_history(
         &self,
         history: &mut Vec<HistorySample>,
         providers: &[ProviderSnapshot],
-    ) {
+    ) -> bool {
         let now = Utc::now();
         let now_str = now.to_rfc3339();
         let cutoff = now - Duration::days(HISTORY_RETENTION_DAYS);
@@ -188,7 +309,7 @@ impl AppStorage {
         }
 
         if !added {
-            return;
+            return false;
         }
 
         history.retain(|sample| {
@@ -197,31 +318,59 @@ impl AppStorage {
                 .unwrap_or(false)
         });
 
-        if history.len() > MAX_HISTORY_SAMPLES {
-            let excess = history.len() - MAX_HISTORY_SAMPLES;
-            history.drain(0..excess);
-        }
+        enforce_per_bucket_cap(history, MAX_SAMPLES_PER_BUCKET);
 
-        let _ = Self::write_json_atomic(&self.history_path(), history, false);
+        let _ = Self::write_json_atomic(&self.history_path(), history, false, false);
+        true
     }
 
     pub fn clear_history(&self) -> Result<(), String> {
-        Self::write_json_atomic(&self.history_path(), &Vec::<HistorySample>::new(), false)
+        Self::write_json_atomic(
+            &self.history_path(),
+            &Vec::<HistorySample>::new(),
+            false,
+            false,
+        )
     }
 
     pub fn load_reset_reminder_state(&self) -> HashMap<String, ResetReminderState> {
-        fs::read_to_string(self.notification_state_path())
-            .ok()
-            .and_then(|s| serde_json::from_str::<HashMap<String, ResetReminderState>>(&s).ok())
-            .unwrap_or_default()
+        Self::load_json_with_recovery(&self.notification_state_path(), false)
     }
 
     pub fn save_reset_reminder_state(
         &self,
         state: &HashMap<String, ResetReminderState>,
     ) -> Result<(), String> {
-        Self::write_json_atomic(&self.notification_state_path(), state, false)
+        Self::write_json_atomic(&self.notification_state_path(), state, false, false)
     }
+}
+
+/// Retains at most `max_per_bucket` newest samples for each `bucket_id` while
+/// preserving relative order, so one active bucket never evicts another provider's history.
+fn enforce_per_bucket_cap(history: &mut Vec<HistorySample>, max_per_bucket: usize) {
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for sample in history.iter() {
+        *counts.entry(sample.bucket_id.clone()).or_insert(0) += 1;
+    }
+
+    if counts.values().all(|&c| c <= max_per_bucket) {
+        return;
+    }
+
+    let mut to_drop: HashMap<String, usize> = counts
+        .into_iter()
+        .filter_map(|(k, c)| (c > max_per_bucket).then(|| (k, c - max_per_bucket)))
+        .collect();
+
+    history.retain(|sample| {
+        if let Some(remaining_drop) = to_drop.get_mut(&sample.bucket_id) {
+            if *remaining_drop > 0 {
+                *remaining_drop -= 1;
+                return false;
+            }
+        }
+        true
+    });
 }
 
 pub fn compute_burn_rates(history: &[HistorySample]) -> Vec<BurnRateStats> {
@@ -400,9 +549,88 @@ mod tests {
         // Changed sample should be recorded immediately
         let mut changed = snap;
         changed.groups[0].buckets[0].remaining_fraction = 0.85;
-        storage.append_snapshot_history(&mut history, &[changed]);
+        assert!(storage.append_snapshot_history(&mut history, &[changed]));
         assert_eq!(history.len(), 2);
 
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn corrupt_primary_recovers_from_backup_and_quarantines_corrupt_copy() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "ai-arsenal-recovery-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let storage = AppStorage::new(tmp_dir.clone());
+
+        let first = AppSettings {
+            poll_interval_secs: 120,
+            theme: "midnight".to_string(),
+            ..AppSettings::default()
+        };
+        storage.save_settings(&first).unwrap();
+
+        // Second save populates settings.json.bak with `first`
+        let second = AppSettings {
+            poll_interval_secs: 300,
+            theme: "light".to_string(),
+            ..AppSettings::default()
+        };
+        storage.save_settings(&second).unwrap();
+
+        // Corrupt primary settings.json
+        fs::write(tmp_dir.join("settings.json"), "{ invalid json").unwrap();
+
+        let loaded = storage.load_settings();
+        assert_eq!(loaded.poll_interval_secs, 120);
+        assert_eq!(loaded.theme, "midnight");
+
+        // Verify corrupt copy was moved/quarantined and primary is no longer corrupt
+        let has_corrupt = fs::read_dir(&tmp_dir)
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().contains(".corrupt."));
+        assert!(has_corrupt, "Expected quarantined corrupt JSON copy");
+        assert!(
+            !tmp_dir.join("settings.json").exists(),
+            "Corrupt primary should be moved away so next save does not overwrite .bak"
+        );
+
+        // Next save must NOT overwrite .bak with corrupt bytes
+        storage.save_settings(&loaded).unwrap();
+        let bak_raw = fs::read_to_string(tmp_dir.join("settings.json.bak")).unwrap();
+        let bak_parsed: AppSettings = serde_json::from_str(&bak_raw).unwrap();
+        assert_eq!(bak_parsed.poll_interval_secs, 120);
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn per_bucket_cap_never_evicts_other_buckets() {
+        let now = Utc::now().to_rfc3339();
+        let mut history = Vec::new();
+        // Bucket A has 20 samples; Bucket B has 3 samples
+        for i in 0..20 {
+            history.push(HistorySample {
+                timestamp: now.clone(),
+                bucket_id: "bucket-a".to_string(),
+                remaining_fraction: (i as f64) / 20.0,
+            });
+        }
+        for i in 0..3 {
+            history.push(HistorySample {
+                timestamp: now.clone(),
+                bucket_id: "bucket-b".to_string(),
+                remaining_fraction: (i as f64) / 3.0,
+            });
+        }
+
+        enforce_per_bucket_cap(&mut history, 5);
+        let a_samples: Vec<_> = history.iter().filter(|s| s.bucket_id == "bucket-a").collect();
+        let b_samples: Vec<_> = history.iter().filter(|s| s.bucket_id == "bucket-b").collect();
+        assert_eq!(a_samples.len(), 5);
+        assert_eq!(b_samples.len(), 3);
+        // Kept newest 5 of bucket-a (15..20)
+        assert!((a_samples[0].remaining_fraction - 0.75).abs() < 0.001);
     }
 }

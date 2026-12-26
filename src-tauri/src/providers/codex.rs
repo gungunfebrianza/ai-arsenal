@@ -1,8 +1,9 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -11,7 +12,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
-use tokio::sync::{oneshot, Mutex};
+use tokio::sync::{oneshot, Mutex, Notify};
 use tokio::task::JoinHandle;
 
 use crate::models::{AppSettings, ProviderMetric, ProviderSnapshot, QuotaBucket, QuotaGroup};
@@ -63,16 +64,30 @@ struct CreditsSnapshot {
 }
 
 type PendingMap = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>;
+type StderrTail = Arc<Mutex<VecDeque<String>>>;
 
-/// Persistent `codex app-server --stdio` client with a dedicated background stdout
-/// reader task that continuously drains unsolicited notifications (preventing Windows
-/// pipe buffer stalls) and routes RPC responses by `id` over oneshot channels.
+const MAX_STDERR_LINES: usize = 6;
+
+async fn format_stderr_hint(stderr_tail: &StderrTail) -> String {
+    let guard = stderr_tail.lock().await;
+    if guard.is_empty() {
+        return String::new();
+    }
+    let joined: Vec<&str> = guard.iter().map(|s| s.as_str()).collect();
+    format!(" ({})", joined.join(" | "))
+}
+
+/// Persistent `codex app-server --stdio` client with dedicated background stdout/stderr
+/// reader tasks that continuously drain unsolicited notifications (preventing OS pipe
+/// buffer stalls), capture recent stderr diagnostics, and route RPC responses by `id`.
 struct PersistentCodexConn {
     binary: PathBuf,
     child: Child,
     stdin: ChildStdin,
     pending: PendingMap,
+    stderr_tail: StderrTail,
     reader_task: JoinHandle<()>,
+    stderr_task: JoinHandle<()>,
     next_id: u64,
 }
 
@@ -106,17 +121,22 @@ impl PersistentCodexConn {
 
         match rx.await {
             Ok(result) => result,
-            Err(_) => Err("Codex app-server stream closed unexpectedly".to_string()),
+            Err(_) => {
+                let hint = format_stderr_hint(&self.stderr_tail).await;
+                Err(format!("Codex app-server stream closed unexpectedly{}", hint))
+            }
         }
     }
 
     async fn close(mut self) {
         self.reader_task.abort();
+        self.stderr_task.abort();
         let _ = self.child.kill().await;
     }
 
     fn close_sync(&mut self) {
         self.reader_task.abort();
+        self.stderr_task.abort();
         let _ = self.child.start_kill();
     }
 }
@@ -124,6 +144,7 @@ impl PersistentCodexConn {
 impl Drop for PersistentCodexConn {
     fn drop(&mut self) {
         self.reader_task.abort();
+        self.stderr_task.abort();
         let _ = self.child.start_kill();
     }
 }
@@ -213,7 +234,7 @@ async fn connect_codex(binary: &PathBuf) -> Result<PersistentCodexConn, String> 
     cmd.args(["app-server", "--stdio"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .kill_on_drop(true);
     configure_cli_command(&mut cmd);
 
@@ -233,9 +254,40 @@ async fn connect_codex(binary: &PathBuf) -> Result<PersistentCodexConn, String> 
         .stdout
         .take()
         .ok_or_else(|| "Failed to open Codex stdout".to_string())?;
+    let stderr = child.stderr.take();
+
+    let stderr_tail: StderrTail = Arc::new(Mutex::new(VecDeque::with_capacity(MAX_STDERR_LINES)));
+    let stderr_finished = Arc::new(AtomicBool::new(false));
+    let stderr_done = Arc::new(Notify::new());
+
+    let stderr_for_reader = stderr_tail.clone();
+    let stderr_finished_writer = stderr_finished.clone();
+    let stderr_done_writer = stderr_done.clone();
+    let stderr_task = tokio::spawn(async move {
+        if let Some(stderr) = stderr {
+            let mut lines = BufReader::new(stderr).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let clipped: String = trimmed.chars().take(240).collect();
+                let mut guard = stderr_for_reader.lock().await;
+                if guard.len() >= MAX_STDERR_LINES {
+                    guard.pop_front();
+                }
+                guard.push_back(clipped);
+            }
+        }
+        stderr_finished_writer.store(true, Ordering::Release);
+        stderr_done_writer.notify_waiters();
+    });
 
     let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
     let pending_for_reader = pending.clone();
+    let stderr_for_eof = stderr_tail.clone();
+    let stderr_finished_eof = stderr_finished.clone();
+    let stderr_done_eof = stderr_done.clone();
 
     // Continuously drain stdout in background so server notifications never fill the OS pipe
     let reader_task = tokio::spawn(async move {
@@ -262,10 +314,16 @@ async fn connect_codex(binary: &PathBuf) -> Result<PersistentCodexConn, String> 
                 }
             }
         }
-        // Stream EOF: fail any waiting requests promptly
+        // Stream EOF: wait briefly for stderr_task to flush any crash message before failing RPCs
+        let notified = stderr_done_eof.notified();
+        if !stderr_finished_eof.load(Ordering::Acquire) {
+            let _ = tokio::time::timeout(Duration::from_millis(100), notified).await;
+        }
+        let hint = format_stderr_hint(&stderr_for_eof).await;
+        let err_msg = format!("Codex app-server closed{}", hint);
         let mut map = pending_for_reader.lock().await;
         for (_, tx) in map.drain() {
-            let _ = tx.send(Err("Codex app-server closed".to_string()));
+            let _ = tx.send(Err(err_msg.clone()));
         }
     });
 
@@ -274,7 +332,9 @@ async fn connect_codex(binary: &PathBuf) -> Result<PersistentCodexConn, String> 
         child,
         stdin,
         pending,
+        stderr_tail,
         reader_task,
+        stderr_task,
         next_id: 1,
     };
 

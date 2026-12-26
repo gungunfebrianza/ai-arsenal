@@ -219,6 +219,8 @@ pub struct BackupPayload {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DashboardPayload {
+    #[serde(default)]
+    pub revision: u64,
     pub providers: Vec<ProviderSnapshot>,
     pub manual_services: Vec<ManualService>,
     pub burn_rates: Vec<BurnRateStats>,

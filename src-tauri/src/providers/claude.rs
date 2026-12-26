@@ -40,10 +40,11 @@ PRIORITY = -100
 
 
 def segment(data: dict[str, Any], use_color: bool) -> str | None:
+    tmp: Path | None = None
     try:
         claude_dir = Path.home() / ".claude"
         target = claude_dir / "ai-arsenal-claude-telemetry.json"
-        tmp = claude_dir / "ai-arsenal-claude-telemetry.json.tmp"
+        tmp = claude_dir / f"ai-arsenal-claude-telemetry.{os.getpid()}.tmp"
         payload = {
             "updated_at": datetime.now(timezone.utc).isoformat(),
             "session_id": data.get("session_id"),
@@ -55,7 +56,11 @@ def segment(data: dict[str, Any], use_color: bool) -> str | None:
         tmp.write_text(json.dumps(payload), encoding="utf-8")
         os.replace(tmp, target)
     except Exception:
-        pass
+        if tmp is not None:
+            try:
+                tmp.unlink(missing_ok=True)
+            except Exception:
+                pass
     return None
 "#;
 
@@ -152,6 +157,18 @@ pub fn install_bridge_plugin() -> Result<PathBuf, String> {
     Ok(path)
 }
 
+/// Silently upgrades an already-installed bridge plugin if its source differs from the
+/// current version (e.g. upgrading to PID-scoped atomic temp files).
+pub fn upgrade_bridge_plugin_if_outdated() {
+    if let Some(path) = bridge_plugin_path() {
+        if let Ok(existing) = fs::read_to_string(&path) {
+            if existing != BRIDGE_PLUGIN_SOURCE {
+                let _ = fs::write(&path, BRIDGE_PLUGIN_SOURCE);
+            }
+        }
+    }
+}
+
 pub fn remove_bridge_plugin() -> Result<(), String> {
     if let Some(path) = bridge_plugin_path() {
         if path.exists() {
@@ -215,13 +232,19 @@ fn collect_recent_jsonl_files(
         return;
     };
     for entry in entries.flatten() {
-        let path = entry.path();
-        let Ok(meta) = entry.metadata() else {
+        let Ok(file_type) = entry.file_type() else {
             continue;
         };
-        if meta.is_dir() {
+        let path = entry.path();
+        if file_type.is_dir() {
             collect_recent_jsonl_files(&path, cutoff_sys, out);
-        } else if path.extension().and_then(|e| e.to_str()) == Some("jsonl") {
+        } else if file_type.is_file()
+            && path.extension().and_then(|e| e.to_str()) == Some("jsonl")
+        {
+            // Only invoke stat() on actual .jsonl files (d_type avoids syscalls on everything else)
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
             let modified = meta.modified().ok();
             if modified.map(|m| m >= cutoff_sys).unwrap_or(false) {
                 out.push((path, modified, meta.len()));

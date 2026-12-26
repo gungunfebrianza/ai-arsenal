@@ -7,13 +7,24 @@ import {
 } from "../utils/format";
 
 /**
- * Shared 1-second wall-clock store that automatically pauses whenever the
- * flyout window is hidden in the tray (`document.hidden`), preventing wasted
- * background WebView2 CPU and isolating re-renders strictly to text leaf nodes.
+ * Shared 1-second wall-clock store that pauses deterministically whenever the
+ * flyout window is hidden in the tray / menu bar (`document.hidden` OR native
+ * Tauri visibility events on macOS WKWebView), preventing background CPU wakeups
+ * and isolating re-renders strictly to text leaf nodes.
  */
 let currentNow = Date.now();
 let timerId: number | null = null;
+// In Tauri desktop mode, start paused until initial visibility is confirmed so
+// `--minimized` login launches produce zero background 1-second timer wakeups.
+let nativeWindowVisible =
+  typeof window !== "undefined" &&
+  !("__TAURI_INTERNALS__" in (window as unknown as Record<string, unknown>));
 const listeners = new Set<() => void>();
+
+function isClockActive(): boolean {
+  if (typeof document === "undefined") return false;
+  return nativeWindowVisible && !document.hidden;
+}
 
 function notifyAll() {
   currentNow = Date.now();
@@ -21,7 +32,7 @@ function notifyAll() {
 }
 
 function startTimerIfVisible() {
-  if (timerId !== null || document.hidden || listeners.size === 0) return;
+  if (timerId !== null || !isClockActive() || listeners.size === 0) return;
   currentNow = Date.now();
   timerId = window.setInterval(notifyAll, 1000);
 }
@@ -33,9 +44,19 @@ function stopTimer() {
   }
 }
 
+export function setNativeWindowVisible(visible: boolean) {
+  nativeWindowVisible = visible;
+  if (!isClockActive()) {
+    stopTimer();
+  } else if (listeners.size > 0) {
+    notifyAll();
+    startTimerIfVisible();
+  }
+}
+
 if (typeof document !== "undefined") {
   document.addEventListener("visibilitychange", () => {
-    if (document.hidden) {
+    if (!isClockActive()) {
       stopTimer();
     } else if (listeners.size > 0) {
       notifyAll();

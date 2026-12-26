@@ -2,15 +2,40 @@ pub mod antigravity;
 pub mod claude;
 pub mod codex;
 
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::{Mutex as StdMutex, OnceLock};
 
 use tokio::process::Command;
 
 use crate::models::{AppSettings, ProviderSnapshot};
+
+static CACHED_PATH_ENV: OnceLock<StdMutex<Option<OsString>>> = OnceLock::new();
+static CACHED_CLI_BINS: OnceLock<StdMutex<HashMap<(String, Option<String>), PathBuf>>> =
+    OnceLock::new();
+
+fn path_env_cache() -> &'static StdMutex<Option<OsString>> {
+    CACHED_PATH_ENV.get_or_init(|| StdMutex::new(None))
+}
+
+fn cli_bin_cache() -> &'static StdMutex<HashMap<(String, Option<String>), PathBuf>> {
+    CACHED_CLI_BINS.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+/// Clears cached CLI binary paths and augmented `PATH` (called when settings
+/// path overrides change so newly installed tools are discovered immediately).
+pub fn invalidate_cli_cache() {
+    if let Ok(mut guard) = path_env_cache().lock() {
+        *guard = None;
+    }
+    if let Ok(mut guard) = cli_bin_cache().lock() {
+        guard.clear();
+    }
+}
 
 /// Extensible trait for live AI usage providers.
 /// Add future live monitors by implementing this trait and registering them in
@@ -129,15 +154,28 @@ fn extra_search_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-/// Builds an enriched `PATH` value combining the inherited process `PATH` with common
-/// macOS/Unix user and Homebrew binary directories (deduplicated).
+/// Builds (and caches) an enriched `PATH` value combining the inherited process `PATH`
+/// with common macOS/Unix user and Homebrew binary directories (deduplicated).
 pub fn augmented_path_env() -> Option<OsString> {
+    augmented_path_env_inner(false)
+}
+
+fn augmented_path_env_inner(force_refresh: bool) -> Option<OsString> {
     #[cfg(target_os = "windows")]
     {
+        let _ = force_refresh;
         std::env::var_os("PATH")
     }
     #[cfg(not(target_os = "windows"))]
     {
+        if !force_refresh {
+            if let Ok(guard) = path_env_cache().lock() {
+                if let Some(ref cached) = *guard {
+                    return Some(cached.clone());
+                }
+            }
+        }
+
         let mut combined: Vec<PathBuf> = Vec::new();
         if let Some(existing) = std::env::var_os("PATH") {
             for p in std::env::split_paths(&existing) {
@@ -151,8 +189,36 @@ pub fn augmented_path_env() -> Option<OsString> {
                 combined.push(dir);
             }
         }
-        std::env::join_paths(combined).ok()
+        let joined = std::env::join_paths(combined).ok();
+        if let Some(ref val) = joined {
+            if let Ok(mut guard) = path_env_cache().lock() {
+                *guard = Some(val.clone());
+            }
+        }
+        joined
     }
+}
+
+fn find_in_path_env(path_env: &OsString, bin_name: &str) -> Option<PathBuf> {
+    for dir in std::env::split_paths(path_env) {
+        #[cfg(target_os = "windows")]
+        {
+            for ext in [".exe", ".cmd", ".bat", ""] {
+                let candidate = dir.join(format!("{}{}", bin_name, ext));
+                if is_executable_file(&candidate) {
+                    return Some(candidate);
+                }
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let candidate = dir.join(bin_name);
+            if is_executable_file(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    None
 }
 
 /// Configures platform-specific child process execution flags and PATH enrichment.
@@ -173,43 +239,58 @@ pub fn configure_cli_command(cmd: &mut Command) {
 
 /// Resolves a CLI binary across user overrides, explicit platform candidates, and the
 /// augmented `PATH` so GUI-launched apps on macOS/Windows find installed tools reliably.
+/// Results are cached and re-validated via a single `stat` on subsequent polls.
 pub fn resolve_cli_binary(
     override_path: Option<&str>,
     bin_name: &str,
     candidates: &[PathBuf],
 ) -> PathBuf {
-    if let Some(custom) = override_path {
-        let trimmed = custom.trim();
-        if !trimmed.is_empty() {
-            return expand_tilde(trimmed);
+    let normalized_override = override_path
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+
+    if let Some(ref custom) = normalized_override {
+        return expand_tilde(custom);
+    }
+
+    let cache_key = (bin_name.to_string(), None);
+    if let Ok(guard) = cli_bin_cache().lock() {
+        if let Some(cached) = guard.get(&cache_key) {
+            if is_executable_file(cached) {
+                return cached.clone();
+            }
         }
     }
+
+    let mut resolved: Option<PathBuf> = None;
 
     for candidate in candidates {
         if is_executable_file(candidate) {
-            return candidate.clone();
+            resolved = Some(candidate.clone());
+            break;
         }
     }
 
-    if let Some(path_env) = augmented_path_env() {
-        for dir in std::env::split_paths(&path_env) {
-            #[cfg(target_os = "windows")]
-            {
-                for ext in [".exe", ".cmd", ".bat", ""] {
-                    let candidate = dir.join(format!("{}{}", bin_name, ext));
-                    if is_executable_file(&candidate) {
-                        return candidate;
-                    }
-                }
-            }
-            #[cfg(not(target_os = "windows"))]
-            {
-                let candidate = dir.join(bin_name);
-                if is_executable_file(&candidate) {
-                    return candidate;
-                }
-            }
+    if resolved.is_none() {
+        if let Some(path_env) = augmented_path_env_inner(false) {
+            resolved = find_in_path_env(&path_env, bin_name);
         }
+    }
+
+    // On miss, refresh PATH directories once so newly installed tools (Homebrew, nvm, ~/.local/bin)
+    // are discovered without requiring an app restart.
+    if resolved.is_none() {
+        if let Some(fresh_path) = augmented_path_env_inner(true) {
+            resolved = find_in_path_env(&fresh_path, bin_name);
+        }
+    }
+
+    if let Some(found) = resolved {
+        if let Ok(mut guard) = cli_bin_cache().lock() {
+            guard.insert(cache_key, found.clone());
+        }
+        return found;
     }
 
     PathBuf::from(bin_name)

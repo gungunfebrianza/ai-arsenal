@@ -9,6 +9,7 @@ import type {
 } from "./types";
 
 export const EVENT_STATE_UPDATED = "arsenal://state-updated";
+export const EVENT_VISIBILITY_CHANGED = "arsenal://visibility";
 
 let demoState: DashboardPayload | null = null;
 function getDemoState(): DashboardPayload {
@@ -26,6 +27,7 @@ export async function getDashboardState(): Promise<DashboardPayload> {
 export async function refreshNow(): Promise<DashboardPayload> {
   if (isBrowserDemoMode()) {
     const s = getDemoState();
+    s.revision += 1;
     s.lastPollAt = new Date().toISOString();
     return structuredClone(s);
   }
@@ -37,6 +39,7 @@ export async function updateSettings(
 ): Promise<DashboardPayload> {
   if (isBrowserDemoMode()) {
     const s = getDemoState();
+    s.revision += 1;
     s.settings = { ...settings };
     return structuredClone(s);
   }
@@ -46,6 +49,7 @@ export async function updateSettings(
 export async function setAutostart(enabled: boolean): Promise<DashboardPayload> {
   if (isBrowserDemoMode()) {
     const s = getDemoState();
+    s.revision += 1;
     s.autostartEnabled = enabled;
     return structuredClone(s);
   }
@@ -58,6 +62,7 @@ export async function upsertManualService(
   if (isBrowserDemoMode()) {
     const s = getDemoState();
     const now = new Date().toISOString();
+    s.revision += 1;
     if (input.id) {
       s.manualServices = s.manualServices.map((m) =>
         m.id === input.id ? { ...m, ...input, id: m.id, updatedAt: now } : m,
@@ -80,6 +85,7 @@ export async function updateManualServiceValue(
 ): Promise<DashboardPayload> {
   if (isBrowserDemoMode()) {
     const s = getDemoState();
+    s.revision += 1;
     s.manualServices = s.manualServices.map((m) =>
       m.id === id
         ? { ...m, currentValue, updatedAt: new Date().toISOString() }
@@ -98,6 +104,7 @@ export async function reorderManualServices(
 ): Promise<DashboardPayload> {
   if (isBrowserDemoMode()) {
     const s = getDemoState();
+    s.revision += 1;
     const map = new Map(s.manualServices.map((m) => [m.id, m]));
     s.manualServices = orderedIds
       .map((id) => map.get(id))
@@ -112,6 +119,7 @@ export async function deleteManualService(
 ): Promise<DashboardPayload> {
   if (isBrowserDemoMode()) {
     const s = getDemoState();
+    s.revision += 1;
     s.manualServices = s.manualServices.filter((m) => m.id !== id);
     return structuredClone(s);
   }
@@ -149,6 +157,7 @@ export async function setClaudeBridge(
 ): Promise<DashboardPayload> {
   if (isBrowserDemoMode()) {
     const s = getDemoState();
+    s.revision += 1;
     s.claudeBridgeInstalled = enabled;
     return structuredClone(s);
   }
@@ -180,6 +189,11 @@ export async function sendTestNotification(
   return invoke<void>("send_test_notification", { kind: kind ?? null });
 }
 
+export async function isWindowVisible(): Promise<boolean> {
+  if (isBrowserDemoMode()) return true;
+  return invoke<boolean>("is_window_visible");
+}
+
 export async function hideWindow(): Promise<void> {
   if (isBrowserDemoMode()) return;
   return invoke<void>("hide_window");
@@ -198,5 +212,16 @@ export function onDashboardUpdated(
   }
   return listen<DashboardPayload>(EVENT_STATE_UPDATED, (event) => {
     cb(event.payload);
+  });
+}
+
+export function onVisibilityChanged(
+  cb: (visible: boolean) => void,
+): Promise<UnlistenFn> {
+  if (isBrowserDemoMode()) {
+    return Promise.resolve(() => {});
+  }
+  return listen<boolean>(EVENT_VISIBILITY_CHANGED, (event) => {
+    cb(Boolean(event.payload));
   });
 }

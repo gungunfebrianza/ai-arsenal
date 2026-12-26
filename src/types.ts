@@ -119,6 +119,7 @@ export interface AppSettings {
 }
 
 export interface DashboardPayload {
+  revision: number;
   providers: ProviderSnapshot[];
   manualServices: ManualService[];
   burnRates: BurnRateStats[];

@@ -5,9 +5,12 @@ mod sound;
 mod storage;
 mod tray_icon;
 
+use std::io::Write;
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
+#[cfg(target_os = "macos")]
+use tauri::menu::Submenu;
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{
@@ -24,11 +27,12 @@ use crate::models::{
 use crate::monitor::{
     check_manual_service_alert, dispatch_notification, poll_once, poll_single_provider,
     spawn_background_poller, update_tray_appearance, AppState, TrayMenuHandles,
-    ACTION_TYPE_QUOTA_ALERT, EVENT_STATE_UPDATED, TRAY_ID,
+    ACTION_TYPE_QUOTA_ALERT, EVENT_STATE_UPDATED, EVENT_VISIBILITY_CHANGED, TRAY_ID,
 };
 use crate::providers::claude::{install_bridge_plugin, remove_bridge_plugin};
 use crate::providers::codex::{shutdown_codex_client, shutdown_codex_client_sync};
-use crate::sound::{play_notification_sound, SoundCue};
+use crate::providers::invalidate_cli_cache;
+use crate::sound::{cleanup_sound, play_notification_sound, SoundCue};
 use crate::storage::AppStorage;
 use crate::tray_icon::render_quota_tray_icon;
 
@@ -170,6 +174,14 @@ fn show_flyout(app: &AppHandle, tray_rect: Option<Rect>) {
         let _ = window.show();
         let _ = window.unminimize();
         let _ = window.set_focus();
+        let _ = app.emit(EVENT_VISIBILITY_CHANGED, true);
+    }
+}
+
+fn hide_flyout(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.hide();
+        let _ = app.emit(EVENT_VISIBILITY_CHANGED, false);
     }
 }
 
@@ -177,7 +189,7 @@ fn toggle_flyout(app: &AppHandle, tray_rect: Option<Rect>) {
     if let Some(window) = app.get_webview_window("main") {
         let is_visible = window.is_visible().unwrap_or(false);
         if is_visible {
-            let _ = window.hide();
+            hide_flyout(app);
         } else {
             show_flyout(app, tray_rect);
         }
@@ -212,6 +224,7 @@ async fn get_dashboard_state(app: AppHandle) -> Result<DashboardPayload, String>
 
 #[tauri::command]
 async fn refresh_now(app: AppHandle) -> Result<DashboardPayload, String> {
+    invalidate_cli_cache();
     Ok(poll_once(&app).await)
 }
 
@@ -237,6 +250,36 @@ fn clean_settings(mut settings: AppSettings) -> AppSettings {
         settings.theme = "obsidian".to_string();
     }
     settings
+}
+
+fn sanitize_unit(unit: &str) -> String {
+    if matches!(unit, "percent" | "credits" | "usd" | "requests") {
+        unit.to_string()
+    } else {
+        "percent".to_string()
+    }
+}
+
+fn sanitize_display_mode(mode: &str) -> String {
+    if matches!(mode, "remaining" | "used") {
+        mode.to_string()
+    } else {
+        "remaining".to_string()
+    }
+}
+
+fn sanitize_bounds(current_value: f64, max_value: f64) -> (f64, f64) {
+    let safe_max = if max_value.is_finite() {
+        max_value.max(1.0)
+    } else {
+        100.0
+    };
+    let safe_cur = if current_value.is_finite() {
+        current_value.clamp(0.0, safe_max)
+    } else {
+        0.0
+    };
+    (safe_cur, safe_max)
 }
 
 fn sanitize_backup_payload(
@@ -265,25 +308,9 @@ fn sanitize_backup_payload(
             svc.id = Uuid::new_v4().to_string();
             seen_ids.insert(svc.id.clone());
         }
-        if !matches!(
-            svc.unit.as_str(),
-            "percent" | "credits" | "usd" | "requests"
-        ) {
-            svc.unit = "percent".to_string();
-        }
-        if !matches!(svc.display_mode.as_str(), "remaining" | "used") {
-            svc.display_mode = "remaining".to_string();
-        }
-        let max_val = if svc.max_value.is_finite() {
-            svc.max_value.max(1.0)
-        } else {
-            100.0
-        };
-        let cur_val = if svc.current_value.is_finite() {
-            svc.current_value.clamp(0.0, max_val)
-        } else {
-            0.0
-        };
+        svc.unit = sanitize_unit(&svc.unit);
+        svc.display_mode = sanitize_display_mode(&svc.display_mode);
+        let (cur_val, max_val) = sanitize_bounds(svc.current_value, svc.max_value);
         svc.max_value = max_val;
         svc.current_value = cur_val;
         svc.alert_below_pct = svc.alert_below_pct.map(|v| v.clamp(1, 95));
@@ -337,35 +364,39 @@ async fn update_settings(
         )?;
     }
 
-    let (providers_snapshot, should_repoll, tray_handles) = {
+    let (providers_snapshot, should_repoll, path_changed, tray_handles) = {
         let mut guard = state.inner.lock().await;
         let reminder_activated =
             (!guard.settings.notifications_enabled && cleaned.notifications_enabled)
                 || (!guard.settings.reset_reminders_enabled && cleaned.reset_reminders_enabled)
                 || (cleaned.reset_reminder_min_remaining_pct
                     < guard.settings.reset_reminder_min_remaining_pct);
+        let paths_changed = cleaned.agy_path_override != guard.settings.agy_path_override
+            || cleaned.codex_path_override != guard.settings.codex_path_override;
         let needs_poll = cleaned.poll_interval_secs != guard.settings.poll_interval_secs
-            || cleaned.agy_path_override != guard.settings.agy_path_override
-            || cleaned.codex_path_override != guard.settings.codex_path_override
+            || paths_changed
             || reminder_activated;
 
         guard.storage.save_settings(&cleaned)?;
         guard.settings = cleaned.clone();
+        guard.revision = guard.revision.wrapping_add(1);
         (
             guard.providers.clone(),
             needs_poll,
+            paths_changed,
             guard.tray_handles.clone(),
         )
     };
 
+    if path_changed {
+        invalidate_cli_cache();
+    }
     update_tray_appearance(&app, &providers_snapshot, &cleaned, &tray_handles);
     if should_repoll {
         state.poll_trigger.notify_one();
     }
 
-    let payload = state.build_payload(&app).await;
-    let _ = app.emit(EVENT_STATE_UPDATED, &payload);
-    Ok(payload)
+    Ok(state.build_payload(&app).await)
 }
 
 #[tauri::command]
@@ -378,15 +409,15 @@ async fn set_autostart(app: AppHandle, enabled: bool) -> Result<DashboardPayload
 
     let state = app.state::<AppState>();
     {
-        let guard = state.inner.lock().await;
+        let mut guard = state.inner.lock().await;
+        guard.autostart_enabled_cache = Some(enabled);
+        guard.revision = guard.revision.wrapping_add(1);
         if let Some(ref item) = guard.autostart_menu_item {
             let _ = item.set_checked(enabled);
         }
     }
 
-    let payload = state.build_payload(&app).await;
-    let _ = app.emit(EVENT_STATE_UPDATED, &payload);
-    Ok(payload)
+    Ok(state.build_payload(&app).await)
 }
 
 #[tauri::command]
@@ -394,13 +425,24 @@ async fn upsert_manual_service(
     app: AppHandle,
     input: ManualServiceInput,
 ) -> Result<DashboardPayload, String> {
+    let trimmed_name = input.name.trim().to_string();
+    if trimmed_name.is_empty() {
+        return Err("Service name cannot be empty.".to_string());
+    }
+
     let state = app.state::<AppState>();
     let now = Utc::now().to_rfc3339();
     {
         let mut guard = state.inner.lock().await;
-        let max_val = input.max_value.max(1.0);
-        let cur_val = input.current_value.clamp(0.0, max_val);
+        let (cur_val, max_val) = sanitize_bounds(input.current_value, input.max_value);
+        let unit = sanitize_unit(&input.unit);
+        let display_mode = sanitize_display_mode(&input.display_mode);
         let alert_pct = input.alert_below_pct.map(|v| v.clamp(1, 95));
+        let subtitle = input.subtitle.trim().to_string();
+        let reset_label = input
+            .reset_label
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
 
         let saved_svc = if let Some(ref existing_id) = input.id {
             if let Some(existing) = guard
@@ -408,15 +450,15 @@ async fn upsert_manual_service(
                 .iter_mut()
                 .find(|s| s.id == *existing_id)
             {
-                existing.name = input.name.trim().to_string();
-                existing.subtitle = input.subtitle.trim().to_string();
+                existing.name = trimmed_name;
+                existing.subtitle = subtitle;
                 existing.icon_key = input.icon_key;
                 existing.accent_color = input.accent_color;
-                existing.unit = input.unit;
-                existing.display_mode = input.display_mode;
+                existing.unit = unit;
+                existing.display_mode = display_mode;
                 existing.current_value = cur_val;
                 existing.max_value = max_val;
-                existing.reset_label = input.reset_label;
+                existing.reset_label = reset_label;
                 existing.notes = input.notes;
                 existing.alert_below_pct = alert_pct;
                 existing.updated_at = now;
@@ -427,15 +469,15 @@ async fn upsert_manual_service(
         } else {
             let created = ManualService {
                 id: Uuid::new_v4().to_string(),
-                name: input.name.trim().to_string(),
-                subtitle: input.subtitle.trim().to_string(),
+                name: trimmed_name,
+                subtitle,
                 icon_key: input.icon_key,
                 accent_color: input.accent_color,
-                unit: input.unit,
-                display_mode: input.display_mode,
+                unit,
+                display_mode,
                 current_value: cur_val,
                 max_value: max_val,
-                reset_label: input.reset_label,
+                reset_label,
                 notes: input.notes,
                 alert_below_pct: alert_pct,
                 updated_at: now,
@@ -446,6 +488,7 @@ async fn upsert_manual_service(
 
         let services_clone = guard.manual_services.clone();
         guard.storage.save_manual_services(&services_clone)?;
+        guard.revision = guard.revision.wrapping_add(1);
 
         if let Some(ref svc) = saved_svc {
             let settings_clone = guard.settings.clone();
@@ -453,9 +496,7 @@ async fn upsert_manual_service(
         }
     }
 
-    let payload = state.build_payload(&app).await;
-    let _ = app.emit(EVENT_STATE_UPDATED, &payload);
-    Ok(payload)
+    Ok(state.build_payload(&app).await)
 }
 
 #[tauri::command]
@@ -464,12 +505,18 @@ async fn update_manual_service_value(
     id: String,
     current_value: f64,
 ) -> Result<DashboardPayload, String> {
+    if !current_value.is_finite() {
+        return Err("Service value must be a finite number.".to_string());
+    }
+
     let state = app.state::<AppState>();
     let now = Utc::now().to_rfc3339();
     {
         let mut guard = state.inner.lock().await;
         let updated = if let Some(svc) = guard.manual_services.iter_mut().find(|s| s.id == id) {
-            svc.current_value = current_value.clamp(0.0, svc.max_value.max(1.0));
+            let (cur_val, max_val) = sanitize_bounds(current_value, svc.max_value);
+            svc.max_value = max_val;
+            svc.current_value = cur_val;
             svc.updated_at = now;
             Some(svc.clone())
         } else {
@@ -477,6 +524,7 @@ async fn update_manual_service_value(
         };
         let services_clone = guard.manual_services.clone();
         guard.storage.save_manual_services(&services_clone)?;
+        guard.revision = guard.revision.wrapping_add(1);
 
         if let Some(ref svc) = updated {
             let settings_clone = guard.settings.clone();
@@ -484,9 +532,7 @@ async fn update_manual_service_value(
         }
     }
 
-    let payload = state.build_payload(&app).await;
-    let _ = app.emit(EVENT_STATE_UPDATED, &payload);
-    Ok(payload)
+    Ok(state.build_payload(&app).await)
 }
 
 #[tauri::command]
@@ -508,11 +554,10 @@ async fn reorder_manual_services(
 
         let services_clone = guard.manual_services.clone();
         guard.storage.save_manual_services(&services_clone)?;
+        guard.revision = guard.revision.wrapping_add(1);
     }
 
-    let payload = state.build_payload(&app).await;
-    let _ = app.emit(EVENT_STATE_UPDATED, &payload);
-    Ok(payload)
+    Ok(state.build_payload(&app).await)
 }
 
 #[tauri::command]
@@ -524,11 +569,10 @@ async fn delete_manual_service(app: AppHandle, id: String) -> Result<DashboardPa
         guard.alert_levels_sent.remove(&format!("manual:{}", id));
         let services_clone = guard.manual_services.clone();
         guard.storage.save_manual_services(&services_clone)?;
+        guard.revision = guard.revision.wrapping_add(1);
     }
 
-    let payload = state.build_payload(&app).await;
-    let _ = app.emit(EVENT_STATE_UPDATED, &payload);
-    Ok(payload)
+    Ok(state.build_payload(&app).await)
 }
 
 #[tauri::command]
@@ -558,8 +602,22 @@ async fn export_backup_to_downloads(app: AppHandle) -> Result<String, String> {
     std::fs::create_dir_all(&target_dir).map_err(|e| e.to_string())?;
 
     let target_path = target_dir.join(filename);
-    let tmp_path = target_path.with_extension("json.tmp");
-    std::fs::write(&tmp_path, json).map_err(|e| e.to_string())?;
+    let tmp_path = target_dir.join(format!(
+        ".ai-arsenal-backup.{}.{}.tmp",
+        std::process::id(),
+        Uuid::new_v4().simple()
+    ));
+    {
+        let mut file = std::fs::File::create(&tmp_path).map_err(|e| e.to_string())?;
+        file.write_all(json.as_bytes()).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp_path);
+            e.to_string()
+        })?;
+        file.sync_all().map_err(|e| {
+            let _ = std::fs::remove_file(&tmp_path);
+            e.to_string()
+        })?;
+    }
     if let Err(e) = std::fs::rename(&tmp_path, &target_path) {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(e.to_string());
@@ -592,7 +650,7 @@ async fn import_backup_json(app: AppHandle, json_text: String) -> Result<Dashboa
         }
     }
 
-    let (providers_snapshot, should_repoll, tray_handles) = {
+    let (providers_snapshot, should_repoll, path_changed, tray_handles) = {
         let mut guard = state.inner.lock().await;
         let reminder_activated =
             (!guard.settings.notifications_enabled && cleaned_settings.notifications_enabled)
@@ -600,22 +658,28 @@ async fn import_backup_json(app: AppHandle, json_text: String) -> Result<Dashboa
                     && cleaned_settings.reset_reminders_enabled)
                 || (cleaned_settings.reset_reminder_min_remaining_pct
                     < guard.settings.reset_reminder_min_remaining_pct);
+        let paths_changed = cleaned_settings.agy_path_override != guard.settings.agy_path_override
+            || cleaned_settings.codex_path_override != guard.settings.codex_path_override;
         let needs_poll = cleaned_settings.poll_interval_secs != guard.settings.poll_interval_secs
-            || cleaned_settings.agy_path_override != guard.settings.agy_path_override
-            || cleaned_settings.codex_path_override != guard.settings.codex_path_override
+            || paths_changed
             || reminder_activated;
 
         guard.storage.save_settings(&cleaned_settings)?;
         guard.storage.save_manual_services(&cleaned_services)?;
         guard.settings = cleaned_settings.clone();
         guard.manual_services = cleaned_services;
+        guard.revision = guard.revision.wrapping_add(1);
         (
             guard.providers.clone(),
             needs_poll,
+            paths_changed,
             guard.tray_handles.clone(),
         )
     };
 
+    if path_changed {
+        invalidate_cli_cache();
+    }
     update_tray_appearance(
         &app,
         &providers_snapshot,
@@ -626,9 +690,7 @@ async fn import_backup_json(app: AppHandle, json_text: String) -> Result<Dashboa
         state.poll_trigger.notify_one();
     }
 
-    let payload = state.build_payload(&app).await;
-    let _ = app.emit(EVENT_STATE_UPDATED, &payload);
-    Ok(payload)
+    Ok(state.build_payload(&app).await)
 }
 
 #[tauri::command]
@@ -637,6 +699,14 @@ async fn set_claude_bridge(app: AppHandle, enabled: bool) -> Result<DashboardPay
         install_bridge_plugin()?;
     } else {
         remove_bridge_plugin()?;
+    }
+    let state = app.state::<AppState>();
+    {
+        let mut guard = state.inner.lock().await;
+        guard.claude_bridge_installed_cache = enabled;
+    }
+    if enabled {
+        state.watcher_trigger.notify_one();
     }
     Ok(poll_single_provider(&app, "claude").await)
 }
@@ -647,12 +717,12 @@ async fn clear_usage_history(app: AppHandle) -> Result<DashboardPayload, String>
     {
         let mut guard = state.inner.lock().await;
         guard.history.clear();
+        guard.cached_burn_rates.clear();
         guard.storage.clear_history()?;
+        guard.revision = guard.revision.wrapping_add(1);
     }
 
-    let payload = state.build_payload(&app).await;
-    let _ = app.emit(EVENT_STATE_UPDATED, &payload);
-    Ok(payload)
+    Ok(state.build_payload(&app).await)
 }
 
 #[tauri::command]
@@ -712,14 +782,20 @@ async fn send_test_notification(app: AppHandle, kind: Option<String>) -> Result<
 }
 
 #[tauri::command]
+fn is_window_visible(app: AppHandle) -> bool {
+    app.get_webview_window("main")
+        .and_then(|win| win.is_visible().ok())
+        .unwrap_or(false)
+}
+
+#[tauri::command]
 fn hide_window(app: AppHandle) {
-    if let Some(win) = app.get_webview_window("main") {
-        let _ = win.hide();
-    }
+    hide_flyout(&app);
 }
 
 #[tauri::command]
 async fn quit_app(app: AppHandle) {
+    cleanup_sound();
     shutdown_codex_client().await;
     app.exit(0);
 }
@@ -741,6 +817,25 @@ pub fn run() {
             {
                 // Run as a pure menu bar utility without cluttering the macOS Dock
                 app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+
+                // Register standard macOS Edit submenu so Cmd+C/V/X/A/Z work inside
+                // WKWebView inputs even when running as an Accessory menu bar app.
+                let edit_menu = Submenu::with_items(
+                    app,
+                    "Edit",
+                    true,
+                    &[
+                        &PredefinedMenuItem::undo(app, None)?,
+                        &PredefinedMenuItem::redo(app, None)?,
+                        &PredefinedMenuItem::separator(app)?,
+                        &PredefinedMenuItem::cut(app, None)?,
+                        &PredefinedMenuItem::copy(app, None)?,
+                        &PredefinedMenuItem::paste(app, None)?,
+                        &PredefinedMenuItem::select_all(app, None)?,
+                    ],
+                )?;
+                let app_menu = Menu::with_items(app, &[&edit_menu])?;
+                let _ = app.set_menu(app_menu);
             }
 
             let app_data_dir = app
@@ -845,6 +940,7 @@ pub fn run() {
 
             {
                 let mut inner = app_state.inner.blocking_lock();
+                inner.autostart_enabled_cache = Some(autostart_checked);
                 inner.autostart_menu_item = Some(autostart_item.clone());
                 inner.tray_handles = TrayMenuHandles {
                     summary_item: Some(summary_item.clone()),
@@ -897,6 +993,7 @@ pub fn run() {
                                 let mut guard = state.inner.lock().await;
                                 guard.settings.notifications_enabled =
                                     !guard.settings.notifications_enabled;
+                                guard.revision = guard.revision.wrapping_add(1);
                                 let next = guard.settings.clone();
                                 let _ = guard.storage.save_settings(&next);
                                 (
@@ -927,6 +1024,7 @@ pub fn run() {
                                 let mut guard = state.inner.lock().await;
                                 guard.settings.notification_sound_enabled =
                                     !guard.settings.notification_sound_enabled;
+                                guard.revision = guard.revision.wrapping_add(1);
                                 let next = guard.settings.clone();
                                 let _ = guard.storage.save_settings(&next);
                                 (guard.providers.clone(), next, guard.tray_handles.clone())
@@ -949,6 +1047,7 @@ pub fn run() {
                                 let mut guard = state.inner.lock().await;
                                 guard.settings.reset_reminders_enabled =
                                     !guard.settings.reset_reminders_enabled;
+                                guard.revision = guard.revision.wrapping_add(1);
                                 let next = guard.settings.clone();
                                 let _ = guard.storage.save_settings(&next);
                                 (
@@ -984,6 +1083,11 @@ pub fn run() {
                             let handle = app.clone();
                             tauri::async_runtime::spawn(async move {
                                 let state = handle.state::<AppState>();
+                                {
+                                    let mut guard = state.inner.lock().await;
+                                    guard.autostart_enabled_cache = Some(next);
+                                    guard.revision = guard.revision.wrapping_add(1);
+                                }
                                 let payload = state.build_payload(&handle).await;
                                 let _ = handle.emit(EVENT_STATE_UPDATED, &payload);
                             });
@@ -992,6 +1096,7 @@ pub fn run() {
                     MENU_QUIT => {
                         let handle = app.clone();
                         tauri::async_runtime::spawn(async move {
+                            cleanup_sound();
                             shutdown_codex_client().await;
                             handle.exit(0);
                         });
@@ -1022,7 +1127,10 @@ pub fn run() {
                                 hit
                             };
                             if !recently_blur_hidden {
-                                toggle_flyout(&handle, Some(rect));
+                                let main_handle = handle.clone();
+                                let _ = handle.run_on_main_thread(move || {
+                                    toggle_flyout(&main_handle, Some(rect));
+                                });
                             }
                         });
                     }
@@ -1037,16 +1145,14 @@ pub fn run() {
                     let _ = window.set_visible_on_all_workspaces(true);
                 }
 
-                let win_handle = window.clone();
                 let app_handle = app.handle().clone();
                 window.on_window_event(move |event| match event {
                     WindowEvent::CloseRequested { api, .. } => {
                         api.prevent_close();
-                        let _ = win_handle.hide();
+                        hide_flyout(&app_handle);
                     }
                     WindowEvent::Focused(false) => {
                         let app_clone = app_handle.clone();
-                        let win_clone = win_handle.clone();
                         tauri::async_runtime::spawn(async move {
                             let should_hide = {
                                 let state = app_clone.state::<AppState>();
@@ -1059,7 +1165,10 @@ pub fn run() {
                                 }
                             };
                             if should_hide {
-                                let _ = win_clone.hide();
+                                let main_handle = app_clone.clone();
+                                let _ = app_clone.run_on_main_thread(move || {
+                                    hide_flyout(&main_handle);
+                                });
                             }
                         });
                     }
@@ -1095,6 +1204,7 @@ pub fn run() {
             clear_usage_history,
             play_test_sound,
             send_test_notification,
+            is_window_visible,
             hide_window,
             quit_app
         ])
@@ -1103,6 +1213,7 @@ pub fn run() {
 
     app.run(|app_handle, event| match event {
         RunEvent::Exit => {
+            cleanup_sound();
             shutdown_codex_client_sync();
         }
         #[cfg(target_os = "macos")]
@@ -1194,5 +1305,13 @@ mod tests {
         assert_eq!(cleaned.notification_sound_style, "chime");
         assert_eq!(cleaned.notification_sound_volume, 10);
         assert_eq!(cleaned.reset_reminder_min_remaining_pct, 95);
+    }
+
+    #[test]
+    fn sanitize_bounds_guards_non_finite_floats() {
+        assert_eq!(sanitize_bounds(f64::NAN, f64::INFINITY), (0.0, 100.0));
+        assert_eq!(sanitize_bounds(f64::INFINITY, 50.0), (0.0, 50.0));
+        assert_eq!(sanitize_bounds(-10.0, -5.0), (0.0, 1.0));
+        assert_eq!(sanitize_bounds(250.0, 100.0), (100.0, 100.0));
     }
 }

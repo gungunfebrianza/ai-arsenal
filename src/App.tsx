@@ -19,7 +19,9 @@ import {
   getDashboardState,
   hideWindow,
   importBackupJson,
+  isWindowVisible,
   onDashboardUpdated,
+  onVisibilityChanged,
   playTestSound,
   quitApp,
   refreshNow,
@@ -37,7 +39,10 @@ import type {
   ManualServiceInput,
   NotificationSoundStyle,
 } from "./types";
-import { RelativeTimeText } from "./components/ClockText";
+import {
+  RelativeTimeText,
+  setNativeWindowVisible,
+} from "./components/ClockText";
 import { LiveProvidersTab } from "./components/LiveProvidersTab";
 import { ManualServicesTab } from "./components/ManualServicesTab";
 import { SettingsTab } from "./components/SettingsTab";
@@ -76,6 +81,7 @@ export const App: React.FC = () => {
     return "live";
   });
   const [data, setData] = useState<DashboardPayload>({
+    revision: 0,
     providers: [],
     manualServices: [],
     burnRates: [],
@@ -94,6 +100,14 @@ export const App: React.FC = () => {
   useEffect(() => {
     document.documentElement.classList.toggle("is-macos", isMac);
   }, [isMac]);
+
+  const applyPayload = useCallback((next: DashboardPayload) => {
+    setData((prev) => {
+      if (next.revision < prev.revision) return prev;
+      if (next.revision > 0 && next.revision === prev.revision) return prev;
+      return next;
+    });
+  }, []);
 
   const reportError = useCallback((err: unknown) => {
     setSuccessToast(null);
@@ -133,18 +147,51 @@ export const App: React.FC = () => {
     }
   }, [data.settings.theme]);
 
-  // Re-trigger flyout reveal animation via CSS class (never remounting React state)
+  // Re-trigger flyout reveal animation & deterministically pause/resume 1s clock
+  // via both DOM visibilitychange and native Tauri window visibility events (macOS WKWebView)
   useEffect(() => {
+    const triggerReveal = () => {
+      if (!shellRef.current) return;
+      const el = shellRef.current;
+      el.classList.remove("is-revealing");
+      void el.offsetWidth;
+      el.classList.add("is-revealing");
+    };
+
     const onVis = () => {
-      if (!document.hidden && shellRef.current) {
-        const el = shellRef.current;
-        el.classList.remove("is-revealing");
-        void el.offsetWidth;
-        el.classList.add("is-revealing");
+      if (!document.hidden) {
+        triggerReveal();
       }
     };
     document.addEventListener("visibilitychange", onVis);
-    return () => document.removeEventListener("visibilitychange", onVis);
+
+    let disposed = false;
+    let unlistenVis: (() => void) | undefined;
+
+    // Query initial visibility once so `--minimized` login launches stay paused at 0 ticks
+    isWindowVisible()
+      .then((visible) => {
+        if (!disposed) setNativeWindowVisible(visible);
+      })
+      .catch(() => {});
+
+    onVisibilityChanged((visible) => {
+      if (disposed) return;
+      setNativeWindowVisible(visible);
+      if (visible) triggerReveal();
+    }).then((fn) => {
+      if (disposed) {
+        fn();
+      } else {
+        unlistenVis = fn;
+      }
+    });
+
+    return () => {
+      disposed = true;
+      document.removeEventListener("visibilitychange", onVis);
+      unlistenVis?.();
+    };
   }, []);
 
   // Escape hides flyout to tray unless already handled by a modal/input
@@ -165,14 +212,14 @@ export const App: React.FC = () => {
 
     getDashboardState()
       .then((payload) => {
-        if (!disposed) setData(payload);
+        if (!disposed) applyPayload(payload);
       })
       .catch((err) => {
         if (!disposed) reportError(err);
       });
 
     onDashboardUpdated((payload) => {
-      if (!disposed) setData(payload);
+      if (!disposed) applyPayload(payload);
     }).then((fn) => {
       if (disposed) {
         fn();
@@ -185,31 +232,31 @@ export const App: React.FC = () => {
       disposed = true;
       unlisten?.();
     };
-  }, [reportError]);
+  }, [applyPayload, reportError]);
 
   const runPayloadAction = useCallback(
     async (action: () => Promise<DashboardPayload>) => {
       try {
         const payload = await action();
-        setData(payload);
+        applyPayload(payload);
       } catch (err) {
         reportError(err);
       }
     },
-    [reportError],
+    [applyPayload, reportError],
   );
 
   const handleRefresh = useCallback(async () => {
     setRefreshing(true);
     try {
       const payload = await refreshNow();
-      setData(payload);
+      applyPayload(payload);
     } catch (err) {
       reportError(err);
     } finally {
       setRefreshing(false);
     }
-  }, [reportError]);
+  }, [applyPayload, reportError]);
 
   const handleUpdateSettings = useCallback(
     (next: AppSettings) => runPayloadAction(() => updateSettings(next)),
@@ -283,14 +330,14 @@ export const App: React.FC = () => {
     async (jsonText: string) => {
       try {
         const payload = await importBackupJson(jsonText);
-        setData(payload);
+        applyPayload(payload);
         return true;
       } catch (err) {
         reportError(err);
         return false;
       }
     },
-    [reportError],
+    [applyPayload, reportError],
   );
 
   const handlePlayTestSound = useCallback(
