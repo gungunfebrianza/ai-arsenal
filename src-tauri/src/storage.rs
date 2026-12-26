@@ -119,6 +119,10 @@ impl AppStorage {
         self.base_dir.join("notification_state.json")
     }
 
+    fn stale_checkins_path(&self) -> PathBuf {
+        self.base_dir.join("stale_checkins.json")
+    }
+
     fn backup_path(path: &Path) -> PathBuf {
         let mut os = path.as_os_str().to_os_string();
         os.push(".bak");
@@ -441,6 +445,25 @@ impl AppStorage {
     ) -> Result<(), String> {
         let storage = self.clone();
         tokio::task::spawn_blocking(move || storage.save_reset_reminder_state(&state))
+            .await
+            .map_err(|e| format!("Storage task failed: {}", e))?
+    }
+
+    pub fn load_stale_checkins(&self) -> HashMap<String, i64> {
+        Self::load_json_with_recovery(&self.stale_checkins_path(), false)
+    }
+
+    pub fn save_stale_checkins(&self, state: &HashMap<String, i64>) -> Result<(), String> {
+        let _guard = self.io_state.lock().unwrap_or_else(|e| e.into_inner());
+        Self::write_json_atomic(&self.stale_checkins_path(), state, false, false)
+    }
+
+    pub async fn save_stale_checkins_async(
+        &self,
+        state: HashMap<String, i64>,
+    ) -> Result<(), String> {
+        let storage = self.clone();
+        tokio::task::spawn_blocking(move || storage.save_stale_checkins(&state))
             .await
             .map_err(|e| format!("Storage task failed: {}", e))?
     }

@@ -96,6 +96,7 @@ export interface ManualServiceInput {
   dashboardUrl: string | null;
   staleCheckinDays: number | null;
   autoRenewPrompt: boolean;
+  resetSpentThisMonth?: boolean;
   notes: string;
   alertBelowPct: number | null;
 }

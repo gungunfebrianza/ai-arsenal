@@ -121,6 +121,8 @@ pub struct ManualServiceInput {
     pub stale_checkin_days: Option<u16>,
     #[serde(default = "default_true")]
     pub auto_renew_prompt: bool,
+    #[serde(default)]
+    pub reset_spent_this_month: bool,
     pub notes: String,
     #[serde(default)]
     pub alert_below_pct: Option<u32>,

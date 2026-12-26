@@ -176,7 +176,7 @@ export const App: React.FC = () => {
     return () => window.clearTimeout(t);
   }, [deletedUndo]);
 
-  // Sync theme token (or live hover preview) to root element & native Windows 11 DWM chrome
+  // Sync theme token (or live hover preview) & Windows 11 DWM Acrylic chrome
   useEffect(() => {
     const mode = previewTheme ?? data.settings.theme ?? "obsidian";
     const mq = window.matchMedia("(prefers-color-scheme: light)");
@@ -184,16 +184,19 @@ export const App: React.FC = () => {
       const resolved =
         mode === "system" ? (mq.matches ? "light" : "obsidian") : mode;
       document.documentElement.dataset.theme = resolved;
-      setWindowTheme(resolved, data.settings.windowsAcrylic ?? false).catch(
-        () => {},
-      );
+      const acrylicOn =
+        !isMac &&
+        Boolean(data.settings.windowsAcrylic) &&
+        (resolved === "glass" || resolved === "cyber");
+      document.documentElement.classList.toggle("is-acrylic", acrylicOn);
+      setWindowTheme(resolved, acrylicOn).catch(() => {});
     };
     apply();
     if (mode === "system") {
       mq.addEventListener("change", apply);
       return () => mq.removeEventListener("change", apply);
     }
-  }, [data.settings.theme, data.settings.windowsAcrylic, previewTheme]);
+  }, [data.settings.theme, data.settings.windowsAcrylic, isMac, previewTheme]);
 
   // Re-trigger flyout reveal animation & deterministically pause/resume 1s clock
   // via both DOM visibilitychange and native Tauri window visibility events (macOS WKWebView)
@@ -322,14 +325,36 @@ export const App: React.FC = () => {
     });
   }, [data.settings, handleUpdateSettings]);
 
+  const computeMiniHeight = useCallback(
+    (providerCount: number) => (providerCount > 3 ? 256 : 196),
+    [],
+  );
+
   const handleToggleMiniMode = useCallback(() => {
     setMiniModeState((prev) => {
       const next = !prev;
       if (next) setTab("live");
-      setMiniMode(next).catch(() => {});
+      setMiniMode(next, computeMiniHeight(data.providers.length)).catch(
+        () => {},
+      );
       return next;
     });
-  }, []);
+  }, [computeMiniHeight, data.providers.length]);
+
+  const openCommandPalette = useCallback(() => {
+    // Expand out of Mini HUD so the full searchable command list has room
+    if (miniMode) {
+      setMiniModeState(false);
+      setMiniMode(false).catch(() => {});
+    }
+    setPaletteOpen(true);
+  }, [miniMode]);
+
+  // Adjust Mini HUD height automatically if DeepSeek/OpenRouter live providers appear/disappear
+  useEffect(() => {
+    if (!miniMode) return;
+    setMiniMode(true, computeMiniHeight(data.providers.length)).catch(() => {});
+  }, [computeMiniHeight, data.providers.length, miniMode]);
 
   const handleFocusManualService = useCallback((id: string) => {
     if (miniMode) {
@@ -389,7 +414,11 @@ export const App: React.FC = () => {
       const mod = isMac ? e.metaKey : e.ctrlKey;
       if (mod && !e.altKey && e.key.toLowerCase() === "k") {
         e.preventDefault();
-        setPaletteOpen((prev) => !prev);
+        if (paletteOpen) {
+          setPaletteOpen(false);
+        } else {
+          openCommandPalette();
+        }
         return;
       }
 
@@ -449,7 +478,7 @@ export const App: React.FC = () => {
       ) {
         if (e.key === "0") {
           setProviderFilterId("all");
-        } else if (e.key === "1" || e.key === "2" || e.key === "3") {
+        } else if (e.key >= "1" && e.key <= "5") {
           const idx = Number(e.key) - 1;
           const target = data.providers[idx];
           if (target) {
@@ -469,6 +498,7 @@ export const App: React.FC = () => {
     handleToggleMiniMode,
     handleTogglePin,
     isMac,
+    openCommandPalette,
     paletteOpen,
     tab,
   ]);
@@ -623,12 +653,13 @@ export const App: React.FC = () => {
   const isHealthy = data.providers.some((p) => p.status === "ok");
 
   // Combined fleet readiness spectrum bar + Gen-Z vibe badge
+  // Excludes synthetic `prepaid` API ref-scale buckets so low USD doesn't falsely flag LOW FUEL
   const fleetSpectrum = useMemo(() => {
     const activeFracs = data.providers
       .filter((p) => p.status === "ok")
       .flatMap((p) => p.groups)
       .flatMap((g) => g.buckets)
-      .filter((b) => !b.expired)
+      .filter((b) => !b.expired && b.window !== "prepaid")
       .map((b) => Math.max(0, Math.min(1, b.remainingFraction)));
     const hasExpiring =
       data.settings.notificationsEnabled &&
@@ -721,7 +752,7 @@ export const App: React.FC = () => {
           <button
             type="button"
             className="chrome-btn"
-            onClick={() => setPaletteOpen(true)}
+            onClick={openCommandPalette}
             title={isMac ? "Command Palette (⌘K)" : "Command Palette (Ctrl+K)"}
           >
             <Command size={13} />

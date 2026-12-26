@@ -382,6 +382,12 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                 <option value="claude-weekly">
                   Claude Code — Weekly Limit
                 </option>
+                <option value="deepseek-balance">
+                  DeepSeek API — Live Balance
+                </option>
+                <option value="openrouter-balance">
+                  OpenRouter — Live Balance
+                </option>
               </select>
             </div>
 

@@ -478,6 +478,17 @@ const ExpiringResetBanner: React.FC<{
   if (liveItems.length === 0) return null;
 
   const hasHourlyUrgency = liveItems.some((e) => e.milestoneHour <= 12);
+  const maxMilestone = liveItems.reduce(
+    (m, e) => Math.max(m, e.milestoneHour),
+    0,
+  );
+  const bannerTitle = hasHourlyUrgency
+    ? "Use Before Reset · Hourly Reminders Active"
+    : maxMilestone >= 72
+      ? "Unused Credits · Reset Within 3 Days"
+      : maxMilestone >= 48
+        ? "Unused Credits · Reset Within 2 Days"
+        : "Unused Quota · Reset Within 24h";
 
   return (
     <div
@@ -486,11 +497,7 @@ const ExpiringResetBanner: React.FC<{
     >
       <div className="expiring-banner-head">
         <BellRing size={12} />
-        <strong>
-          {hasHourlyUrgency
-            ? "Use Before Reset · Hourly Reminders Active"
-            : "Unused Quota · Reset Within 24h"}
-        </strong>
+        <strong>{bannerTitle}</strong>
       </div>
       <div className="expiring-chip-list">
         {liveItems.map((item) => {

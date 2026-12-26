@@ -219,8 +219,39 @@ body,
 
 html.is-macos,
 html.is-macos body,
-html.is-macos #root {
+html.is-macos #root,
+html.is-acrylic,
+html.is-acrylic body,
+html.is-acrylic #root {
   background: transparent;
+}
+
+html.is-acrylic:root[data-theme="glass"] {
+  --bg-shell-grad:
+    radial-gradient(circle at 12% 14%, rgba(56, 189, 248, 0.16) 0%, transparent 42%),
+    radial-gradient(circle at 88% 28%, rgba(16, 185, 129, 0.12) 0%, transparent 44%),
+    linear-gradient(
+      180deg,
+      rgba(15, 22, 40, 0.62) 0%,
+      rgba(9, 14, 28, 0.58) 52%,
+      rgba(7, 11, 22, 0.66) 100%
+    );
+  --bg-topbar: rgba(16, 24, 42, 0.42);
+  --bg-nav: rgba(10, 16, 30, 0.36);
+}
+
+html.is-acrylic:root[data-theme="cyber"] {
+  --bg-shell-grad:
+    radial-gradient(circle at 14% 10%, rgba(236, 72, 153, 0.2) 0%, transparent 40%),
+    radial-gradient(circle at 86% 24%, rgba(34, 211, 238, 0.15) 0%, transparent 42%),
+    linear-gradient(
+      180deg,
+      rgba(18, 8, 38, 0.64) 0%,
+      rgba(10, 6, 24, 0.58) 52%,
+      rgba(6, 3, 16, 0.68) 100%
+    );
+  --bg-topbar: rgba(18, 9, 36, 0.46);
+  --bg-nav: rgba(12, 7, 26, 0.4);
 }
 
 .app-shell {
@@ -3701,9 +3732,27 @@ html.is-macos .app-shell.is-revealing {
 
 .app-shell.is-mini-mode .main-scroll {
   padding: 8px 12px 10px;
-  overflow: hidden;
+  overflow-y: auto;
 }
 
 .app-shell.is-mini-mode .tab-stack {
   gap: 7px;
+}
+
+.reset-spend-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 9px;
+  border-radius: 8px;
+  background: var(--bg-input);
+  border: 1px solid var(--border-subtle);
+  font-size: 10.5px;
+  color: var(--text-secondary);
+}
+
+.reset-spend-row strong {
+  font-family: var(--font-mono);
+  color: var(--text-heading);
 }

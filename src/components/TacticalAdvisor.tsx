@@ -45,20 +45,8 @@ export const TacticalAdvisor: React.FC<TacticalAdvisorProps> = React.memo(
     const nowMs = useMinuteClockMs();
 
     const advice = useMemo<Advice | null>(() => {
-      if (providers.length === 0) return null;
-
-      const healthy = providers.filter((p) => p.status === "ok");
-      if (healthy.length === 0) {
-        return {
-          tone: "muted",
-          badge: "OFFLINE",
-          headline: "No live providers reachable",
-          detail: "Verify CLI logins or paths in Settings",
-          targetProviderId: null,
-        };
-      }
-
-      // Priority 1: Unused weekly/long-window quota expiring within 24h
+      // Priority 1: Unused weekly/long-window or Vault credits expiring inside lead window
+      // Evaluated even when live CLI providers are offline so Flow/Higgsfield alerts stay visible
       const liveExpiring = expiringQuotas
         .filter((e) => {
           const ts = Date.parse(e.resetTime);
@@ -84,6 +72,19 @@ export const TacticalAdvisor: React.FC<TacticalAdvisorProps> = React.memo(
           detail: "Resets in ",
           countdownIso: top.resetTime,
           targetProviderId: top.providerId,
+        };
+      }
+
+      if (providers.length === 0) return null;
+
+      const healthy = providers.filter((p) => p.status === "ok");
+      if (healthy.length === 0) {
+        return {
+          tone: "muted",
+          badge: "OFFLINE",
+          headline: "No live providers reachable",
+          detail: "Verify CLI logins or paths in Settings",
+          targetProviderId: null,
         };
       }
 

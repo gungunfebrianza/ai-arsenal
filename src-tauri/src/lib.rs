@@ -83,11 +83,22 @@ fn apply_windows11_theme_chrome(window: &WebviewWindow, resolved_theme: &str, ac
             "cyber" => 0x00B8_36_8E,    // neon violet-magenta rim
             _ => 0x0033_27_1E,          // obsidian slate rim
         };
-        let backdrop_type: u32 = if acrylic && matches!(resolved_theme, "glass" | "cyber") {
+        let acrylic_active = acrylic && matches!(resolved_theme, "glass" | "cyber");
+        let backdrop_type: u32 = if acrylic_active {
             DWMSBT_TRANSIENTWINDOW
         } else {
             DWMSBT_NONE
         };
+
+        // Enable WebView2 alpha channel when Acrylic is active so Windows 11 backdrop shows through
+        let bg = if acrylic_active {
+            tauri::window::Color(0, 0, 0, 0)
+        } else if is_light {
+            tauri::window::Color(243, 246, 251, 255)
+        } else {
+            tauri::window::Color(11, 14, 20, 255)
+        };
+        let _ = window.set_background_color(Some(bg));
 
         unsafe {
             let _ = DwmSetWindowAttribute(
@@ -311,12 +322,27 @@ fn clean_settings(mut settings: AppSettings) -> AppSettings {
     settings
 }
 
+fn is_safe_http_url(trimmed: &str) -> bool {
+    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+        return false;
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace() || c == '"') {
+        return false;
+    }
+    let after_scheme = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or("");
+    let host = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    !host.is_empty() && host.contains('.')
+}
+
 fn sanitize_dashboard_url(raw: Option<String>) -> Option<String> {
     let trimmed = raw?.trim().to_string();
     if trimmed.is_empty() {
         return None;
     }
-    if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+    if is_safe_http_url(&trimmed) {
         Some(trimmed)
     } else {
         None
@@ -611,6 +637,8 @@ async fn upsert_manual_service(
         let saved_svc = if let Some(ref existing_id) = input.id {
             if let Some(existing) = next_services.iter_mut().find(|s| s.id == *existing_id) {
                 let prev_val = existing.current_value;
+                let same_unit = existing.unit == unit;
+                let same_mode = existing.display_mode == display_mode;
                 existing.name = trimmed_name;
                 existing.subtitle = subtitle;
                 existing.icon_key = input.icon_key;
@@ -626,7 +654,12 @@ async fn upsert_manual_service(
                 existing.dashboard_url = dashboard_url;
                 existing.stale_checkin_days = stale_checkin_days;
                 existing.auto_renew_prompt = auto_renew_prompt;
-                accumulate_monthly_spend(existing, prev_val, cur_val);
+                if input.reset_spent_this_month || !same_unit {
+                    existing.spent_this_month = 0.0;
+                    existing.spent_month_key = Some(current_month_key());
+                } else if same_mode {
+                    accumulate_monthly_spend(existing, prev_val, cur_val);
+                }
                 existing.notes = input.notes;
                 existing.alert_below_pct = alert_pct;
                 existing.updated_at = now;
@@ -815,6 +848,7 @@ async fn delete_manual_service(app: AppHandle, id: String) -> Result<DashboardPa
             let key = format!("manual:{}", id);
             guard.alert_levels_sent.remove(&key);
             guard.reset_reminders_sent.remove(&key);
+            guard.stale_checkins_sent.remove(&id);
             guard.revision = guard.revision.wrapping_add(1);
             (
                 guard.providers.clone(),
@@ -839,10 +873,14 @@ async fn delete_manual_service(app: AppHandle, id: String) -> Result<DashboardPa
 async fn export_backup_json(app: AppHandle) -> Result<String, String> {
     let state = app.state::<AppState>();
     let guard = state.inner.lock().await;
+    // Never export local API secrets into plain-text JSON backup files or clipboard
+    let mut safe_settings = guard.settings.clone();
+    safe_settings.deepseek_api_key = None;
+    safe_settings.openrouter_api_key = None;
     let backup = BackupPayload {
         version: 1,
         exported_at: Utc::now().to_rfc3339(),
-        settings: guard.settings.clone(),
+        settings: safe_settings,
         manual_services: guard.manual_services.clone(),
     };
     serde_json::to_string_pretty(&backup).map_err(|e| e.to_string())
@@ -912,6 +950,13 @@ async fn import_backup_json(app: AppHandle, json_text: String) -> Result<Dashboa
         let guard = state.inner.lock().await;
         (guard.settings.clone(), guard.storage.clone())
     };
+    // Preserve existing local API keys when importing a redacted backup
+    if cleaned_settings.deepseek_api_key.is_none() {
+        cleaned_settings.deepseek_api_key = prev_settings.deepseek_api_key.clone();
+    }
+    if cleaned_settings.openrouter_api_key.is_none() {
+        cleaned_settings.openrouter_api_key = prev_settings.openrouter_api_key.clone();
+    }
     let prev_shortcut = prev_settings.global_shortcut.clone();
     let shortcut_changed = cleaned_settings.global_shortcut != prev_shortcut;
 
@@ -961,16 +1006,25 @@ async fn import_backup_json(app: AppHandle, json_text: String) -> Result<Dashboa
                     < guard.settings.reset_reminder_min_remaining_pct);
         let paths_changed = cleaned_settings.agy_path_override != guard.settings.agy_path_override
             || cleaned_settings.codex_path_override != guard.settings.codex_path_override;
+        let api_keys_changed = cleaned_settings.deepseek_api_key != guard.settings.deepseek_api_key
+            || cleaned_settings.openrouter_api_key != guard.settings.openrouter_api_key;
         let needs_poll = cleaned_settings.poll_interval_secs != guard.settings.poll_interval_secs
             || paths_changed
+            || api_keys_changed
             || reminder_activated;
+
+        let valid_raw_ids: std::collections::HashSet<String> =
+            cleaned_services.iter().map(|s| s.id.clone()).collect();
 
         guard.settings = cleaned_settings.clone();
         guard.manual_services = cleaned_services;
-        // Prune alert state for any manual services that no longer exist after import
+        // Prune alert & check-in state for any manual services that no longer exist after import
         guard
             .alert_levels_sent
             .retain(|k, _| !k.starts_with("manual:") || valid_manual_keys.contains(k));
+        guard
+            .stale_checkins_sent
+            .retain(|k, _| valid_raw_ids.contains(k));
         guard.revision = guard.revision.wrapping_add(1);
         (
             guard.providers.clone(),
@@ -1115,9 +1169,13 @@ fn set_window_theme(app: AppHandle, resolved_theme: String, acrylic: Option<bool
 }
 
 #[tauri::command]
-fn set_mini_mode(app: AppHandle, enabled: bool) {
+fn set_mini_mode(app: AppHandle, enabled: bool, height_px: Option<f64>) {
     if let Some(window) = app.get_webview_window("main") {
-        let target_h = if enabled { 196.0 } else { 660.0 };
+        let target_h = if enabled {
+            height_px.unwrap_or(196.0).clamp(172.0, 310.0)
+        } else {
+            660.0
+        };
         let _ = window.set_size(LogicalSize::new(440.0, target_h));
         let resolved_rect = resolve_tray_rect(&app, None);
         position_flyout_window(&window, resolved_rect);
@@ -1127,18 +1185,39 @@ fn set_mini_mode(app: AppHandle, enabled: bool) {
 #[tauri::command]
 fn open_external_url(url: String) -> Result<(), String> {
     let trimmed = url.trim();
-    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
-        return Err("Only http:// and https:// URLs are supported.".to_string());
+    if !is_safe_http_url(trimmed) {
+        return Err("Only valid http:// or https:// URLs are supported.".to_string());
     }
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        std::process::Command::new("cmd.exe")
-            .args(["/C", "start", "", trimmed])
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()
-            .map_err(|e| format!("Failed to open browser: {}", e))?;
+        // Invoke Win32 ShellExecuteW directly — avoids cmd.exe shell parsing of `&`, `|`, `^`, `%`
+        #[link(name = "shell32")]
+        extern "system" {
+            fn ShellExecuteW(
+                hwnd: isize,
+                lp_operation: *const u16,
+                lp_file: *const u16,
+                lp_parameters: *const u16,
+                lp_directory: *const u16,
+                n_show_cmd: i32,
+            ) -> isize;
+        }
+        const SW_SHOWNORMAL: i32 = 1;
+        let op: Vec<u16> = "open\0".encode_utf16().collect();
+        let target: Vec<u16> = trimmed.encode_utf16().chain(std::iter::once(0)).collect();
+        let rc = unsafe {
+            ShellExecuteW(
+                0,
+                op.as_ptr(),
+                target.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if rc <= 32 {
+            return Err(format!("Failed to open browser (Win32 code {}).", rc));
+        }
     }
     #[cfg(target_os = "macos")]
     {
@@ -1754,5 +1833,17 @@ mod tests {
         assert_eq!(sanitize_bounds(f64::INFINITY, 50.0), (0.0, 50.0));
         assert_eq!(sanitize_bounds(-10.0, -5.0), (0.0, 1.0));
         assert_eq!(sanitize_bounds(250.0, 100.0), (100.0, 100.0));
+    }
+
+    #[test]
+    fn safe_http_url_accepts_query_ampersands_and_rejects_injection_or_schemes() {
+        assert!(is_safe_http_url(
+            "https://console.anthropic.com/settings/billing?org=123&tab=credits"
+        ));
+        assert!(is_safe_http_url("http://localhost.localdomain/test"));
+        assert!(!is_safe_http_url("javascript:alert(1)"));
+        assert!(!is_safe_http_url("file:///C:/Windows/System32/calc.exe"));
+        assert!(!is_safe_http_url("https://example.com \" && calc.exe"));
+        assert!(!is_safe_http_url("https://example.com\ncalc.exe"));
     }
 }

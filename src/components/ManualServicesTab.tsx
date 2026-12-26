@@ -706,6 +706,7 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
   const [vaultFilter, setVaultFilter] = useState<VaultFilter>("all");
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [form, setForm] = useState<ManualServiceInput>(DEFAULT_FORM);
+  const [editingSpentThisMonth, setEditingSpentThisMonth] = useState(0);
   const [saving, setSaving] = useState(false);
   const [draggingId, setDraggingId] = useState<string | null>(null);
   const [dragOverId, setDragOverId] = useState<string | null>(null);
@@ -742,6 +743,7 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
   }, [drawerOpen]);
 
   const openCreate = (preset?: ServicePreset) => {
+    setEditingSpentThisMonth(0);
     if (preset) {
       setForm({
         id: null,
@@ -772,6 +774,7 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
   };
 
   const openEdit = useCallback((svc: ManualService) => {
+    setEditingSpentThisMonth(svc.spentThisMonth ?? 0);
     setForm({
       id: svc.id,
       name: svc.name,
@@ -789,6 +792,7 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
       dashboardUrl: svc.dashboardUrl ?? null,
       staleCheckinDays: svc.staleCheckinDays ?? null,
       autoRenewPrompt: svc.autoRenewPrompt ?? true,
+      resetSpentThisMonth: false,
       notes: svc.notes,
       alertBelowPct: svc.alertBelowPct,
     });
@@ -1242,7 +1246,8 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
         </div>
       )}
 
-      {filteredServices.map((svc, idx) => {
+      {filteredServices.map((svc) => {
+        const realIdx = services.findIndex((s) => s.id === svc.id);
         const activeValue =
           draftValues[svc.id] !== undefined
             ? draftValues[svc.id]
@@ -1254,7 +1259,7 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
           <ManualServiceCard
             key={svc.id}
             svc={svc}
-            idx={idx}
+            idx={realIdx}
             canReorder={vaultFilter === "all" && services.length > 1}
             activeValue={activeValue}
             compactView={compactView}
@@ -1651,6 +1656,30 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
                 />
               </label>
             </div>
+
+            {form.id && editingSpentThisMonth > 0 && (
+              <div className="reset-spend-row">
+                <span>
+                  Logged this month:{" "}
+                  <strong>
+                    {formatUnitValue(editingSpentThisMonth, form.unit)}
+                  </strong>
+                </span>
+                <label className="reminder-check">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(form.resetSpentThisMonth)}
+                    onChange={(e) =>
+                      setForm({
+                        ...form,
+                        resetSpentThisMonth: e.target.checked,
+                      })
+                    }
+                  />
+                  <span>Reset monthly spend on save</span>
+                </label>
+              </div>
+            )}
 
             <div className="drawer-footer">
               <button

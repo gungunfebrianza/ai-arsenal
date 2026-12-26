@@ -255,7 +255,13 @@ export const ArsenalSlidebar: React.FC<ArsenalSlidebarProps> = React.memo(
 
     const nudgeValue = (rawDelta: number) => {
       cancelPendingCommit();
-      const next = roundToStep(latestValRef.current + rawDelta);
+      // Preserve exact chip deltas (e.g. -25 cr, -$0.50) without snapping to coarse slider step
+      const precision = unit === "usd" ? 100 : 1;
+      const next =
+        Math.round(
+          Math.max(safeMin, Math.min(safeMax, latestValRef.current + rawDelta)) *
+            precision,
+        ) / precision;
       latestValRef.current = next;
       onChange(next);
       onCommit?.(next);
@@ -534,9 +540,20 @@ export const ArsenalSlidebar: React.FC<ArsenalSlidebarProps> = React.memo(
                 type="button"
                 className="sb-chip is-spend-btn"
                 onClick={() => setLoggingSpend((v) => !v)}
-                title="Log a specific spend / credit deduction"
+                title={
+                  displayMode === "remaining"
+                    ? "Log a specific spend / deduction"
+                    : "Log additional usage"
+                }
               >
-                {unit === "usd" ? "-$" : "-cr"}
+                {displayMode === "remaining" ? "-" : "+"}
+                {unit === "usd"
+                  ? "$"
+                  : unit === "credits"
+                    ? "cr"
+                    : unit === "requests"
+                      ? "req"
+                      : "%"}
               </button>
               <button
                 type="button"

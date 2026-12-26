@@ -65,18 +65,25 @@ export async function upsertManualService(
     s.revision += 1;
     if (input.id) {
       const existing = s.manualServices.find((m) => m.id === input.id);
+      const sameUnit = existing?.unit === input.unit;
+      const sameMode = existing?.displayMode === input.displayMode;
       const prevVal = existing?.currentValue ?? input.currentValue;
       const delta =
-        input.displayMode === "used"
-          ? Math.max(0, input.currentValue - prevVal)
-          : Math.max(0, prevVal - input.currentValue);
+        !sameUnit || !sameMode || input.resetSpentThisMonth
+          ? 0
+          : input.displayMode === "used"
+            ? Math.max(0, input.currentValue - prevVal)
+            : Math.max(0, prevVal - input.currentValue);
       s.manualServices = s.manualServices.map((m) =>
         m.id === input.id
           ? {
               ...m,
               ...input,
               id: m.id,
-              spentThisMonth: Math.round(((m.spentThisMonth ?? 0) + delta) * 100) / 100,
+              spentThisMonth:
+                input.resetSpentThisMonth || !sameUnit
+                  ? 0
+                  : Math.round(((m.spentThisMonth ?? 0) + delta) * 100) / 100,
               updatedAt: now,
             }
           : m,
@@ -218,9 +225,15 @@ export async function setWindowTheme(
   return invoke<void>("set_window_theme", { resolvedTheme, acrylic });
 }
 
-export async function setMiniMode(enabled: boolean): Promise<void> {
+export async function setMiniMode(
+  enabled: boolean,
+  heightPx?: number,
+): Promise<void> {
   if (isBrowserDemoMode()) return;
-  return invoke<void>("set_mini_mode", { enabled });
+  return invoke<void>("set_mini_mode", {
+    enabled,
+    heightPx: heightPx ?? null,
+  });
 }
 
 export async function openExternalUrl(url: string): Promise<void> {

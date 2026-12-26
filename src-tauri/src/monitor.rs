@@ -104,6 +104,7 @@ impl AppState {
         let cached_burn_rates = compute_burn_rates(&history);
         let cli_diagnostics = collect_cli_diagnostics(&settings);
         let reset_reminders_sent = storage.load_reset_reminder_state();
+        let stale_checkins_sent = storage.load_stale_checkins();
         upgrade_bridge_plugin_if_outdated();
         let claude_bridge_installed_cache = is_bridge_installed();
         Self {
@@ -121,7 +122,7 @@ impl AppState {
                 claude_bridge_installed_cache,
                 alert_levels_sent: HashMap::new(),
                 reset_reminders_sent,
-                stale_checkins_sent: HashMap::new(),
+                stale_checkins_sent,
                 autostart_menu_item: None,
                 tray_handles: TrayMenuHandles::default(),
                 last_blur_hide_at: None,
@@ -645,6 +646,8 @@ fn lowest_bucket_in(providers: &[ProviderSnapshot], provider_filter: Option<&str
         .flat_map(|p| p.groups.iter())
         .flat_map(|g| g.buckets.iter())
         .filter(|b| !b.expired)
+        // Exclude synthetic prepaid API balance ref-scale ratios from overall `lowest_all`
+        .filter(|b| provider_filter.is_some() || b.window != "prepaid")
         .map(|b| b.remaining_fraction)
         .fold(f64::INFINITY, f64::min);
 
@@ -956,6 +959,7 @@ async fn apply_snapshots(
         storage_handle,
         history_to_save,
         reminders_to_save,
+        checkins_to_save,
         settings_snapshot,
         manual_snapshot,
         tray_handles,
@@ -998,6 +1002,9 @@ async fn apply_snapshots(
                 }
                 for group in &provider.groups {
                     for bucket in &group.buckets {
+                        if bucket.window == "prepaid" {
+                            continue;
+                        }
                         if bucket.expired {
                             guard.alert_levels_sent.insert(bucket.id.clone(), 0);
                             continue;
@@ -1060,6 +1067,15 @@ async fn apply_snapshots(
         }
 
         // Gentle weekly/custom check-in nudges for prepaid balances not updated recently
+        let mut checkins_mutated = false;
+        let valid_ids: HashSet<&str> = manual_copy.iter().map(|s| s.id.as_str()).collect();
+        let before_checkins = guard.stale_checkins_sent.len();
+        guard
+            .stale_checkins_sent
+            .retain(|id, _| valid_ids.contains(id.as_str()));
+        if guard.stale_checkins_sent.len() != before_checkins {
+            checkins_mutated = true;
+        }
         if guard.settings.notifications_enabled {
             let now_epoch = now_utc.timestamp();
             for svc in &manual_copy {
@@ -1081,6 +1097,7 @@ async fn apply_snapshots(
                     .unwrap_or(0);
                 if now_epoch - last_nudged >= stale_secs {
                     guard.stale_checkins_sent.insert(svc.id.clone(), now_epoch);
+                    checkins_mutated = true;
                     let days_old = (age_secs / 86_400).max(1);
                     alerts_to_send.push((
                         format!("Balance Check-In: {}", svc.name),
@@ -1093,11 +1110,17 @@ async fn apply_snapshots(
                 }
             }
         }
+        let checkins_to_save = if checkins_mutated {
+            Some(guard.stale_checkins_sent.clone())
+        } else {
+            None
+        };
 
         (
             guard.storage.clone(),
             history_to_save,
             reminders_to_save,
+            checkins_to_save,
             guard.settings.clone(),
             manual_copy,
             guard.tray_handles.clone(),
@@ -1111,6 +1134,9 @@ async fn apply_snapshots(
     }
     if let Some(rem) = reminders_to_save {
         let _ = storage_handle.save_reset_reminder_state_async(rem).await;
+    }
+    if let Some(checkins) = checkins_to_save {
+        let _ = storage_handle.save_stale_checkins_async(checkins).await;
     }
 
     update_tray_appearance(
@@ -1803,5 +1829,41 @@ mod tests {
         assert_eq!(due[1].provider_name, "Higgsfield AI");
         assert_eq!(due[1].milestone_hour, 24);
         assert_eq!(due[1].remaining_pct, 75);
+    }
+
+    #[test]
+    fn lowest_all_excludes_synthetic_prepaid_balance_buckets() {
+        let now = Utc::now();
+        let coding = make_provider(
+            "antigravity",
+            "Antigravity",
+            "gemini-5h",
+            "5h",
+            0.90,
+            Some((now + ChronoDuration::hours(3)).to_rfc3339()),
+        );
+        let deepseek_prepaid = make_provider(
+            "deepseek-api",
+            "DeepSeek API",
+            "deepseek-balance",
+            "prepaid",
+            0.15,
+            None,
+        );
+        let providers = vec![coding, deepseek_prepaid];
+        // `lowest_all` ignores synthetic prepaid scale and reports 90%
+        let (frac_all, _, _) = find_tray_metric(&providers, "lowest_all", &[], false);
+        assert!((frac_all.unwrap() - 0.90).abs() < 0.001);
+
+        // Explicitly choosing `deepseek-balance` still surfaces its balance ratio
+        let (frac_ds, _, _) = find_tray_metric(&providers, "deepseek-balance", &[], false);
+        assert!((frac_ds.unwrap() - 0.15).abs() < 0.001);
+    }
+
+    #[test]
+    fn seventy_two_hour_lead_fires_3d_and_2d_milestones() {
+        assert_eq!(compute_reset_milestone_hour_with_lead(70 * 3_600, 72), Some(72));
+        assert_eq!(compute_reset_milestone_hour_with_lead(40 * 3_600, 72), Some(48));
+        assert_eq!(compute_reset_milestone_hour_with_lead(70 * 3_600, 24), None);
     }
 }

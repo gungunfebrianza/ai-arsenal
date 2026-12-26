@@ -100,8 +100,9 @@ export const ResetHorizon: React.FC<ResetHorizonProps> = React.memo(
         const ratio = Math.max(0, Math.min(1, svc.currentValue / safeMax));
         const remRatio = svc.displayMode === "used" ? 1 - ratio : ratio;
         const remainingPct = Math.round(remRatio * 100);
+        const leadSecs = Math.max(24, svc.reminderLeadHours || 24) * 3_600;
         const isUrgentUnused =
-          svc.remindBeforeReset && secsLeft <= 86_400 && remainingPct >= 10;
+          svc.remindBeforeReset && secsLeft <= leadSecs && remainingPct >= 10;
 
         raw.push({
           id: `manual:${svc.id}`,
