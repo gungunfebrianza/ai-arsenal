@@ -59,6 +59,7 @@ const THEME_LABELS: { id: ThemeMode; label: string }[] = [
   { id: "obsidian", label: "Obsidian" },
   { id: "midnight", label: "Midnight" },
   { id: "glass", label: "Glass" },
+  { id: "cyber", label: "Cyber" },
   { id: "light", label: "Light" },
   { id: "system", label: "System" },
 ];

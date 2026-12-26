@@ -14,6 +14,7 @@ interface TacticalAdvisorProps {
   expiringQuotas: ExpiringQuotaInfo[];
   activeFilterId: string;
   onFocusProvider: (providerId: string) => void;
+  onJumpToManual?: () => void;
 }
 
 interface Advice {
@@ -39,6 +40,7 @@ export const TacticalAdvisor: React.FC<TacticalAdvisorProps> = React.memo(
     expiringQuotas,
     activeFilterId,
     onFocusProvider,
+    onJumpToManual,
   }) => {
     const nowMs = useMinuteClockMs();
 
@@ -72,11 +74,14 @@ export const TacticalAdvisor: React.FC<TacticalAdvisorProps> = React.memo(
 
       if (liveExpiring.length > 0) {
         const top = liveExpiring[0];
+        const isManual = top.providerId.startsWith("manual:");
         return {
           tone: "amber",
           badge: "BURN FIRST",
-          headline: `${shortName(top.providerId, top.providerName)} ${top.remainingPct}%`,
-          detail: "Unused quota resets in ",
+          headline: isManual
+            ? `${top.providerName} (${top.bucketName})`
+            : `${shortName(top.providerId, top.providerName)} ${top.remainingPct}%`,
+          detail: "Resets in ",
           countdownIso: top.resetTime,
           targetProviderId: top.providerId,
         };
@@ -176,7 +181,11 @@ export const TacticalAdvisor: React.FC<TacticalAdvisorProps> = React.memo(
         disabled={!clickable}
         onClick={() => {
           if (advice.targetProviderId) {
-            onFocusProvider(advice.targetProviderId);
+            if (advice.targetProviderId.startsWith("manual:")) {
+              onJumpToManual?.();
+            } else {
+              onFocusProvider(advice.targetProviderId);
+            }
           }
         }}
         title={

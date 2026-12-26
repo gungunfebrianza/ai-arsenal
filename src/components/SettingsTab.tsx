@@ -68,12 +68,13 @@ const MAC_SHORTCUTS: { label: string; value: string | null }[] = [
   { label: "Off", value: null },
 ];
 
-const THEMES: { id: ThemeMode; label: string }[] = [
-  { id: "obsidian", label: "Obsidian" },
-  { id: "midnight", label: "Midnight" },
-  { id: "glass", label: "Glass" },
-  { id: "light", label: "Light" },
-  { id: "system", label: "System" },
+const THEMES: { id: ThemeMode; label: string; swatches: [string, string] }[] = [
+  { id: "obsidian", label: "Obsidian", swatches: ["#0d121d", "#10b981"] },
+  { id: "midnight", label: "Midnight", swatches: ["#0f1733", "#6366f1"] },
+  { id: "glass", label: "Glass", swatches: ["#13223b", "#38bdf8"] },
+  { id: "cyber", label: "Cyber", swatches: ["#150826", "#ec4899"] },
+  { id: "light", label: "Light", swatches: ["#f5f7fc", "#0ea5e9"] },
+  { id: "system", label: "System", swatches: ["#1e293b", "#e2e8f0"] },
 ];
 
 const SOUND_STYLES: { id: NotificationSoundStyle; label: string }[] = [
@@ -224,17 +225,23 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
 
             <div className="setting-row is-stacked">
               <div className="setting-label-row">
-                <strong>Theme</strong>
+                <strong>Theme Skin</strong>
               </div>
-              <div className="segmented-pills">
+              <div className="theme-swatch-grid">
                 {THEMES.map((t) => (
                   <button
                     key={t.id}
                     type="button"
-                    className={`seg-pill ${settings.theme === t.id ? "is-active" : ""}`}
+                    className={`theme-skin-btn ${settings.theme === t.id ? "is-active" : ""}`}
                     onClick={() => patch({ theme: t.id })}
                   >
-                    {t.label}
+                    <span
+                      className="theme-skin-preview"
+                      style={{
+                        background: `linear-gradient(135deg, ${t.swatches[0]} 55%, ${t.swatches[1]} 100%)`,
+                      }}
+                    />
+                    <span>{t.label}</span>
                   </button>
                 ))}
               </div>
@@ -545,10 +552,10 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
 
           <div className="setting-row">
             <div>
-              <strong>Unused Quota Reset Reminders</strong>
+              <strong>Unused Quota &amp; Credit Reset Reminders</strong>
               <span>
                 Notify 1 day before, 12h before, &amp; hourly in the final 12h
-                while any coding agent still has unused quota
+                for coding agents and AI Credit Vault tools (Flow, Higgsfield, etc.)
               </span>
             </div>
             <button

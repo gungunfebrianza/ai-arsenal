@@ -2,10 +2,18 @@ import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
   Bell,
+  BellRing,
   Bot,
+  CalendarClock,
+  Check,
+  Clapperboard,
+  Clock,
+  Coins,
   Cpu,
   Edit3,
+  Film,
   Flame,
+  Gem,
   Globe,
   GripVertical,
   Layers,
@@ -27,7 +35,23 @@ import type {
   ManualUnit,
 } from "../types";
 import { ArsenalSlidebar } from "./ArsenalSlidebar";
-import { RelativeTimeText } from "./ClockText";
+import {
+  ClaudeBrandIcon,
+  CursorBrandIcon,
+  DeepSeekBrandIcon,
+  GeminiBrandIcon,
+  GoogleFlowIcon,
+  HiggsfieldIcon,
+  MidjourneyBrandIcon,
+  OpenAIBrandIcon,
+  OpenRouterBrandIcon,
+  PerplexityBrandIcon,
+} from "./BrandIcons";
+import {
+  CountdownText,
+  RelativeTimeText,
+  useMinuteClockMs,
+} from "./ClockText";
 
 interface ManualServicesTabProps {
   services: ManualService[];
@@ -37,8 +61,12 @@ interface ManualServicesTabProps {
   onDelete: (svc: ManualService) => Promise<void>;
 }
 
+type PresetCategory = "all" | "video" | "balances" | "coding";
+type VaultFilter = "all" | "expiring" | "balances" | "credits";
+
 interface ServicePreset {
   label: string;
+  category: Exclude<PresetCategory, "all">;
   name: string;
   subtitle: string;
   iconKey: string;
@@ -48,102 +76,240 @@ interface ServicePreset {
   maxValue: number;
   currentValue: number;
   resetLabel: string;
+  defaultResetDays?: number;
+  remindBeforeReset: boolean;
+}
+
+function isoDateOffsetDays(days: number): string {
+  const d = new Date();
+  d.setDate(d.getDate() + days);
+  d.setHours(23, 59, 0, 0);
+  return d.toISOString();
+}
+
+function isoEndOfMonth(): string {
+  const now = new Date();
+  const end = new Date(now.getFullYear(), now.getMonth() + 1, 0, 23, 59, 0, 0);
+  if (end.getTime() <= now.getTime()) {
+    const nextEnd = new Date(now.getFullYear(), now.getMonth() + 2, 0, 23, 59, 0, 0);
+    return nextEnd.toISOString();
+  }
+  return end.toISOString();
+}
+
+function isoFirstOfNextMonth(): string {
+  const now = new Date();
+  const next = new Date(now.getFullYear(), now.getMonth() + 1, 1, 23, 59, 0, 0);
+  return next.toISOString();
+}
+
+function isoPlusOneMonth(iso: string | null): string {
+  const base = iso && !Number.isNaN(Date.parse(iso)) ? new Date(iso) : new Date();
+  const next = new Date(base);
+  next.setMonth(next.getMonth() + 1);
+  if (next.getTime() <= Date.now()) {
+    const fallback = new Date();
+    fallback.setMonth(fallback.getMonth() + 1);
+    return fallback.toISOString();
+  }
+  return next.toISOString();
+}
+
+function toDateInputValue(iso: string | null): string {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  const yyyy = d.getFullYear();
+  const mm = String(d.getMonth() + 1).padStart(2, "0");
+  const dd = String(d.getDate()).padStart(2, "0");
+  return `${yyyy}-${mm}-${dd}`;
 }
 
 const PRESETS: ServicePreset[] = [
   {
+    label: "Google Flow",
+    category: "video",
+    name: "Google Flow",
+    subtitle: "Veo Video Credits",
+    iconKey: "google-flow",
+    accentColor: "#38bdf8",
+    unit: "credits",
+    displayMode: "remaining",
+    maxValue: 1000,
+    currentValue: 1000,
+    resetLabel: "Monthly credits",
+    defaultResetDays: 30,
+    remindBeforeReset: true,
+  },
+  {
+    label: "Higgsfield AI",
+    category: "video",
+    name: "Higgsfield AI",
+    subtitle: "Cinema Video Credits",
+    iconKey: "higgsfield",
+    accentColor: "#f43f5e",
+    unit: "credits",
+    displayMode: "remaining",
+    maxValue: 600,
+    currentValue: 600,
+    resetLabel: "Monthly credits",
+    defaultResetDays: 30,
+    remindBeforeReset: true,
+  },
+  {
+    label: "Claude API $",
+    category: "balances",
+    name: "Claude API",
+    subtitle: "Anthropic Balance",
+    iconKey: "claude",
+    accentColor: "#f59e0b",
+    unit: "usd",
+    displayMode: "remaining",
+    maxValue: 50,
+    currentValue: 35,
+    resetLabel: "Prepaid balance",
+    remindBeforeReset: false,
+  },
+  {
+    label: "OpenAI API $",
+    category: "balances",
+    name: "OpenAI API",
+    subtitle: "OpenAI Credit Balance",
+    iconKey: "openai",
+    accentColor: "#10b981",
+    unit: "usd",
+    displayMode: "remaining",
+    maxValue: 50,
+    currentValue: 35,
+    resetLabel: "Prepaid balance",
+    remindBeforeReset: false,
+  },
+  {
+    label: "DeepSeek $",
+    category: "balances",
+    name: "DeepSeek API",
+    subtitle: "API Credit Pool",
+    iconKey: "deepseek",
+    accentColor: "#3b82f6",
+    unit: "usd",
+    displayMode: "remaining",
+    maxValue: 20,
+    currentValue: 17.5,
+    resetLabel: "No expiry",
+    remindBeforeReset: false,
+  },
+  {
+    label: "Gemini API $",
+    category: "balances",
+    name: "Gemini API",
+    subtitle: "Google AI Balance",
+    iconKey: "gemini",
+    accentColor: "#a855f7",
+    unit: "usd",
+    displayMode: "remaining",
+    maxValue: 50,
+    currentValue: 40,
+    resetLabel: "Prepaid / GCP",
+    remindBeforeReset: false,
+  },
+  {
     label: "Cursor Pro",
+    category: "coding",
     name: "Cursor",
     subtitle: "Fast Premium Requests",
-    iconKey: "terminal",
+    iconKey: "cursor",
     accentColor: "#06b6d4",
     unit: "requests",
     displayMode: "remaining",
     maxValue: 500,
     currentValue: 420,
-    resetLabel: "Monthly billing cycle",
+    resetLabel: "Monthly cycle",
+    defaultResetDays: 30,
+    remindBeforeReset: true,
   },
   {
-    label: "OpenRouter",
+    label: "OpenRouter $",
+    category: "balances",
     name: "OpenRouter",
-    subtitle: "Prepaid API Credits",
-    iconKey: "zap",
+    subtitle: "Unified API Balance",
+    iconKey: "openrouter",
     accentColor: "#8b5cf6",
     unit: "usd",
     displayMode: "remaining",
     maxValue: 50,
     currentValue: 38.5,
     resetLabel: "Prepaid balance",
+    remindBeforeReset: false,
   },
   {
     label: "Midjourney",
+    category: "video",
     name: "Midjourney",
     subtitle: "Fast GPU Minutes",
-    iconKey: "flame",
+    iconKey: "midjourney",
     accentColor: "#ec4899",
     unit: "credits",
     displayMode: "remaining",
     maxValue: 900,
     currentValue: 740,
     resetLabel: "Monthly renewal",
-  },
-  {
-    label: "DeepSeek API",
-    name: "DeepSeek",
-    subtitle: "API Credit Pool",
-    iconKey: "cpu",
-    accentColor: "#3b82f6",
-    unit: "usd",
-    displayMode: "remaining",
-    maxValue: 20,
-    currentValue: 17.25,
-    resetLabel: "No expiry",
+    defaultResetDays: 30,
+    remindBeforeReset: true,
   },
   {
     label: "Perplexity Pro",
+    category: "coding",
     name: "Perplexity",
     subtitle: "Pro Search Quota",
-    iconKey: "globe",
-    accentColor: "#10b981",
+    iconKey: "perplexity",
+    accentColor: "#14b8a6",
     unit: "percent",
     displayMode: "remaining",
     maxValue: 100,
     currentValue: 90,
     resetLabel: "Daily rolling",
-  },
-  {
-    label: "Custom AI Pool",
-    name: "Custom AI",
-    subtitle: "Credits / Budget",
-    iconKey: "sparkles",
-    accentColor: "#f59e0b",
-    unit: "credits",
-    displayMode: "remaining",
-    maxValue: 1000,
-    currentValue: 1000,
-    resetLabel: "Monthly",
+    remindBeforeReset: false,
   },
 ];
 
 const ACCENT_SWATCHES = [
   "#10b981",
+  "#38bdf8",
   "#06b6d4",
   "#3b82f6",
-  "#8b5cf6",
+  "#a855f7",
   "#ec4899",
+  "#f43f5e",
   "#f59e0b",
-  "#ef4444",
 ];
 
-const ICON_OPTIONS = [
-  { key: "sparkles", Icon: Sparkles },
-  { key: "bot", Icon: Bot },
-  { key: "terminal", Icon: Terminal },
-  { key: "zap", Icon: Zap },
-  { key: "cpu", Icon: Cpu },
-  { key: "flame", Icon: Flame },
-  { key: "globe", Icon: Globe },
-  { key: "layers", Icon: Layers },
+const ICON_OPTIONS: {
+  key: string;
+  label: string;
+  Icon: React.ComponentType<{ size?: number }>;
+}[] = [
+  { key: "google-flow", label: "Google Flow", Icon: GoogleFlowIcon },
+  { key: "higgsfield", label: "Higgsfield AI", Icon: HiggsfieldIcon },
+  { key: "claude", label: "Claude", Icon: ClaudeBrandIcon },
+  { key: "openai", label: "OpenAI", Icon: OpenAIBrandIcon },
+  { key: "deepseek", label: "DeepSeek", Icon: DeepSeekBrandIcon },
+  { key: "gemini", label: "Gemini", Icon: GeminiBrandIcon },
+  { key: "cursor", label: "Cursor", Icon: CursorBrandIcon },
+  { key: "openrouter", label: "OpenRouter", Icon: OpenRouterBrandIcon },
+  { key: "midjourney", label: "Midjourney", Icon: MidjourneyBrandIcon },
+  { key: "perplexity", label: "Perplexity", Icon: PerplexityBrandIcon },
+  { key: "film", label: "Video", Icon: Film },
+  { key: "clapperboard", label: "Cinema", Icon: Clapperboard },
+  { key: "gem", label: "Gem", Icon: Gem },
+  { key: "wallet", label: "Wallet", Icon: Wallet },
+  { key: "sparkles", label: "Sparkles", Icon: Sparkles },
+  { key: "bot", label: "Bot", Icon: Bot },
+  { key: "terminal", label: "Terminal", Icon: Terminal },
+  { key: "zap", label: "Zap", Icon: Zap },
+  { key: "cpu", label: "CPU", Icon: Cpu },
+  { key: "flame", label: "Flame", Icon: Flame },
+  { key: "globe", label: "Globe", Icon: Globe },
+  { key: "layers", label: "Layers", Icon: Layers },
 ];
 
 function renderServiceIcon(key: string, size = 14) {
@@ -158,11 +324,13 @@ const DEFAULT_FORM: ManualServiceInput = {
   subtitle: "",
   iconKey: "sparkles",
   accentColor: "#06b6d4",
-  unit: "percent",
+  unit: "credits",
   displayMode: "remaining",
-  currentValue: 100,
-  maxValue: 100,
+  currentValue: 1000,
+  maxValue: 1000,
   resetLabel: "Monthly",
+  resetAt: null,
+  remindBeforeReset: true,
   notes: "",
   alertBelowPct: 20,
 };
@@ -174,6 +342,7 @@ const ManualServiceCard: React.FC<{
   activeValue: number;
   compactView: boolean;
   pulseKey: number;
+  nowMs: number;
   isDraggingCard: boolean;
   isDropTarget: boolean;
   isArmed: boolean;
@@ -198,6 +367,7 @@ const ManualServiceCard: React.FC<{
     activeValue,
     compactView,
     pulseKey,
+    nowMs,
     isDraggingCard,
     isDropTarget,
     isArmed,
@@ -224,9 +394,21 @@ const ManualServiceCard: React.FC<{
       [onSlideCommit, svc.id],
     );
 
+    const resetInfo = useMemo(() => {
+      if (!svc.resetAt) return null;
+      const ts = Date.parse(svc.resetAt);
+      if (Number.isNaN(ts)) return null;
+      const secsLeft = Math.floor((ts - nowMs) / 1000);
+      return {
+        expired: secsLeft <= 0,
+        expiringSoon: secsLeft > 0 && secsLeft <= 86_400 && svc.remindBeforeReset,
+        secsLeft,
+      };
+    }, [svc.resetAt, svc.remindBeforeReset, nowMs]);
+
     return (
       <article
-        className={`manual-card ${compactView ? "is-compact-card" : ""} ${isDraggingCard ? "is-card-dragging" : ""} ${isDropTarget ? "is-drop-target" : ""}`}
+        className={`manual-card ${compactView ? "is-compact-card" : ""} ${resetInfo?.expiringSoon ? "is-expiring-soon" : ""} ${isDraggingCard ? "is-card-dragging" : ""} ${isDropTarget ? "is-drop-target" : ""}`}
         style={{ "--card-accent": svc.accentColor } as React.CSSProperties}
         draggable={canReorder && isArmed}
         onDragStart={(e) => {
@@ -284,8 +466,30 @@ const ManualServiceCard: React.FC<{
             <div className="manual-titles">
               <div className="manual-name-row">
                 <h3>{svc.name}</h3>
-                {svc.resetLabel && (
-                  <span className="manual-reset-tag">{svc.resetLabel}</span>
+                {svc.resetAt && resetInfo ? (
+                  <span
+                    className={`manual-countdown-tag ${resetInfo.expiringSoon ? "is-urgent" : resetInfo.expired ? "is-expired" : ""}`}
+                    title={
+                      svc.remindBeforeReset
+                        ? "24h / 12h / hourly reset reminder armed"
+                        : "Scheduled reset date (reminders muted)"
+                    }
+                  >
+                    {resetInfo.expiringSoon ? (
+                      <BellRing size={9} />
+                    ) : (
+                      <Clock size={9} />
+                    )}
+                    {resetInfo.expired ? (
+                      <span>Renew</span>
+                    ) : (
+                      <CountdownText isoTime={svc.resetAt} compact />
+                    )}
+                  </span>
+                ) : (
+                  svc.resetLabel && (
+                    <span className="manual-reset-tag">{svc.resetLabel}</span>
+                  )
                 )}
                 {svc.alertBelowPct !== null && (
                   <span
@@ -312,9 +516,11 @@ const ManualServiceCard: React.FC<{
               className="icon-ghost-btn"
               onClick={() => onReset(svc)}
               title={
-                svc.displayMode === "remaining"
-                  ? "Refill to 100%"
-                  : "Reset usage to 0"
+                svc.resetAt
+                  ? "Refill & roll reset date +1 month"
+                  : svc.displayMode === "remaining"
+                    ? "Refill to 100%"
+                    : "Reset usage to 0"
               }
             >
               <RotateCcw size={12} />
@@ -323,7 +529,7 @@ const ManualServiceCard: React.FC<{
               type="button"
               className="icon-ghost-btn"
               onClick={() => onEdit(svc)}
-              title="Edit service"
+              title="Edit service & reminders"
             >
               <Edit3 size={12} />
             </button>
@@ -363,9 +569,13 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
   onReorder,
   onDelete,
 }) => {
+  const nowMs = useMinuteClockMs();
   const [draftValues, setDraftValues] = useState<Record<string, number>>({});
   const [pulseKeys, setPulseKeys] = useState<Record<string, number>>({});
   const [compactView, setCompactView] = useState(false);
+  const [showPresetsShelf, setShowPresetsShelf] = useState(false);
+  const [presetCat, setPresetCat] = useState<PresetCategory>("all");
+  const [vaultFilter, setVaultFilter] = useState<VaultFilter>("all");
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [form, setForm] = useState<ManualServiceInput>(DEFAULT_FORM);
   const [saving, setSaving] = useState(false);
@@ -410,6 +620,10 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
         currentValue: preset.currentValue,
         maxValue: preset.maxValue,
         resetLabel: preset.resetLabel,
+        resetAt: preset.defaultResetDays
+          ? isoDateOffsetDays(preset.defaultResetDays)
+          : null,
+        remindBeforeReset: preset.remindBeforeReset,
         notes: "",
         alertBelowPct: 20,
       });
@@ -431,6 +645,8 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
       currentValue: svc.currentValue,
       maxValue: svc.maxValue,
       resetLabel: svc.resetLabel,
+      resetAt: svc.resetAt,
+      remindBeforeReset: svc.remindBeforeReset,
       notes: svc.notes,
       alertBelowPct: svc.alertBelowPct,
     });
@@ -450,6 +666,7 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
           Math.min(Math.max(1, form.maxValue), form.currentValue),
         ),
         resetLabel: form.resetLabel?.trim() ? form.resetLabel.trim() : null,
+        resetAt: form.resetAt?.trim() ? form.resetAt.trim() : null,
       });
       setDrawerOpen(false);
     } finally {
@@ -469,6 +686,10 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
       currentValue: preset.currentValue,
       maxValue: preset.maxValue,
       resetLabel: preset.resetLabel,
+      resetAt: preset.defaultResetDays
+        ? isoDateOffsetDays(preset.defaultResetDays)
+        : null,
+      remindBeforeReset: preset.remindBeforeReset,
       notes: "",
       alertBelowPct: 20,
     });
@@ -499,9 +720,28 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
         ...prev,
         [svc.id]: (prev[svc.id] ?? 0) + 1,
       }));
-      await handleSlideCommit(svc.id, target);
+      if (svc.resetAt) {
+        await onUpsert({
+          id: svc.id,
+          name: svc.name,
+          subtitle: svc.subtitle,
+          iconKey: svc.iconKey,
+          accentColor: svc.accentColor,
+          unit: svc.unit,
+          displayMode: svc.displayMode,
+          currentValue: target,
+          maxValue: svc.maxValue,
+          resetLabel: svc.resetLabel,
+          resetAt: isoPlusOneMonth(svc.resetAt),
+          remindBeforeReset: svc.remindBeforeReset,
+          notes: svc.notes,
+          alertBelowPct: svc.alertBelowPct,
+        });
+      } else {
+        await handleSlideCommit(svc.id, target);
+      }
     },
-    [handleSlideCommit],
+    [handleSlideCommit, onUpsert],
   );
 
   const handleMove = useCallback(
@@ -548,10 +788,26 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
     setArmedDragId(null);
   }, []);
 
+  const existingNames = useMemo(
+    () => new Set(services.map((s) => s.name.trim().toLowerCase())),
+    [services],
+  );
+
+  const visiblePresets = useMemo(
+    () =>
+      presetCat === "all"
+        ? PRESETS
+        : PRESETS.filter((p) => p.category === presetCat),
+    [presetCat],
+  );
+
   const poolSummary = useMemo(() => {
     if (services.length === 0) return null;
     let usdRemaining = 0;
     let usdCount = 0;
+    let creditsRemaining = 0;
+    let creditsCount = 0;
+    let expiringCount = 0;
     let lowCount = 0;
     for (const s of services) {
       const val =
@@ -566,35 +822,82 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
           s.displayMode === "remaining"
             ? val
             : Math.max(0, s.maxValue - val);
+      } else if (s.unit === "credits") {
+        creditsCount += 1;
+        creditsRemaining +=
+          s.displayMode === "remaining"
+            ? val
+            : Math.max(0, s.maxValue - val);
+      }
+      if (s.resetAt && s.remindBeforeReset && remRatio > 0.01) {
+        const ts = Date.parse(s.resetAt);
+        if (!Number.isNaN(ts)) {
+          const secs = (ts - nowMs) / 1000;
+          if (secs > 0 && secs <= 7 * 86_400) expiringCount += 1;
+        }
       }
     }
-    return { usdRemaining, usdCount, lowCount };
-  }, [services, draftValues]);
+    return {
+      usdRemaining,
+      usdCount,
+      creditsRemaining,
+      creditsCount,
+      expiringCount,
+      lowCount,
+    };
+  }, [services, draftValues, nowMs]);
+
+  const filteredServices = useMemo(() => {
+    if (vaultFilter === "all") return services;
+    return services.filter((s) => {
+      if (vaultFilter === "balances") return s.unit === "usd";
+      if (vaultFilter === "credits")
+        return s.unit === "credits" || s.unit === "requests";
+      if (vaultFilter === "expiring") {
+        if (!s.resetAt) return false;
+        const ts = Date.parse(s.resetAt);
+        return !Number.isNaN(ts) && ts - nowMs <= 7 * 86_400_000;
+      }
+      return true;
+    });
+  }, [services, vaultFilter, nowMs]);
 
   const trackedCountLabel = useMemo(() => {
-    if (services.length === 0) return "No custom AI services yet";
-    return `${services.length} custom ${services.length === 1 ? "service" : "services"}`;
+    if (services.length === 0) return "Track Flow, Higgsfield & API balances";
+    return `${services.length} tracked · reminders armed`;
   }, [services.length]);
 
   return (
     <div className="tab-stack">
       <div className="section-toolbar">
         <div className="toolbar-meta">
-          <span className="toolbar-title">Manual AI Arsenal</span>
+          <span className="toolbar-title">AI Credit Vault</span>
           <span className="toolbar-sub">{trackedCountLabel}</span>
         </div>
         <div className="toolbar-right">
           {services.length > 0 && (
-            <button
-              type="button"
-              className="mini-action-btn"
-              onClick={() => setCompactView((v) => !v)}
-              title={
-                compactView ? "Switch to Expanded View" : "Switch to Compact View"
-              }
-            >
-              {compactView ? <LayoutGrid size={13} /> : <List size={13} />}
-            </button>
+            <>
+              <button
+                type="button"
+                className={`mini-action-btn ${showPresetsShelf ? "is-active-soft" : ""}`}
+                onClick={() => setShowPresetsShelf((v) => !v)}
+                title="Quick-add popular AI tools & API balances"
+              >
+                <Sparkles size={13} />
+              </button>
+              <button
+                type="button"
+                className="mini-action-btn"
+                onClick={() => setCompactView((v) => !v)}
+                title={
+                  compactView
+                    ? "Switch to Expanded View"
+                    : "Switch to Compact View"
+                }
+              >
+                {compactView ? <LayoutGrid size={13} /> : <List size={13} />}
+              </button>
+            </>
           )}
           <button
             type="button"
@@ -602,68 +905,168 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
             onClick={() => openCreate()}
           >
             <Plus size={13} />
-            <span>Add Service</span>
+            <span>Add Tool</span>
           </button>
         </div>
       </div>
 
-      {services.length === 0 && !drawerOpen && (
+      {(services.length === 0 || showPresetsShelf) && !drawerOpen && (
         <div className="manual-empty-panel">
           <div className="manual-empty-head">
-            <Sparkles size={16} />
-            <h3>Add your AI tools & credit pools</h3>
+            <Sparkles size={15} />
+            <h3>
+              {services.length === 0
+                ? "Stack your AI credits & API balances"
+                : "Quick-Add AI Tools & Balances"}
+            </h3>
+            {services.length > 0 && (
+              <button
+                type="button"
+                className="icon-ghost-btn"
+                style={{ marginLeft: "auto" }}
+                onClick={() => setShowPresetsShelf(false)}
+                aria-label="Close quick presets"
+              >
+                <X size={13} />
+              </button>
+            )}
           </div>
           <p className="manual-empty-copy">
-            Quick-add a preset below or create a custom tracker. Scrub usage
-            anytime with the interactive plasma slidebar.
+            One tap adds Google Flow, Higgsfield AI, Claude, OpenAI, DeepSeek,
+            or Gemini with built-in expiry &amp; low-balance alerts.
           </p>
-          <div className="preset-grid">
-            {PRESETS.map((preset) => (
+
+          <div className="preset-cat-row">
+            {(
+              [
+                { id: "all", label: "All" },
+                { id: "video", label: "Video & Gen" },
+                { id: "balances", label: "API Balances $" },
+                { id: "coding", label: "Coding" },
+              ] as { id: PresetCategory; label: string }[]
+            ).map((c) => (
               <button
-                key={preset.label}
+                key={c.id}
                 type="button"
-                className="preset-card"
-                style={{ "--preset-accent": preset.accentColor } as React.CSSProperties}
-                onClick={() => handleQuickPresetAdd(preset)}
+                className={`preset-cat-pill ${presetCat === c.id ? "is-active" : ""}`}
+                onClick={() => setPresetCat(c.id)}
               >
-                <span className="preset-icon">
-                  {renderServiceIcon(preset.iconKey, 13)}
-                </span>
-                <span className="preset-text">
-                  <strong>{preset.label}</strong>
-                  <small>{preset.subtitle}</small>
-                </span>
-                <Plus size={12} className="preset-plus" />
+                {c.label}
               </button>
             ))}
+          </div>
+
+          <div className="preset-grid">
+            {visiblePresets.map((preset) => {
+              const alreadyAdded = existingNames.has(
+                preset.name.trim().toLowerCase(),
+              );
+              return (
+                <button
+                  key={preset.label}
+                  type="button"
+                  className={`preset-card ${alreadyAdded ? "is-added" : ""}`}
+                  style={
+                    {
+                      "--preset-accent": preset.accentColor,
+                    } as React.CSSProperties
+                  }
+                  onClick={() => handleQuickPresetAdd(preset)}
+                  title={
+                    preset.remindBeforeReset
+                      ? `Add ${preset.name} with monthly expiry reminders`
+                      : `Add ${preset.name} with low-balance alerts`
+                  }
+                >
+                  <span className="preset-icon">
+                    {renderServiceIcon(preset.iconKey, 13)}
+                  </span>
+                  <span className="preset-text">
+                    <strong>{preset.label}</strong>
+                    <small>{preset.subtitle}</small>
+                  </span>
+                  {alreadyAdded ? (
+                    <Check size={12} className="preset-check" />
+                  ) : (
+                    <Plus size={12} className="preset-plus" />
+                  )}
+                </button>
+              );
+            })}
           </div>
         </div>
       )}
 
-      {poolSummary && (poolSummary.usdCount > 0 || poolSummary.lowCount > 0) && (
-        <div className="pool-summary-strip">
+      {poolSummary && (
+        <div className="vault-bento-strip">
           {poolSummary.usdCount > 0 && (
-            <span className="pool-stat-pill">
+            <button
+              type="button"
+              className={`pool-stat-pill is-clickable ${vaultFilter === "balances" ? "is-active-filter" : ""}`}
+              onClick={() =>
+                setVaultFilter((f) => (f === "balances" ? "all" : "balances"))
+              }
+              title="Filter API USD balances"
+            >
               <Wallet size={11} />
               <strong>${poolSummary.usdRemaining.toFixed(2)}</strong>
-              <span>prepaid left</span>
-            </span>
+              <span>API cash</span>
+            </button>
+          )}
+          {poolSummary.creditsCount > 0 && (
+            <button
+              type="button"
+              className={`pool-stat-pill is-clickable ${vaultFilter === "credits" ? "is-active-filter" : ""}`}
+              onClick={() =>
+                setVaultFilter((f) => (f === "credits" ? "all" : "credits"))
+              }
+              title="Filter video & gen credits"
+            >
+              <Coins size={11} />
+              <strong>
+                {Math.round(poolSummary.creditsRemaining).toLocaleString()}
+              </strong>
+              <span>cr</span>
+            </button>
+          )}
+          {poolSummary.expiringCount > 0 && (
+            <button
+              type="button"
+              className={`pool-stat-pill is-amber is-clickable ${vaultFilter === "expiring" ? "is-active-filter" : ""}`}
+              onClick={() =>
+                setVaultFilter((f) => (f === "expiring" ? "all" : "expiring"))
+              }
+              title="Filter credits expiring within 7 days"
+            >
+              <BellRing size={11} />
+              <strong>{poolSummary.expiringCount}</strong>
+              <span>expiring</span>
+            </button>
           )}
           {poolSummary.lowCount > 0 ? (
             <span className="pool-stat-pill is-warn">
               <AlertTriangle size={11} />
               <strong>{poolSummary.lowCount}</strong>
-              <span>low balance</span>
+              <span>low</span>
             </span>
           ) : (
             <span className="pool-stat-pill is-ok">
-              <span>All pools healthy</span>
+              <span>Vault locked in</span>
             </span>
+          )}
+          {vaultFilter !== "all" && (
+            <button
+              type="button"
+              className="filter-clear-btn"
+              onClick={() => setVaultFilter("all")}
+            >
+              Show all
+            </button>
           )}
         </div>
       )}
 
-      {services.map((svc, idx) => {
+      {filteredServices.map((svc, idx) => {
         const activeValue =
           draftValues[svc.id] !== undefined
             ? draftValues[svc.id]
@@ -676,10 +1079,11 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
             key={svc.id}
             svc={svc}
             idx={idx}
-            canReorder={services.length > 1}
+            canReorder={vaultFilter === "all" && services.length > 1}
             activeValue={activeValue}
             compactView={compactView}
             pulseKey={pulseKeys[svc.id] ?? 0}
+            nowMs={nowMs}
             isDraggingCard={isDraggingCard}
             isDropTarget={isDropTarget}
             isArmed={armedDragId === svc.id}
@@ -708,7 +1112,7 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
             onSubmit={handleSave}
           >
             <div className="drawer-header">
-              <h3>{form.id ? "Edit AI Service" : "Add AI Service"}</h3>
+              <h3>{form.id ? "Edit AI Tool" : "Add AI Tool / Balance"}</h3>
               <button
                 type="button"
                 className="icon-ghost-btn"
@@ -739,7 +1143,7 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
                 <input
                   type="text"
                   required
-                  placeholder="e.g. Cursor, OpenRouter, Midjourney"
+                  placeholder="e.g. Google Flow, Higgsfield AI"
                   value={form.name}
                   onChange={(e) => setForm({ ...form, name: e.target.value })}
                 />
@@ -749,7 +1153,7 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
                 <span>Plan / Pool Label</span>
                 <input
                   type="text"
-                  placeholder="e.g. Pro Plan, API Credits"
+                  placeholder="e.g. Veo Credits, API Balance"
                   value={form.subtitle}
                   onChange={(e) =>
                     setForm({ ...form, subtitle: e.target.value })
@@ -769,7 +1173,7 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
                       nextUnit === "percent"
                         ? 100
                         : nextUnit === "usd"
-                          ? 20
+                          ? 50
                           : nextUnit === "credits"
                             ? 1000
                             : 500;
@@ -781,10 +1185,10 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
                     });
                   }}
                 >
-                  <option value="percent">Percentage (%)</option>
                   <option value="credits">Credits (cr)</option>
-                  <option value="usd">USD Budget ($)</option>
+                  <option value="usd">USD Balance ($)</option>
                   <option value="requests">Requests (req)</option>
+                  <option value="percent">Percentage (%)</option>
                 </select>
               </label>
 
@@ -826,10 +1230,10 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
               </label>
 
               <label className="field">
-                <span>Reset Cycle</span>
+                <span>Reset Label</span>
                 <input
                   type="text"
-                  placeholder="e.g. Monthly, 5h window"
+                  placeholder="e.g. Monthly, Prepaid"
                   value={form.resetLabel ?? ""}
                   onChange={(e) =>
                     setForm({ ...form, resetLabel: e.target.value })
@@ -838,8 +1242,97 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
               </label>
             </div>
 
+            {/* Credit Reset / Expiry Reminder Scheduler */}
+            <div className="reminder-box">
+              <div className="reminder-box-head">
+                <span className="reminder-box-title">
+                  <CalendarClock size={12} />
+                  <span>Credit Expiry / Reset Reminder</span>
+                </span>
+                <label className="reminder-check">
+                  <input
+                    type="checkbox"
+                    checked={form.remindBeforeReset}
+                    onChange={(e) =>
+                      setForm({
+                        ...form,
+                        remindBeforeReset: e.target.checked,
+                      })
+                    }
+                  />
+                  <span>24h / 12h / 1h alerts</span>
+                </label>
+              </div>
+              <div className="reminder-date-row">
+                <input
+                  type="date"
+                  className="reminder-date-input"
+                  value={toDateInputValue(form.resetAt)}
+                  onChange={(e) =>
+                    setForm({
+                      ...form,
+                      resetAt: e.target.value || null,
+                      remindBeforeReset: e.target.value
+                        ? true
+                        : form.remindBeforeReset,
+                    })
+                  }
+                />
+                <div className="reminder-quick-pills">
+                  <button
+                    type="button"
+                    className="drawer-preset-chip"
+                    onClick={() =>
+                      setForm({
+                        ...form,
+                        resetAt: isoDateOffsetDays(7),
+                        remindBeforeReset: true,
+                      })
+                    }
+                  >
+                    +7d
+                  </button>
+                  <button
+                    type="button"
+                    className="drawer-preset-chip"
+                    onClick={() =>
+                      setForm({
+                        ...form,
+                        resetAt: isoEndOfMonth(),
+                        remindBeforeReset: true,
+                      })
+                    }
+                  >
+                    Month End
+                  </button>
+                  <button
+                    type="button"
+                    className="drawer-preset-chip"
+                    onClick={() =>
+                      setForm({
+                        ...form,
+                        resetAt: isoFirstOfNextMonth(),
+                        remindBeforeReset: true,
+                      })
+                    }
+                  >
+                    1st Next
+                  </button>
+                  {form.resetAt && (
+                    <button
+                      type="button"
+                      className="drawer-preset-chip"
+                      onClick={() => setForm({ ...form, resetAt: null })}
+                    >
+                      Clear
+                    </button>
+                  )}
+                </div>
+              </div>
+            </div>
+
             <div className="field">
-              <span>Initial Level (Slide to Set)</span>
+              <span>Current Level (Slide to Set)</span>
               <ArsenalSlidebar
                 value={form.currentValue}
                 max={Math.max(1, form.maxValue)}
@@ -855,12 +1348,14 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
               <div className="field">
                 <span>Icon</span>
                 <div className="icon-picker">
-                  {ICON_OPTIONS.map(({ key, Icon }) => (
+                  {ICON_OPTIONS.map(({ key, label, Icon }) => (
                     <button
                       key={key}
                       type="button"
                       className={`pick-btn ${form.iconKey === key ? "is-active" : ""}`}
                       onClick={() => setForm({ ...form, iconKey: key })}
+                      title={label}
+                      aria-label={label}
                     >
                       <Icon size={13} />
                     </button>
@@ -935,7 +1430,7 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
                   ? "Saving..."
                   : form.id
                     ? "Save Changes"
-                    : "Add to Arsenal"}
+                    : "Add to Vault"}
               </button>
             </div>
           </form>

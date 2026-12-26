@@ -79,7 +79,7 @@ pub struct SharedInner {
     /// Timestamp of the last focus-loss hide to prevent tray click bounce-reopen
     pub last_blur_hide_at: Option<Instant>,
     /// Temporarily suppresses focus-loss auto-hide while an OS modal dialog (e.g. Import file picker) is open
-    pub suppress_blur_hide: bool,
+    pub suppress_blur_hide_until: Option<Instant>,
 }
 
 pub struct AppState {
@@ -121,7 +121,7 @@ impl AppState {
                 autostart_menu_item: None,
                 tray_handles: TrayMenuHandles::default(),
                 last_blur_hide_at: None,
-                suppress_blur_hide: false,
+                suppress_blur_hide_until: None,
             }),
             write_lock: Mutex::new(()),
             poll_trigger: Arc::new(Notify::new()),
@@ -140,7 +140,12 @@ impl AppState {
                 v
             }
         };
-        let expiring_quotas = collect_expiring_quotas(&guard.providers, &guard.settings, Utc::now());
+        let expiring_quotas = collect_all_expiring_quotas(
+            &guard.providers,
+            &guard.manual_services,
+            &guard.settings,
+            Utc::now(),
+        );
         DashboardPayload {
             revision: guard.revision,
             providers: guard.providers.clone(),
@@ -196,9 +201,20 @@ pub fn compute_reset_milestone_hour(secs_until_reset: i64) -> Option<u8> {
     }
 }
 
-/// Collects all coding-agent buckets that still have unused quota within 24 hours of reset.
-pub fn collect_expiring_quotas(
+fn format_manual_remaining_label(svc: &ManualService, remaining_val: f64) -> String {
+    match svc.unit.as_str() {
+        "usd" => format!("${:.2} left", remaining_val),
+        "credits" => format!("{} cr left", remaining_val.round() as i64),
+        "requests" => format!("{} req left", remaining_val.round() as i64),
+        _ => format!("{:.0}% left", remaining_val),
+    }
+}
+
+/// Collects all live coding-agent buckets AND manual AI credit/balance services
+/// that still have unused quota/credits within 24 hours of reset/expiry.
+pub fn collect_all_expiring_quotas(
     providers: &[ProviderSnapshot],
+    manual_services: &[ManualService],
     settings: &AppSettings,
     now: DateTime<Utc>,
 ) -> Vec<ExpiringQuotaInfo> {
@@ -244,14 +260,70 @@ pub fn collect_expiring_quotas(
         }
     }
 
+    for svc in manual_services {
+        if !svc.remind_before_reset {
+            continue;
+        }
+        let Some(ref reset_str) = svc.reset_at else {
+            continue;
+        };
+        let Ok(reset_dt) = DateTime::parse_from_rfc3339(reset_str) else {
+            continue;
+        };
+        let secs_left = (reset_dt.with_timezone(&Utc) - now).num_seconds();
+        let Some(milestone_hour) = compute_reset_milestone_hour(secs_left) else {
+            continue;
+        };
+        let safe_max = svc.max_value.max(1.0);
+        let ratio = (svc.current_value / safe_max).clamp(0.0, 1.0);
+        let rem_ratio = if svc.display_mode == "used" {
+            1.0 - ratio
+        } else {
+            ratio
+        };
+        let rem_pct = (rem_ratio * 100.0).clamp(0.0, 100.0);
+        if rem_pct < min_pct {
+            continue;
+        }
+        let rem_val = (rem_ratio * safe_max).max(0.0);
+        let group_name = if svc.subtitle.trim().is_empty() {
+            "Credits / Balance".to_string()
+        } else {
+            svc.subtitle.clone()
+        };
+
+        items.push(ExpiringQuotaInfo {
+            provider_id: format!("manual:{}", svc.id),
+            provider_name: svc.name.clone(),
+            group_name,
+            bucket_id: format!("manual:{}", svc.id),
+            bucket_name: format_manual_remaining_label(svc, rem_val),
+            remaining_pct: rem_pct.round() as u32,
+            reset_time: reset_str.clone(),
+            secs_until_reset: secs_left,
+            milestone_hour,
+        });
+    }
+
     items.sort_by_key(|item| item.secs_until_reset);
     items
 }
 
-/// Evaluates which unused-quota reset reminders are due on this poll cycle and updates
-/// the persisted deduplication tracker. Returns `(due_reminders, tracker_changed)`.
-pub fn evaluate_reset_reminders(
+/// Collects all coding-agent buckets that still have unused quota within 24 hours of reset.
+#[allow(dead_code)]
+pub fn collect_expiring_quotas(
     providers: &[ProviderSnapshot],
+    settings: &AppSettings,
+    now: DateTime<Utc>,
+) -> Vec<ExpiringQuotaInfo> {
+    collect_all_expiring_quotas(providers, &[], settings, now)
+}
+
+/// Evaluates which unused-quota reset reminders (live + manual AI tools) are due on this
+/// poll cycle and updates the persisted deduplication tracker.
+pub fn evaluate_all_reset_reminders(
+    providers: &[ProviderSnapshot],
+    manual_services: &[ManualService],
     settings: &AppSettings,
     now: DateTime<Utc>,
     tracker: &mut HashMap<String, ResetReminderState>,
@@ -265,7 +337,7 @@ pub fn evaluate_reset_reminders(
         return (Vec::new(), mutated);
     }
 
-    let expiring = collect_expiring_quotas(providers, settings, now);
+    let expiring = collect_all_expiring_quotas(providers, manual_services, settings, now);
     let mut due = Vec::new();
 
     for item in expiring {
@@ -297,6 +369,16 @@ pub fn evaluate_reset_reminders(
     }
 
     (due, mutated)
+}
+
+#[allow(dead_code)]
+pub fn evaluate_reset_reminders(
+    providers: &[ProviderSnapshot],
+    settings: &AppSettings,
+    now: DateTime<Utc>,
+    tracker: &mut HashMap<String, ResetReminderState>,
+) -> (Vec<ExpiringQuotaInfo>, bool) {
+    evaluate_all_reset_reminders(providers, &[], settings, now, tracker)
 }
 
 fn format_duration_compact(secs: i64) -> String {
@@ -653,11 +735,12 @@ fn find_tray_metric(
 pub fn update_tray_appearance(
     app: &AppHandle,
     providers: &[ProviderSnapshot],
+    manual_services: &[ManualService],
     settings: &AppSettings,
     handles: &TrayMenuHandles,
 ) {
     let reset_watch_active = settings.notifications_enabled && settings.reset_reminders_enabled;
-    let expiring = collect_expiring_quotas(providers, settings, Utc::now());
+    let expiring = collect_all_expiring_quotas(providers, manual_services, settings, Utc::now());
     let has_reset_alert = reset_watch_active && !expiring.is_empty();
     let (fraction, is_error, tooltip) = find_tray_metric(
         providers,
@@ -795,6 +878,7 @@ async fn apply_snapshots(
         history_to_save,
         reminders_to_save,
         settings_snapshot,
+        manual_snapshot,
         tray_handles,
     ) = {
         let mut guard = state.inner.lock().await;
@@ -876,11 +960,13 @@ async fn apply_snapshots(
             }
         }
 
-        // Always call evaluate_reset_reminders so expired tracker entries get pruned
+        // Always call evaluate_all_reset_reminders so expired tracker entries get pruned
         // even when notifications are toggled off (it returns empty due list when off).
         let settings_copy = guard.settings.clone();
-        let (due_resets, state_mutated) = evaluate_reset_reminders(
+        let manual_copy = guard.manual_services.clone();
+        let (due_resets, state_mutated) = evaluate_all_reset_reminders(
             &fresh_snapshots,
+            &manual_copy,
             &settings_copy,
             now_utc,
             &mut guard.reset_reminders_sent,
@@ -899,6 +985,7 @@ async fn apply_snapshots(
             history_to_save,
             reminders_to_save,
             guard.settings.clone(),
+            manual_copy,
             guard.tray_handles.clone(),
         )
     };
@@ -912,7 +999,13 @@ async fn apply_snapshots(
         let _ = storage_handle.save_reset_reminder_state_async(rem).await;
     }
 
-    update_tray_appearance(app, &snapshots, &settings_snapshot, &tray_handles);
+    update_tray_appearance(
+        app,
+        &snapshots,
+        &manual_snapshot,
+        &settings_snapshot,
+        &tray_handles,
+    );
 
     // Play the single highest-priority sound once per poll batch so alerts never overlap
     let top_cue = alerts_to_send
@@ -1517,5 +1610,65 @@ mod tests {
         // When reset_watch_active is false (e.g. master notifications off), Reset Soon is omitted
         let (_, _, tooltip_off) = find_tray_metric(&providers, "lowest_all", &expiring, false);
         assert!(!tooltip_off.contains("Reset Soon:"));
+    }
+
+    #[test]
+    fn manual_ai_credits_trigger_24h_and_hourly_reset_reminders() {
+        let settings = AppSettings::default();
+        let now = Utc::now();
+        let mut tracker = HashMap::new();
+
+        let google_flow = ManualService {
+            id: "flow-1".to_string(),
+            name: "Google Flow".to_string(),
+            subtitle: "Veo Video Credits".to_string(),
+            icon_key: "film".to_string(),
+            accent_color: "#38bdf8".to_string(),
+            unit: "credits".to_string(),
+            display_mode: "remaining".to_string(),
+            current_value: 680.0,
+            max_value: 1000.0,
+            reset_label: Some("Monthly credits".to_string()),
+            reset_at: Some((now + ChronoDuration::hours(8)).to_rfc3339()),
+            remind_before_reset: true,
+            notes: String::new(),
+            alert_below_pct: Some(15),
+            updated_at: now.to_rfc3339(),
+        };
+        let higgsfield = ManualService {
+            id: "higgs-1".to_string(),
+            name: "Higgsfield AI".to_string(),
+            subtitle: "Cinema Credits".to_string(),
+            icon_key: "clapperboard".to_string(),
+            accent_color: "#f43f5e".to_string(),
+            unit: "credits".to_string(),
+            display_mode: "remaining".to_string(),
+            current_value: 450.0,
+            max_value: 600.0,
+            reset_label: Some("Monthly credits".to_string()),
+            reset_at: Some((now + ChronoDuration::hours(22)).to_rfc3339()),
+            remind_before_reset: true,
+            notes: String::new(),
+            alert_below_pct: Some(15),
+            updated_at: now.to_rfc3339(),
+        };
+        let muted_pool = ManualService {
+            id: "muted-1".to_string(),
+            remind_before_reset: false,
+            ..google_flow.clone()
+        };
+
+        let manuals = vec![google_flow, higgsfield, muted_pool];
+        let (due, mutated) =
+            evaluate_all_reset_reminders(&[], &manuals, &settings, now, &mut tracker);
+
+        assert!(mutated);
+        assert_eq!(due.len(), 2);
+        assert_eq!(due[0].provider_name, "Google Flow");
+        assert_eq!(due[0].milestone_hour, 8);
+        assert_eq!(due[0].remaining_pct, 68);
+        assert_eq!(due[1].provider_name, "Higgsfield AI");
+        assert_eq!(due[1].milestone_hour, 24);
+        assert_eq!(due[1].remaining_pct, 75);
     }
 }

@@ -1,4 +1,10 @@
-export type ThemeMode = "obsidian" | "midnight" | "glass" | "light" | "system";
+export type ThemeMode =
+  | "obsidian"
+  | "midnight"
+  | "glass"
+  | "cyber"
+  | "light"
+  | "system";
 export type NotificationSoundStyle = "chime" | "ping" | "radar" | "system";
 
 export interface QuotaBucket {
@@ -60,6 +66,8 @@ export interface ManualService {
   currentValue: number;
   maxValue: number;
   resetLabel: string | null;
+  resetAt: string | null;
+  remindBeforeReset: boolean;
   notes: string;
   alertBelowPct: number | null;
   updatedAt: string;
@@ -76,6 +84,8 @@ export interface ManualServiceInput {
   currentValue: number;
   maxValue: number;
   resetLabel: string | null;
+  resetAt: string | null;
+  remindBeforeReset: boolean;
   notes: string;
   alertBelowPct: number | null;
 }

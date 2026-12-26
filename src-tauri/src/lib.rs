@@ -75,6 +75,7 @@ fn apply_windows11_theme_chrome(window: &WebviewWindow, resolved_theme: &str) {
             "light" => 0x00E2_D8_CB,    // crisp slate hairline
             "midnight" => 0x006A_3A_2B, // deep indigo hairline
             "glass" => 0x006E_52_36,    // frosted steel-cyan rim
+            "cyber" => 0x00B8_36_8E,    // neon violet-magenta rim
             _ => 0x0033_27_1E,          // obsidian slate rim
         };
 
@@ -287,11 +288,31 @@ fn clean_settings(mut settings: AppSettings) -> AppSettings {
     }
     if !matches!(
         settings.theme.as_str(),
-        "obsidian" | "midnight" | "glass" | "light" | "system"
+        "obsidian" | "midnight" | "glass" | "cyber" | "light" | "system"
     ) {
         settings.theme = "obsidian".to_string();
     }
     settings
+}
+
+fn sanitize_reset_at(raw: Option<String>) -> Option<String> {
+    let trimmed = raw?.trim().to_string();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(&trimmed) {
+        return Some(dt.with_timezone(&Utc).to_rfc3339());
+    }
+    // Accept YYYY-MM-DD from HTML date inputs, anchored to local end-of-day (23:59)
+    if let Ok(date) = chrono::NaiveDate::parse_from_str(&trimmed, "%Y-%m-%d") {
+        if let Some(naive_dt) = date.and_hms_opt(23, 59, 0) {
+            if let Some(local_dt) = naive_dt.and_local_timezone(chrono::Local).earliest() {
+                return Some(local_dt.with_timezone(&Utc).to_rfc3339());
+            }
+            return Some(naive_dt.and_utc().to_rfc3339());
+        }
+    }
+    None
 }
 
 fn sanitize_unit(unit: &str) -> String {
@@ -355,6 +376,7 @@ fn sanitize_backup_payload(
         let (cur_val, max_val) = sanitize_bounds(svc.current_value, svc.max_value);
         svc.max_value = max_val;
         svc.current_value = cur_val;
+        svc.reset_at = sanitize_reset_at(svc.reset_at);
         svc.alert_below_pct = svc.alert_below_pct.map(|v| v.clamp(1, 95));
         if svc.updated_at.trim().is_empty() {
             svc.updated_at = now.clone();
@@ -415,7 +437,7 @@ async fn update_settings(
         return Err(err);
     }
 
-    let (providers_snapshot, should_repoll, path_changed, tray_handles) = {
+    let (providers_snapshot, manual_snapshot, should_repoll, path_changed, tray_handles) = {
         let mut guard = state.inner.lock().await;
         let reminder_activated =
             (!guard.settings.notifications_enabled && cleaned.notifications_enabled)
@@ -432,6 +454,7 @@ async fn update_settings(
         guard.revision = guard.revision.wrapping_add(1);
         (
             guard.providers.clone(),
+            guard.manual_services.clone(),
             needs_poll,
             paths_changed,
             guard.tray_handles.clone(),
@@ -448,7 +471,13 @@ async fn update_settings(
             guard.cli_diagnostics = diags;
         }
     }
-    update_tray_appearance(&app, &providers_snapshot, &cleaned, &tray_handles);
+    update_tray_appearance(
+        &app,
+        &providers_snapshot,
+        &manual_snapshot,
+        &cleaned,
+        &tray_handles,
+    );
     if should_repoll {
         state.poll_trigger.notify_one();
     }
@@ -501,6 +530,8 @@ async fn upsert_manual_service(
             .reset_label
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
+        let reset_at = sanitize_reset_at(input.reset_at);
+        let remind_before_reset = input.remind_before_reset;
 
         let mut next_services = guard.manual_services.clone();
         let saved_svc = if let Some(ref existing_id) = input.id {
@@ -514,6 +545,8 @@ async fn upsert_manual_service(
                 existing.current_value = cur_val;
                 existing.max_value = max_val;
                 existing.reset_label = reset_label;
+                existing.reset_at = reset_at;
+                existing.remind_before_reset = remind_before_reset;
                 existing.notes = input.notes;
                 existing.alert_below_pct = alert_pct;
                 existing.updated_at = now;
@@ -533,6 +566,8 @@ async fn upsert_manual_service(
                 current_value: cur_val,
                 max_value: max_val,
                 reset_label,
+                reset_at,
+                remind_before_reset,
                 notes: input.notes,
                 alert_below_pct: alert_pct,
                 updated_at: now,
@@ -548,13 +583,28 @@ async fn upsert_manual_service(
             .save_manual_services_async(services_to_save.clone())
             .await?;
 
-        let mut guard = state.inner.lock().await;
-        guard.manual_services = services_to_save;
-        guard.revision = guard.revision.wrapping_add(1);
-        if let Some(ref svc) = saved_svc {
-            let settings_clone = guard.settings.clone();
-            check_manual_service_alert(&app, svc, &settings_clone, &mut guard.alert_levels_sent);
-        }
+        let (providers_snap, manual_snap, settings_snap, tray_handles) = {
+            let mut guard = state.inner.lock().await;
+            guard.manual_services = services_to_save;
+            guard.revision = guard.revision.wrapping_add(1);
+            if let Some(ref svc) = saved_svc {
+                let settings_clone = guard.settings.clone();
+                check_manual_service_alert(&app, svc, &settings_clone, &mut guard.alert_levels_sent);
+            }
+            (
+                guard.providers.clone(),
+                guard.manual_services.clone(),
+                guard.settings.clone(),
+                guard.tray_handles.clone(),
+            )
+        };
+        update_tray_appearance(
+            &app,
+            &providers_snap,
+            &manual_snap,
+            &settings_snap,
+            &tray_handles,
+        );
     }
 
     Ok(state.build_payload(&app).await)
@@ -593,11 +643,26 @@ async fn update_manual_service_value(
             .save_manual_services_async(services_to_save.clone())
             .await?;
 
-        let mut guard = state.inner.lock().await;
-        guard.manual_services = services_to_save;
-        guard.revision = guard.revision.wrapping_add(1);
-        let settings_clone = guard.settings.clone();
-        check_manual_service_alert(&app, svc, &settings_clone, &mut guard.alert_levels_sent);
+        let (providers_snap, manual_snap, settings_snap, tray_handles) = {
+            let mut guard = state.inner.lock().await;
+            guard.manual_services = services_to_save;
+            guard.revision = guard.revision.wrapping_add(1);
+            let settings_clone = guard.settings.clone();
+            check_manual_service_alert(&app, svc, &settings_clone, &mut guard.alert_levels_sent);
+            (
+                guard.providers.clone(),
+                guard.manual_services.clone(),
+                guard.settings.clone(),
+                guard.tray_handles.clone(),
+            )
+        };
+        update_tray_appearance(
+            &app,
+            &providers_snap,
+            &manual_snap,
+            &settings_snap,
+            &tray_handles,
+        );
     }
 
     Ok(state.build_payload(&app).await)
@@ -654,10 +719,27 @@ async fn delete_manual_service(app: AppHandle, id: String) -> Result<DashboardPa
             .save_manual_services_async(services_to_save.clone())
             .await?;
 
-        let mut guard = state.inner.lock().await;
-        guard.manual_services = services_to_save;
-        guard.alert_levels_sent.remove(&format!("manual:{}", id));
-        guard.revision = guard.revision.wrapping_add(1);
+        let (providers_snap, manual_snap, settings_snap, tray_handles) = {
+            let mut guard = state.inner.lock().await;
+            guard.manual_services = services_to_save;
+            let key = format!("manual:{}", id);
+            guard.alert_levels_sent.remove(&key);
+            guard.reset_reminders_sent.remove(&key);
+            guard.revision = guard.revision.wrapping_add(1);
+            (
+                guard.providers.clone(),
+                guard.manual_services.clone(),
+                guard.settings.clone(),
+                guard.tray_handles.clone(),
+            )
+        };
+        update_tray_appearance(
+            &app,
+            &providers_snap,
+            &manual_snap,
+            &settings_snap,
+            &tray_handles,
+        );
     }
 
     Ok(state.build_payload(&app).await)
@@ -779,7 +861,7 @@ async fn import_backup_json(app: AppHandle, json_text: String) -> Result<Dashboa
         .map(|s| format!("manual:{}", s.id))
         .collect();
 
-    let (providers_snapshot, should_repoll, path_changed, tray_handles) = {
+    let (providers_snapshot, manual_snapshot, should_repoll, path_changed, tray_handles) = {
         let mut guard = state.inner.lock().await;
         let reminder_activated =
             (!guard.settings.notifications_enabled && cleaned_settings.notifications_enabled)
@@ -802,6 +884,7 @@ async fn import_backup_json(app: AppHandle, json_text: String) -> Result<Dashboa
         guard.revision = guard.revision.wrapping_add(1);
         (
             guard.providers.clone(),
+            guard.manual_services.clone(),
             needs_poll,
             paths_changed,
             guard.tray_handles.clone(),
@@ -821,6 +904,7 @@ async fn import_backup_json(app: AppHandle, json_text: String) -> Result<Dashboa
     update_tray_appearance(
         &app,
         &providers_snapshot,
+        &manual_snapshot,
         &cleaned_settings,
         &tray_handles,
     );
@@ -944,7 +1028,11 @@ fn set_window_theme(app: AppHandle, resolved_theme: String) {
 async fn set_blur_hide_suppressed(app: AppHandle, suppressed: bool) {
     let state = app.state::<AppState>();
     let mut guard = state.inner.lock().await;
-    guard.suppress_blur_hide = suppressed;
+    guard.suppress_blur_hide_until = if suppressed {
+        Some(Instant::now() + Duration::from_secs(90))
+    } else {
+        None
+    };
 }
 
 #[tauri::command]
@@ -1160,12 +1248,13 @@ pub fn run() {
                             if storage.save_settings_async(next_settings.clone()).await.is_err() {
                                 return;
                             }
-                            let (providers_snapshot, tray_handles, wake_poll) = {
+                            let (providers_snapshot, manual_snapshot, tray_handles, wake_poll) = {
                                 let mut guard = state.inner.lock().await;
                                 guard.settings = next_settings.clone();
                                 guard.revision = guard.revision.wrapping_add(1);
                                 (
                                     guard.providers.clone(),
+                                    guard.manual_services.clone(),
                                     guard.tray_handles.clone(),
                                     next_settings.notifications_enabled,
                                 )
@@ -1173,6 +1262,7 @@ pub fn run() {
                             update_tray_appearance(
                                 &handle,
                                 &providers_snapshot,
+                                &manual_snapshot,
                                 &next_settings,
                                 &tray_handles,
                             );
@@ -1197,15 +1287,20 @@ pub fn run() {
                             if storage.save_settings_async(next_settings.clone()).await.is_err() {
                                 return;
                             }
-                            let (providers_snapshot, tray_handles) = {
+                            let (providers_snapshot, manual_snapshot, tray_handles) = {
                                 let mut guard = state.inner.lock().await;
                                 guard.settings = next_settings.clone();
                                 guard.revision = guard.revision.wrapping_add(1);
-                                (guard.providers.clone(), guard.tray_handles.clone())
+                                (
+                                    guard.providers.clone(),
+                                    guard.manual_services.clone(),
+                                    guard.tray_handles.clone(),
+                                )
                             };
                             update_tray_appearance(
                                 &handle,
                                 &providers_snapshot,
+                                &manual_snapshot,
                                 &next_settings,
                                 &tray_handles,
                             );
@@ -1227,12 +1322,13 @@ pub fn run() {
                             if storage.save_settings_async(next_settings.clone()).await.is_err() {
                                 return;
                             }
-                            let (providers_snapshot, tray_handles, wake_poll) = {
+                            let (providers_snapshot, manual_snapshot, tray_handles, wake_poll) = {
                                 let mut guard = state.inner.lock().await;
                                 guard.settings = next_settings.clone();
                                 guard.revision = guard.revision.wrapping_add(1);
                                 (
                                     guard.providers.clone(),
+                                    guard.manual_services.clone(),
                                     guard.tray_handles.clone(),
                                     next_settings.notifications_enabled
                                         && next_settings.reset_reminders_enabled,
@@ -1241,6 +1337,7 @@ pub fn run() {
                             update_tray_appearance(
                                 &handle,
                                 &providers_snapshot,
+                                &manual_snapshot,
                                 &next_settings,
                                 &tray_handles,
                             );
@@ -1332,13 +1429,28 @@ pub fn run() {
                         api.prevent_close();
                         hide_flyout(&app_handle);
                     }
+                    WindowEvent::Focused(true) => {
+                        let app_clone = app_handle.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let state = app_clone.state::<AppState>();
+                            let mut guard = state.inner.lock().await;
+                            guard.suppress_blur_hide_until = None;
+                        });
+                    }
                     WindowEvent::Focused(false) => {
                         let app_clone = app_handle.clone();
                         tauri::async_runtime::spawn(async move {
                             let should_hide = {
                                 let state = app_clone.state::<AppState>();
                                 let mut guard = state.inner.lock().await;
-                                if !guard.settings.pin_window && !guard.suppress_blur_hide {
+                                let suppressed = guard
+                                    .suppress_blur_hide_until
+                                    .map(|until| Instant::now() < until)
+                                    .unwrap_or(false);
+                                if !suppressed {
+                                    guard.suppress_blur_hide_until = None;
+                                }
+                                if !guard.settings.pin_window && !suppressed {
                                     guard.last_blur_hide_at = Some(Instant::now());
                                     true
                                 } else {
@@ -1439,6 +1551,8 @@ mod tests {
             current_value: 9999.0,
             max_value: -50.0,
             reset_label: None,
+            reset_at: None,
+            remind_before_reset: true,
             notes: "".to_string(),
             alert_below_pct: Some(250),
             updated_at: "".to_string(),

@@ -109,6 +109,43 @@
   );
 }
 
+:root[data-theme="cyber"] {
+  color-scheme: dark;
+  --bg-base: #070512;
+  --bg-shell-grad:
+    radial-gradient(circle at 14% 10%, rgba(236, 72, 153, 0.24) 0%, transparent 40%),
+    radial-gradient(circle at 86% 24%, rgba(34, 211, 238, 0.2) 0%, transparent 42%),
+    radial-gradient(circle at 50% 94%, rgba(168, 85, 247, 0.22) 0%, transparent 48%),
+    linear-gradient(180deg, #120826 0%, #090616 52%, #05030d 100%);
+  --bg-topbar: rgba(18, 9, 36, 0.78);
+  --bg-nav: rgba(12, 7, 26, 0.72);
+  --bg-card: rgba(24, 15, 48, 0.78);
+  --bg-modal: rgba(17, 10, 36, 0.96);
+  --bg-elevated: rgba(34, 21, 66, 0.84);
+  --bg-input: rgba(10, 6, 22, 0.85);
+  --bg-rail: linear-gradient(180deg, #090517 0%, #160c30 100%);
+  --bg-pill-float: #14082a;
+  --bg-hover: rgba(236, 72, 153, 0.11);
+  --bg-seg-off: rgba(168, 85, 247, 0.15);
+  --ring-track: rgba(168, 85, 247, 0.2);
+  --border-subtle: rgba(192, 132, 252, 0.18);
+  --border-strong: rgba(236, 72, 153, 0.34);
+  --text-primary: #f5f3ff;
+  --text-heading: #ffffff;
+  --text-secondary: #c4b5fd;
+  --text-muted: #8b7ab8;
+  --emerald: #34d399;
+  --cyan: #22d3ee;
+  --amber: #fbbf24;
+  --red: #fb7185;
+  --ambient-top: radial-gradient(
+    ellipse at center,
+    rgba(236, 72, 153, 0.3) 0%,
+    rgba(34, 211, 238, 0.16) 48%,
+    transparent 76%
+  );
+}
+
 :root[data-theme="light"] {
   color-scheme: light;
   --bg-base: #f3f6fb;
@@ -217,6 +254,79 @@ html.is-macos:root[data-theme="glass"] .app-shell {
   box-shadow:
     inset 0 1px 0 rgba(255, 255, 255, 0.13),
     0 6px 18px rgba(0, 0, 0, 0.18);
+}
+
+:root[data-theme="cyber"] .provider-panel,
+:root[data-theme="cyber"] .pulse-card,
+:root[data-theme="cyber"] .horizon-card,
+:root[data-theme="cyber"] .manual-card,
+:root[data-theme="cyber"] .settings-card {
+  box-shadow:
+    inset 0 1px 0 rgba(236, 72, 153, 0.2),
+    0 8px 22px rgba(7, 3, 20, 0.45);
+}
+
+:root[data-theme="cyber"] .nav-tab.is-active {
+  color: #f472b6;
+  background: linear-gradient(
+    180deg,
+    rgba(236, 72, 153, 0.24) 0%,
+    rgba(168, 85, 247, 0.12) 100%
+  );
+  border-color: rgba(236, 72, 153, 0.48);
+  box-shadow: 0 0 14px rgba(236, 72, 153, 0.2);
+}
+
+:root[data-theme="cyber"] .primary-pill-btn {
+  border-color: rgba(236, 72, 153, 0.55);
+  background: linear-gradient(
+    135deg,
+    rgba(236, 72, 153, 0.34),
+    rgba(34, 211, 238, 0.22)
+  );
+}
+
+.brand-title-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.vibe-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 5px;
+  border-radius: 5px;
+  font-family: var(--font-mono);
+  font-size: 8px;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  border: 1px solid transparent;
+  line-height: 1.3;
+}
+
+.vibe-pill.is-emerald {
+  background: rgba(16, 185, 129, 0.16);
+  color: var(--emerald);
+  border-color: rgba(16, 185, 129, 0.34);
+}
+
+.vibe-pill.is-cyan {
+  background: rgba(6, 182, 212, 0.16);
+  color: var(--cyan);
+  border-color: rgba(6, 182, 212, 0.36);
+}
+
+.vibe-pill.is-amber {
+  background: rgba(245, 158, 11, 0.18);
+  color: var(--amber);
+  border-color: rgba(245, 158, 11, 0.42);
+}
+
+.vibe-pill.is-red {
+  background: rgba(239, 68, 68, 0.18);
+  color: var(--red);
+  border-color: rgba(239, 68, 68, 0.42);
 }
 
 .app-shell.is-window-hidden,
@@ -3163,4 +3273,231 @@ html.is-macos .app-shell.is-revealing {
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
   }
+}
+
+/* =========================================================
+   Gen-Z Vault Polish, Theme Skins, Expiry Countdown & Tactile Press
+   ========================================================= */
+.chrome-btn:active,
+.primary-pill-btn:active,
+.preset-card:active,
+.pulse-card:active,
+.seg-pill:active,
+.theme-skin-btn:active {
+  transform: scale(0.96);
+}
+
+.theme-swatch-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 6px;
+}
+
+.theme-skin-btn {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  height: 30px;
+  padding: 0 8px;
+  border-radius: 8px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-input);
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.14s ease;
+}
+
+.theme-skin-btn:hover {
+  color: var(--text-heading);
+  border-color: var(--border-strong);
+}
+
+.theme-skin-btn.is-active {
+  color: var(--text-heading);
+  border-color: var(--emerald);
+  background: rgba(16, 185, 129, 0.14);
+  box-shadow: 0 0 12px rgba(16, 185, 129, 0.18);
+}
+
+.theme-skin-preview {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  border: 1px solid rgba(255, 255, 255, 0.25);
+  flex-shrink: 0;
+}
+
+.preset-cat-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.preset-cat-pill {
+  padding: 3px 8px;
+  border-radius: 99px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-input);
+  color: var(--text-secondary);
+  font-size: 10px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.13s ease;
+}
+
+.preset-cat-pill:hover {
+  color: var(--text-heading);
+}
+
+.preset-cat-pill.is-active {
+  color: var(--emerald);
+  border-color: rgba(16, 185, 129, 0.45);
+  background: rgba(16, 185, 129, 0.14);
+}
+
+.preset-card.is-added {
+  border-color: rgba(16, 185, 129, 0.32);
+}
+
+.preset-check {
+  color: var(--emerald);
+  flex-shrink: 0;
+}
+
+.vault-bento-strip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.pool-stat-pill.is-clickable {
+  cursor: pointer;
+  transition: all 0.14s ease;
+}
+
+.pool-stat-pill.is-clickable:hover {
+  border-color: var(--border-strong);
+  transform: translateY(-1px);
+}
+
+.pool-stat-pill.is-active-filter {
+  border-color: var(--emerald);
+  background: rgba(16, 185, 129, 0.14);
+  color: var(--text-heading);
+}
+
+.pool-stat-pill.is-amber {
+  background: rgba(245, 158, 11, 0.12);
+  border-color: rgba(245, 158, 11, 0.34);
+  color: var(--amber);
+}
+
+.pool-stat-pill.is-amber strong {
+  color: var(--amber);
+}
+
+.manual-card.is-expiring-soon {
+  border-color: rgba(245, 158, 11, 0.46);
+  box-shadow: 0 0 16px rgba(245, 158, 11, 0.12);
+}
+
+.manual-countdown-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 99px;
+  background: rgba(6, 182, 212, 0.12);
+  color: var(--cyan);
+  border: 1px solid rgba(6, 182, 212, 0.28);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.manual-countdown-tag.is-urgent {
+  background: rgba(245, 158, 11, 0.18);
+  color: var(--amber);
+  border-color: rgba(245, 158, 11, 0.45);
+}
+
+.manual-countdown-tag.is-expired {
+  background: rgba(239, 68, 68, 0.14);
+  color: var(--red);
+  border-color: rgba(239, 68, 68, 0.36);
+}
+
+.reminder-box {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 8px 9px;
+  border-radius: 9px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+}
+
+.reminder-box-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.reminder-box-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 10.5px;
+  font-weight: 700;
+  color: var(--text-heading);
+}
+
+.reminder-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 10px;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+
+.reminder-check input {
+  accent-color: var(--emerald);
+}
+
+.reminder-date-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.reminder-date-input {
+  height: 27px;
+  padding: 0 8px;
+  border-radius: 7px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-input);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  outline: none;
+}
+
+.reminder-date-input:focus {
+  border-color: rgba(16, 185, 129, 0.55);
+}
+
+.reminder-quick-pills {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
 }

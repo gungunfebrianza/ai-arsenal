@@ -4,7 +4,6 @@ import {
   AlertTriangle,
   BarChart3,
   BellRing,
-  Bot,
   Clock,
   Flame,
   Info,
@@ -12,14 +11,18 @@ import {
   Plus,
   RefreshCw,
   ShieldCheck,
-  Sparkles,
-  Terminal,
   X,
 } from "lucide-react";
+import {
+  ClaudeBrandIcon,
+  GeminiBrandIcon,
+  OpenAIBrandIcon,
+} from "./BrandIcons";
 import type {
   BurnRateStats,
   DailyActivityPoint,
   ExpiringQuotaInfo,
+  ManualService,
   ProviderSnapshot,
   QuotaBucket,
 } from "../types";
@@ -33,6 +36,7 @@ export type HudDensity = "bento" | "detailed";
 
 interface LiveProvidersTabProps {
   providers: ProviderSnapshot[];
+  manualServices: ManualService[];
   burnRates: BurnRateStats[];
   expiringQuotas: ExpiringQuotaInfo[];
   resetWatchActive: boolean;
@@ -61,11 +65,11 @@ const EMPTY_EXPIRING: ExpiringQuotaInfo[] = [];
 function providerIcon(id: string) {
   switch (id) {
     case "codex":
-      return <Terminal size={13} />;
+      return <OpenAIBrandIcon size={14} />;
     case "claude":
-      return <Bot size={13} />;
+      return <ClaudeBrandIcon size={14} />;
     default:
-      return <Sparkles size={13} />;
+      return <GeminiBrandIcon size={14} />;
   }
 }
 
@@ -452,7 +456,8 @@ const ExpiringResetBanner: React.FC<{
   items: ExpiringQuotaInfo[];
   filterId: string;
   onToggleFilter: (providerId: string) => void;
-}> = React.memo(({ items, filterId, onToggleFilter }) => {
+  onJumpToManual: () => void;
+}> = React.memo(({ items, filterId, onToggleFilter, onJumpToManual }) => {
   const nowMs = useMinuteClockMs();
   const liveItems = items.filter((item) => {
     const ts = Date.parse(item.resetTime);
@@ -490,7 +495,13 @@ const ExpiringResetBanner: React.FC<{
               key={item.bucketId}
               type="button"
               className={`expiring-chip ${filterId === item.providerId ? "is-selected" : ""}`}
-              onClick={() => onToggleFilter(item.providerId)}
+              onClick={() => {
+                if (item.providerId.startsWith("manual:")) {
+                  onJumpToManual();
+                } else {
+                  onToggleFilter(item.providerId);
+                }
+              }}
               title={`Focus ${item.providerName} — ${item.groupName}`}
             >
               <span className="expiring-chip-name">{shortName}</span>
@@ -508,6 +519,7 @@ const ExpiringResetBanner: React.FC<{
 
 export const LiveProvidersTab: React.FC<LiveProvidersTabProps> = ({
   providers,
+  manualServices,
   burnRates,
   expiringQuotas,
   resetWatchActive,
@@ -631,11 +643,17 @@ export const LiveProvidersTab: React.FC<LiveProvidersTabProps> = ({
         expiringQuotas={activeExpiring}
         activeFilterId={filterId}
         onFocusProvider={toggleFocus}
+        onJumpToManual={onJumpToManual}
       />
 
       {/* Reset Horizon — logarithmic visual timeline of all active reset windows */}
       {filterId === "all" && (
-        <ResetHorizon providers={providers} onFocusProvider={toggleFocus} />
+        <ResetHorizon
+          providers={providers}
+          manualServices={manualServices}
+          onFocusProvider={toggleFocus}
+          onJumpToManual={onJumpToManual}
+        />
       )}
 
       {/* Multi-chip expiring banner only when 2+ expiring buckets need individual chips;
@@ -645,6 +663,7 @@ export const LiveProvidersTab: React.FC<LiveProvidersTabProps> = ({
           items={activeExpiring}
           filterId={filterId}
           onToggleFilter={toggleFocus}
+          onJumpToManual={onJumpToManual}
         />
       )}
 

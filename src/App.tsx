@@ -487,6 +487,8 @@ export const App: React.FC = () => {
         currentValue: restore.currentValue,
         maxValue: restore.maxValue,
         resetLabel: restore.resetLabel,
+        resetAt: restore.resetAt,
+        remindBeforeReset: restore.remindBeforeReset,
         notes: restore.notes,
         alertBelowPct: restore.alertBelowPct,
       }),
@@ -559,7 +561,7 @@ export const App: React.FC = () => {
 
   const isHealthy = data.providers.some((p) => p.status === "ok");
 
-  // Combined fleet readiness spectrum bar at the top edge of the HUD
+  // Combined fleet readiness spectrum bar + Gen-Z vibe badge
   const fleetSpectrum = useMemo(() => {
     const activeFracs = data.providers
       .filter((p) => p.status === "ok")
@@ -567,13 +569,52 @@ export const App: React.FC = () => {
       .flatMap((g) => g.buckets)
       .filter((b) => !b.expired)
       .map((b) => Math.max(0, Math.min(1, b.remainingFraction)));
+    const hasExpiring =
+      data.settings.notificationsEnabled &&
+      data.settings.resetRemindersEnabled &&
+      data.expiringQuotas.length > 0;
     if (activeFracs.length === 0) {
-      return { ratio: isHealthy ? 1 : 0, color: isHealthy ? "#06b6d4" : "#ef4444" };
+      return {
+        ratio: isHealthy ? 1 : 0,
+        color: isHealthy ? "#06b6d4" : "#ef4444",
+        vibe: isHealthy ? "READY" : "OFFLINE",
+        tone: isHealthy ? "is-cyan" : "is-red",
+      };
     }
     const avg = activeFracs.reduce((s, v) => s + v, 0) / activeFracs.length;
     const min = activeFracs.reduce((m, v) => Math.min(m, v), 1);
-    return { ratio: avg, color: getHealthColor(min) };
-  }, [data.providers, isHealthy]);
+    if (min < 0.2) {
+      return { ratio: avg, color: "#ef4444", vibe: "LOW FUEL", tone: "is-red" };
+    }
+    if (hasExpiring) {
+      return {
+        ratio: avg,
+        color: "#f59e0b",
+        vibe: "USE CREDITS",
+        tone: "is-amber",
+      };
+    }
+    if (avg >= 0.75) {
+      return {
+        ratio: avg,
+        color: "#10b981",
+        vibe: "LOCKED IN",
+        tone: "is-emerald",
+      };
+    }
+    return {
+      ratio: avg,
+      color: getHealthColor(min),
+      vibe: "COOKING",
+      tone: "is-cyan",
+    };
+  }, [
+    data.expiringQuotas.length,
+    data.providers,
+    data.settings.notificationsEnabled,
+    data.settings.resetRemindersEnabled,
+    isHealthy,
+  ]);
 
   return (
     <div
@@ -601,7 +642,12 @@ export const App: React.FC = () => {
             <span className={`brand-pulse ${isHealthy ? "is-ok" : "is-warn"}`} />
           </div>
           <div data-tauri-drag-region>
-            <h1 data-tauri-drag-region>AI ARSENAL</h1>
+            <div className="brand-title-row" data-tauri-drag-region>
+              <h1 data-tauri-drag-region>AI ARSENAL</h1>
+              <span className={`vibe-pill ${fleetSpectrum.tone}`}>
+                {fleetSpectrum.vibe}
+              </span>
+            </div>
             <span className="brand-sync" data-tauri-drag-region>
               <RelativeTimeText isoTime={data.lastPollAt} prefix="Synced " />
             </span>
@@ -776,6 +822,7 @@ export const App: React.FC = () => {
         {tab === "live" && (
           <LiveProvidersTab
             providers={data.providers}
+            manualServices={data.manualServices}
             burnRates={data.burnRates}
             expiringQuotas={data.expiringQuotas}
             resetWatchActive={

@@ -70,6 +70,10 @@ pub struct ManualService {
     pub current_value: f64,
     pub max_value: f64,
     pub reset_label: Option<String>,
+    #[serde(default)]
+    pub reset_at: Option<String>,
+    #[serde(default = "default_true")]
+    pub remind_before_reset: bool,
     pub notes: String,
     #[serde(default)]
     pub alert_below_pct: Option<u32>,
@@ -89,6 +93,10 @@ pub struct ManualServiceInput {
     pub current_value: f64,
     pub max_value: f64,
     pub reset_label: Option<String>,
+    #[serde(default)]
+    pub reset_at: Option<String>,
+    #[serde(default = "default_true")]
+    pub remind_before_reset: bool,
     pub notes: String,
     #[serde(default)]
     pub alert_below_pct: Option<u32>,
@@ -177,7 +185,7 @@ pub struct AppSettings {
     pub tray_metric: String,
     pub pin_window: bool,
     #[serde(default = "default_theme")]
-    pub theme: String, // "obsidian" | "midnight" | "light" | "system"
+    pub theme: String, // "obsidian" | "midnight" | "glass" | "cyber" | "light" | "system"
     #[serde(default = "default_global_shortcut")]
     pub global_shortcut: Option<String>,
     pub agy_path_override: Option<String>,

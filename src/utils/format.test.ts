@@ -108,6 +108,8 @@ describe("format utilities", () => {
           currentValue: 420,
           maxValue: 500,
           resetLabel: "Monthly",
+          resetAt: null,
+          remindBeforeReset: false,
           notes: "",
           alertBelowPct: 20,
           updatedAt: "2026-12-26T00:00:00Z",

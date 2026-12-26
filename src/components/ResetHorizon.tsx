@@ -1,12 +1,14 @@
 import React, { useMemo, useState } from "react";
 import { Clock } from "lucide-react";
-import type { ProviderSnapshot } from "../types";
+import type { ManualService, ProviderSnapshot } from "../types";
 import { formatLocalResetClock } from "../utils/format";
 import { CountdownText, useMinuteClockMs } from "./ClockText";
 
 interface ResetHorizonProps {
   providers: ProviderSnapshot[];
+  manualServices?: ManualService[];
   onFocusProvider: (providerId: string) => void;
+  onJumpToManual?: () => void;
 }
 
 interface HorizonNode {
@@ -39,7 +41,7 @@ const TICKS = [
 ];
 
 export const ResetHorizon: React.FC<ResetHorizonProps> = React.memo(
-  ({ providers, onFocusProvider }) => {
+  ({ providers, manualServices = [], onFocusProvider, onJumpToManual }) => {
     const nowMs = useMinuteClockMs();
     const [hoveredId, setHoveredId] = useState<string | null>(null);
 
@@ -88,6 +90,33 @@ export const ResetHorizon: React.FC<ResetHorizonProps> = React.memo(
         }
       }
 
+      for (const svc of manualServices) {
+        if (!svc.resetAt) continue;
+        const ts = Date.parse(svc.resetAt);
+        if (Number.isNaN(ts)) continue;
+        const secsLeft = Math.floor((ts - nowMs) / 1000);
+        if (secsLeft <= 0 || secsLeft > MAX_HORIZON_SECS) continue;
+        const safeMax = Math.max(1, svc.maxValue);
+        const ratio = Math.max(0, Math.min(1, svc.currentValue / safeMax));
+        const remRatio = svc.displayMode === "used" ? 1 - ratio : ratio;
+        const remainingPct = Math.round(remRatio * 100);
+        const isUrgentUnused =
+          svc.remindBeforeReset && secsLeft <= 86_400 && remainingPct >= 10;
+
+        raw.push({
+          id: `manual:${svc.id}`,
+          providerId: `manual:${svc.id}`,
+          providerShort: svc.name,
+          windowLabel: "Vault",
+          accentColor: svc.accentColor,
+          remainingPct,
+          resetTime: svc.resetAt,
+          secsLeft,
+          posPct: logPositionPct(secsLeft),
+          isUrgentUnused,
+        });
+      }
+
       raw.sort((a, b) => a.posPct - b.posPct);
 
       // Gently stagger dots vertically if two sit within 4.5% horizontally
@@ -98,7 +127,7 @@ export const ResetHorizon: React.FC<ResetHorizonProps> = React.memo(
         }
         return { ...item, rowOffset };
       });
-    }, [providers, nowMs]);
+    }, [providers, manualServices, nowMs]);
 
     if (nodes.length === 0) return null;
 
@@ -167,7 +196,13 @@ export const ResetHorizon: React.FC<ResetHorizonProps> = React.memo(
                 onMouseLeave={() => setHoveredId(null)}
                 onFocus={() => setHoveredId(node.id)}
                 onBlur={() => setHoveredId(null)}
-                onClick={() => onFocusProvider(node.providerId)}
+                onClick={() => {
+                  if (node.providerId.startsWith("manual:")) {
+                    onJumpToManual?.();
+                  } else {
+                    onFocusProvider(node.providerId);
+                  }
+                }}
                 aria-label={`${node.providerShort} ${node.windowLabel} resets ${formatLocalResetClock(node.resetTime)}`}
               />
             );
