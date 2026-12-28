@@ -16,14 +16,17 @@
         "title": "AI Arsenal",
         "width": 440,
         "height": 660,
-        "resizable": false,
+        "minWidth": 440,
+        "maxWidth": 440,
+        "minHeight": 480,
+        "maxHeight": 920,
+        "resizable": true,
         "decorations": false,
-        "transparent": false,
+        "transparent": true,
         "shadow": true,
         "visible": false,
         "skipTaskbar": true,
-        "alwaysOnTop": true,
-        "backgroundColor": "#0b0e14"
+        "alwaysOnTop": true
       }
     ],
     "security": {

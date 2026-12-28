@@ -1,5 +1,9 @@
 export type ThemeMode = "obsidian" | "midnight" | "glass" | "light" | "system";
 export type NotificationSoundStyle = "chime" | "ping" | "radar" | "system";
+export type MenuBarDisplayMode = "icon_only" | "lowest_pct" | "multi_summary";
+export type WindowHeightPreset = "compact" | "standard" | "tall";
+export type ResetCadence = "daily" | "weekly" | "monthly";
+export type ManualApiProvider = "openrouter" | "deepseek";
 
 export interface QuotaBucket {
   id: string;
@@ -60,6 +64,12 @@ export interface ManualService {
   currentValue: number;
   maxValue: number;
   resetLabel: string | null;
+  resetCadence?: ResetCadence | null;
+  nextResetAt?: string | null;
+  autoResetEnabled?: boolean;
+  apiProvider?: ManualApiProvider | null;
+  hasApiKey?: boolean;
+  lastSyncError?: string | null;
   notes: string;
   alertBelowPct: number | null;
   updatedAt: string;
@@ -76,6 +86,10 @@ export interface ManualServiceInput {
   currentValue: number;
   maxValue: number;
   resetLabel: string | null;
+  resetCadence?: ResetCadence | null;
+  nextResetAt?: string | null;
+  autoResetEnabled?: boolean;
+  apiProvider?: ManualApiProvider | null;
   notes: string;
   alertBelowPct: number | null;
 }
@@ -108,14 +122,29 @@ export interface AppSettings {
   notificationSoundVolume: number;
   resetRemindersEnabled: boolean;
   resetReminderMinRemainingPct: number;
+  quietHoursEnabled: boolean;
+  quietHoursStart: number;
+  quietHoursEnd: number;
+  snoozeUntil: string | null;
   warnThresholdPct: number;
   criticalThresholdPct: number;
   trayMetric: string;
+  menuBarDisplayMode: MenuBarDisplayMode;
+  windowHeightPreset: WindowHeightPreset;
+  smartPollingEnabled: boolean;
+  hiddenProviders: string[];
+  providerOrder: string[];
   pinWindow: boolean;
   theme: ThemeMode;
   globalShortcut: string | null;
   agyPathOverride: string | null;
   codexPathOverride: string | null;
+}
+
+export interface PathValidationResult {
+  exists: boolean;
+  executable: boolean;
+  resolvedPath: string;
 }
 
 export interface CliDiagnostic {

@@ -85,6 +85,8 @@ pub fn render_quota_tray_icon(
     fraction: Option<f64>,
     is_error: bool,
     has_reset_alert: bool,
+    warn_threshold_pct: u32,
+    critical_threshold_pct: u32,
 ) -> Image<'static> {
     let size = ICON_SIZE as usize;
     let mut buf = vec![0u8; size * size * 4];
@@ -96,12 +98,14 @@ pub fn render_quota_tray_icon(
     let ring_inner = 21.6_f32;
 
     let pct_val = fraction.map(|f| (f.clamp(0.0, 1.0) * 100.0).round() as u32);
+    let warn = warn_threshold_pct.clamp(1, 95);
+    let crit = critical_threshold_pct.clamp(1, warn);
     let ring_color: [u8; 3] = if is_error {
         [239, 68, 68]
     } else if let Some(p) = pct_val {
-        if p >= 50 {
+        if p > warn {
             [16, 185, 129]
-        } else if p >= 20 {
+        } else if p > crit {
             [245, 158, 11]
         } else {
             [239, 68, 68]

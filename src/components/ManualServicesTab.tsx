@@ -1,17 +1,20 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   Bell,
   Bot,
+  CalendarClock,
   Cpu,
   Edit3,
   Flame,
   Globe,
   GripVertical,
+  KeyRound,
   Layers,
   LayoutGrid,
   List,
   Plus,
+  RefreshCw,
   RotateCcw,
   Sparkles,
   Terminal,
@@ -21,20 +24,24 @@ import {
   Zap,
 } from "lucide-react";
 import type {
+  ManualApiProvider,
   ManualDisplayMode,
   ManualService,
   ManualServiceInput,
   ManualUnit,
+  ResetCadence,
 } from "../types";
 import { ArsenalSlidebar } from "./ArsenalSlidebar";
-import { RelativeTimeText } from "./ClockText";
+import { CountdownText, RelativeTimeText } from "./ClockText";
 
 interface ManualServicesTabProps {
   services: ManualService[];
   onUpsert: (input: ManualServiceInput) => Promise<void>;
   onUpdateValue: (id: string, value: number) => Promise<void>;
   onReorder: (orderedIds: string[]) => Promise<void>;
-  onDelete: (id: string) => Promise<void>;
+  onDelete: (service: ManualService, index: number) => Promise<void>;
+  onSetApiKey: (serviceId: string, apiKey: string) => Promise<void>;
+  onSyncService: (serviceId: string) => Promise<void>;
 }
 
 interface ServicePreset {
@@ -48,6 +55,8 @@ interface ServicePreset {
   maxValue: number;
   currentValue: number;
   resetLabel: string;
+  resetCadence?: ResetCadence | null;
+  apiProvider?: ManualApiProvider | null;
 }
 
 const PRESETS: ServicePreset[] = [
@@ -62,6 +71,7 @@ const PRESETS: ServicePreset[] = [
     maxValue: 500,
     currentValue: 420,
     resetLabel: "Monthly billing cycle",
+    resetCadence: "monthly",
   },
   {
     label: "OpenRouter",
@@ -74,6 +84,7 @@ const PRESETS: ServicePreset[] = [
     maxValue: 50,
     currentValue: 38.5,
     resetLabel: "Prepaid balance",
+    apiProvider: "openrouter",
   },
   {
     label: "Midjourney",
@@ -86,6 +97,7 @@ const PRESETS: ServicePreset[] = [
     maxValue: 900,
     currentValue: 740,
     resetLabel: "Monthly renewal",
+    resetCadence: "monthly",
   },
   {
     label: "DeepSeek API",
@@ -98,6 +110,7 @@ const PRESETS: ServicePreset[] = [
     maxValue: 20,
     currentValue: 17.25,
     resetLabel: "No expiry",
+    apiProvider: "deepseek",
   },
   {
     label: "Perplexity Pro",
@@ -110,6 +123,7 @@ const PRESETS: ServicePreset[] = [
     maxValue: 100,
     currentValue: 90,
     resetLabel: "Daily rolling",
+    resetCadence: "daily",
   },
   {
     label: "Custom AI Pool",
@@ -122,6 +136,7 @@ const PRESETS: ServicePreset[] = [
     maxValue: 1000,
     currentValue: 1000,
     resetLabel: "Monthly",
+    resetCadence: "monthly",
   },
 ];
 
@@ -152,6 +167,21 @@ function renderServiceIcon(key: string, size = 14) {
   return <Comp size={size} />;
 }
 
+function isoToLocalDatetimeInput(iso: string | null | undefined): string {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function localDatetimeInputToIso(val: string): string | null {
+  if (!val.trim()) return null;
+  const d = new Date(val);
+  if (Number.isNaN(d.getTime())) return null;
+  return d.toISOString();
+}
+
 const DEFAULT_FORM: ManualServiceInput = {
   id: null,
   name: "",
@@ -163,9 +193,220 @@ const DEFAULT_FORM: ManualServiceInput = {
   currentValue: 100,
   maxValue: 100,
   resetLabel: "Monthly",
+  resetCadence: null,
+  nextResetAt: null,
+  autoResetEnabled: false,
+  apiProvider: null,
   notes: "",
   alertBelowPct: 20,
 };
+
+interface ManualServiceCardProps {
+  svc: ManualService;
+  index: number;
+  canReorder: boolean;
+  activeValue: number;
+  compactView: boolean;
+  pulseKey: number;
+  syncing: boolean;
+  isDragging: boolean;
+  isDropTarget: boolean;
+  isArmedDrag: boolean;
+  onArmDrag: (id: string | null) => void;
+  onDragStartCard: (e: React.DragEvent, id: string) => void;
+  onDragOverCard: (e: React.DragEvent, id: string) => void;
+  onDragLeaveCard: (e: React.DragEvent, id: string) => void;
+  onDropCard: (e: React.DragEvent, id: string) => void;
+  onDragEndCard: () => void;
+  onMove: (index: number, dir: -1 | 1) => void;
+  onReset: (svc: ManualService) => void;
+  onEdit: (svc: ManualService) => void;
+  onDelete: (svc: ManualService, index: number) => void;
+  onSync: (id: string) => void;
+  onSlideChange: (id: string, val: number) => void;
+  onSlideCommit: (id: string, val: number) => void;
+}
+
+const ManualServiceCard: React.FC<ManualServiceCardProps> = React.memo(
+  ({
+    svc,
+    index,
+    canReorder,
+    activeValue,
+    compactView,
+    pulseKey,
+    syncing,
+    isDragging,
+    isDropTarget,
+    isArmedDrag,
+    onArmDrag,
+    onDragStartCard,
+    onDragOverCard,
+    onDragLeaveCard,
+    onDropCard,
+    onDragEndCard,
+    onMove,
+    onReset,
+    onEdit,
+    onDelete,
+    onSync,
+    onSlideChange,
+    onSlideCommit,
+  }) => {
+    return (
+      <article
+        className={`manual-card ${compactView ? "is-compact-card" : ""} ${isDragging ? "is-card-dragging" : ""} ${isDropTarget ? "is-drop-target" : ""}`}
+        style={{ "--card-accent": svc.accentColor } as React.CSSProperties}
+        draggable={canReorder && isArmedDrag}
+        onDragStart={(e) => onDragStartCard(e, svc.id)}
+        onDragOver={(e) => onDragOverCard(e, svc.id)}
+        onDragLeave={(e) => onDragLeaveCard(e, svc.id)}
+        onDrop={(e) => onDropCard(e, svc.id)}
+        onDragEnd={onDragEndCard}
+      >
+        <div className="manual-card-head">
+          <div className="manual-card-identity">
+            {canReorder && (
+              <button
+                type="button"
+                className="drag-grip-btn"
+                title="Drag card to reorder (or press ↑ / ↓)"
+                aria-label={`Reorder ${svc.name}`}
+                onMouseEnter={() => onArmDrag(svc.id)}
+                onMouseLeave={() => {
+                  if (!isDragging) onArmDrag(null);
+                }}
+                onPointerDown={() => onArmDrag(svc.id)}
+                onKeyDown={(e) => {
+                  if (e.key === "ArrowUp") {
+                    e.preventDefault();
+                    onMove(index, -1);
+                  } else if (e.key === "ArrowDown") {
+                    e.preventDefault();
+                    onMove(index, 1);
+                  }
+                }}
+              >
+                <GripVertical size={12} />
+              </button>
+            )}
+            <div className="manual-icon-badge">
+              {renderServiceIcon(svc.iconKey, 14)}
+            </div>
+            <div className="manual-titles">
+              <div className="manual-name-row">
+                <h3>{svc.name}</h3>
+                {svc.apiProvider && svc.hasApiKey && (
+                  <span
+                    className="manual-live-tag"
+                    title={`Live balance sync enabled (${svc.apiProvider})`}
+                  >
+                    API
+                  </span>
+                )}
+                {svc.alertBelowPct !== null && (
+                  <span
+                    className="manual-alert-tag"
+                    title={`Notifies when remaining balance drops to ${svc.alertBelowPct}% or lower`}
+                  >
+                    <Bell size={9} />
+                    {svc.alertBelowPct}%
+                  </span>
+                )}
+              </div>
+              {!compactView && (
+                <p className="manual-subtitle">
+                  {svc.subtitle || "Manual tracker"}
+                  {svc.nextResetAt ? (
+                    <>
+                      {" · ↺ "}
+                      <CountdownText isoTime={svc.nextResetAt} compact />
+                    </>
+                  ) : svc.resetLabel ? (
+                    <> · {svc.resetLabel}</>
+                  ) : null}
+                  {" · "}
+                  <RelativeTimeText isoTime={svc.updatedAt} />
+                </p>
+              )}
+            </div>
+          </div>
+
+          <div className="manual-action-inline">
+            {svc.apiProvider && svc.hasApiKey && (
+              <button
+                type="button"
+                className="icon-ghost-btn"
+                onClick={() => onSync(svc.id)}
+                disabled={syncing}
+                title={`Sync live balance from ${svc.apiProvider}`}
+                aria-label={`Sync ${svc.name} balance`}
+              >
+                <RefreshCw size={12} className={syncing ? "spin" : ""} />
+              </button>
+            )}
+            <button
+              type="button"
+              className="icon-ghost-btn"
+              onClick={() => onReset(svc)}
+              title={
+                svc.displayMode === "remaining"
+                  ? "Refill to 100%"
+                  : "Reset usage to 0"
+              }
+              aria-label={`Reset ${svc.name}`}
+            >
+              <RotateCcw size={12} />
+            </button>
+            <button
+              type="button"
+              className="icon-ghost-btn"
+              onClick={() => onEdit(svc)}
+              title="Edit service"
+              aria-label={`Edit ${svc.name}`}
+            >
+              <Edit3 size={12} />
+            </button>
+            <button
+              type="button"
+              className="icon-ghost-btn is-danger"
+              onClick={() => onDelete(svc, index)}
+              title="Delete service (Undo available)"
+              aria-label={`Delete ${svc.name}`}
+            >
+              <Trash2 size={12} />
+            </button>
+          </div>
+        </div>
+
+        <ArsenalSlidebar
+          itemId={svc.id}
+          value={activeValue}
+          max={svc.maxValue}
+          unit={svc.unit}
+          displayMode={svc.displayMode}
+          accentColor={svc.accentColor}
+          alertThresholdPct={svc.alertBelowPct}
+          compact={compactView}
+          pulseKey={pulseKey}
+          onChangeById={onSlideChange}
+          onCommitById={onSlideCommit}
+        />
+
+        {svc.lastSyncError && (
+          <p className="manual-sync-error" role="alert">
+            <AlertTriangle size={11} />
+            <span>{svc.lastSyncError}</span>
+          </p>
+        )}
+
+        {!compactView && svc.notes && (
+          <p className="manual-note">{svc.notes}</p>
+        )}
+      </article>
+    );
+  },
+);
 
 export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
   services,
@@ -173,16 +414,40 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
   onUpdateValue,
   onReorder,
   onDelete,
+  onSetApiKey,
+  onSyncService,
 }) => {
   const [draftValues, setDraftValues] = useState<Record<string, number>>({});
   const [pulseKeys, setPulseKeys] = useState<Record<string, number>>({});
   const [compactView, setCompactView] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [form, setForm] = useState<ManualServiceInput>(DEFAULT_FORM);
+  const initialFormSnapshotRef = useRef<string>("");
+  const [confirmDiscard, setConfirmDiscard] = useState(false);
+  const [apiKeyDraft, setApiKeyDraft] = useState("");
+  const [savingApiKey, setSavingApiKey] = useState(false);
+  const [syncingId, setSyncingId] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [draggingId, setDraggingId] = useState<string | null>(null);
   const [dragOverId, setDragOverId] = useState<string | null>(null);
   const [armedDragId, setArmedDragId] = useState<string | null>(null);
+
+  const isFormDirty = useMemo(() => {
+    if (!drawerOpen) return false;
+    return (
+      JSON.stringify(form) !== initialFormSnapshotRef.current ||
+      apiKeyDraft.trim().length > 0
+    );
+  }, [drawerOpen, form, apiKeyDraft]);
+
+  const requestCloseDrawer = useCallback(() => {
+    if (isFormDirty && !confirmDiscard) {
+      setConfirmDiscard(true);
+      return;
+    }
+    setConfirmDiscard(false);
+    setDrawerOpen(false);
+  }, [isFormDirty, confirmDiscard]);
 
   useEffect(() => {
     if (!armedDragId) return;
@@ -195,43 +460,55 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
     };
   }, [armedDragId]);
 
-  // Escape closes the drawer without hiding the flyout window
+  // Smart Escape inside Drawer: blur focused input/select first before closing drawer
   useEffect(() => {
     if (!drawerOpen) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        setDrawerOpen(false);
+      if (e.key !== "Escape") return;
+      e.preventDefault();
+      e.stopPropagation();
+      const activeEl = document.activeElement as HTMLElement | null;
+      const tag = activeEl?.tagName;
+      if (tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA") {
+        activeEl?.blur();
+        return;
       }
+      requestCloseDrawer();
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-  }, [drawerOpen]);
+  }, [drawerOpen, requestCloseDrawer]);
 
-  const openCreate = (preset?: ServicePreset) => {
-    if (preset) {
-      setForm({
-        id: null,
-        name: preset.name,
-        subtitle: preset.subtitle,
-        iconKey: preset.iconKey,
-        accentColor: preset.accentColor,
-        unit: preset.unit,
-        displayMode: preset.displayMode,
-        currentValue: preset.currentValue,
-        maxValue: preset.maxValue,
-        resetLabel: preset.resetLabel,
-        notes: "",
-        alertBelowPct: 20,
-      });
-    } else {
-      setForm({ ...DEFAULT_FORM });
-    }
+  const openCreate = useCallback((preset?: ServicePreset) => {
+    const nextForm: ManualServiceInput = preset
+      ? {
+          id: null,
+          name: preset.name,
+          subtitle: preset.subtitle,
+          iconKey: preset.iconKey,
+          accentColor: preset.accentColor,
+          unit: preset.unit,
+          displayMode: preset.displayMode,
+          currentValue: preset.currentValue,
+          maxValue: preset.maxValue,
+          resetLabel: preset.resetLabel,
+          resetCadence: preset.resetCadence ?? null,
+          nextResetAt: null,
+          autoResetEnabled: false,
+          apiProvider: preset.apiProvider ?? null,
+          notes: "",
+          alertBelowPct: 20,
+        }
+      : { ...DEFAULT_FORM };
+    initialFormSnapshotRef.current = JSON.stringify(nextForm);
+    setForm(nextForm);
+    setApiKeyDraft("");
+    setConfirmDiscard(false);
     setDrawerOpen(true);
-  };
+  }, []);
 
-  const openEdit = (svc: ManualService) => {
-    setForm({
+  const openEdit = useCallback((svc: ManualService) => {
+    const nextForm: ManualServiceInput = {
       id: svc.id,
       name: svc.name,
       subtitle: svc.subtitle,
@@ -242,11 +519,24 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
       currentValue: svc.currentValue,
       maxValue: svc.maxValue,
       resetLabel: svc.resetLabel,
+      resetCadence: svc.resetCadence ?? null,
+      nextResetAt: svc.nextResetAt ?? null,
+      autoResetEnabled: Boolean(svc.autoResetEnabled),
+      apiProvider: svc.apiProvider ?? null,
       notes: svc.notes,
       alertBelowPct: svc.alertBelowPct,
-    });
+    };
+    initialFormSnapshotRef.current = JSON.stringify(nextForm);
+    setForm(nextForm);
+    setApiKeyDraft("");
+    setConfirmDiscard(false);
     setDrawerOpen(true);
-  };
+  }, []);
+
+  const editingService = useMemo(
+    () => (form.id ? services.find((s) => s.id === form.id) ?? null : null),
+    [form.id, services],
+  );
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -262,9 +552,47 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
         ),
         resetLabel: form.resetLabel?.trim() ? form.resetLabel.trim() : null,
       });
+      if (form.id && form.apiProvider && apiKeyDraft.trim()) {
+        await onSetApiKey(form.id, apiKeyDraft.trim());
+      }
+      setConfirmDiscard(false);
       setDrawerOpen(false);
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleSaveApiKeyOnly = async () => {
+    if (!form.id) return;
+    setSavingApiKey(true);
+    try {
+      // Persist newly selected apiProvider first so immediate post-store sync succeeds
+      if (form.apiProvider !== (editingService?.apiProvider ?? null)) {
+        await onUpsert({
+          ...form,
+          maxValue: Math.max(1, form.maxValue),
+          currentValue: Math.max(
+            0,
+            Math.min(Math.max(1, form.maxValue), form.currentValue),
+          ),
+          resetLabel: form.resetLabel?.trim() ? form.resetLabel.trim() : null,
+        });
+      }
+      await onSetApiKey(form.id, apiKeyDraft.trim());
+      setApiKeyDraft("");
+    } finally {
+      setSavingApiKey(false);
+    }
+  };
+
+  const handleClearApiKey = async () => {
+    if (!form.id) return;
+    setSavingApiKey(true);
+    try {
+      await onSetApiKey(form.id, "");
+      setApiKeyDraft("");
+    } finally {
+      setSavingApiKey(false);
     }
   };
 
@@ -280,53 +608,127 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
       currentValue: preset.currentValue,
       maxValue: preset.maxValue,
       resetLabel: preset.resetLabel,
+      resetCadence: preset.resetCadence ?? null,
+      nextResetAt: null,
+      autoResetEnabled: false,
+      apiProvider: preset.apiProvider ?? null,
       notes: "",
       alertBelowPct: 20,
     });
   };
 
-  const handleSlideChange = (id: string, val: number) => {
+  const handleSlideChange = useCallback((id: string, val: number) => {
     setDraftValues((prev) => ({ ...prev, [id]: val }));
-  };
+  }, []);
 
-  const handleSlideCommit = async (id: string, val: number) => {
-    setDraftValues((prev) => ({ ...prev, [id]: val }));
-    await onUpdateValue(id, val);
-    setDraftValues((prev) => {
-      if (prev[id] !== val) return prev;
-      const next = { ...prev };
-      delete next[id];
-      return next;
-    });
-  };
+  const handleSlideCommit = useCallback(
+    async (id: string, val: number) => {
+      setDraftValues((prev) => ({ ...prev, [id]: val }));
+      await onUpdateValue(id, val);
+      setDraftValues((prev) => {
+        if (prev[id] !== val) return prev;
+        const next = { ...prev };
+        delete next[id];
+        return next;
+      });
+    },
+    [onUpdateValue],
+  );
 
-  const handleResetService = async (svc: ManualService) => {
-    const target = svc.displayMode === "remaining" ? svc.maxValue : 0;
-    setPulseKeys((prev) => ({ ...prev, [svc.id]: (prev[svc.id] ?? 0) + 1 }));
-    await handleSlideCommit(svc.id, target);
-  };
+  const handleResetService = useCallback(
+    async (svc: ManualService) => {
+      const target = svc.displayMode === "remaining" ? svc.maxValue : 0;
+      setPulseKeys((prev) => ({ ...prev, [svc.id]: (prev[svc.id] ?? 0) + 1 }));
+      await handleSlideCommit(svc.id, target);
+    },
+    [handleSlideCommit],
+  );
 
-  const handleMove = async (index: number, dir: -1 | 1) => {
-    const nextIdx = index + dir;
-    if (nextIdx < 0 || nextIdx >= services.length) return;
-    const ids = services.map((s) => s.id);
-    const [moved] = ids.splice(index, 1);
-    ids.splice(nextIdx, 0, moved);
-    await onReorder(ids);
-  };
+  const handleSync = useCallback(
+    async (id: string) => {
+      setSyncingId(id);
+      try {
+        await onSyncService(id);
+      } finally {
+        setSyncingId((cur) => (cur === id ? null : cur));
+      }
+    },
+    [onSyncService],
+  );
 
-  const handleDropReorder = async (sourceId: string, targetId: string) => {
+  const handleMove = useCallback(
+    async (index: number, dir: -1 | 1) => {
+      const nextIdx = index + dir;
+      if (nextIdx < 0 || nextIdx >= services.length) return;
+      const ids = services.map((s) => s.id);
+      const [moved] = ids.splice(index, 1);
+      ids.splice(nextIdx, 0, moved);
+      await onReorder(ids);
+    },
+    [services, onReorder],
+  );
+
+  const handleDropReorder = useCallback(
+    async (sourceId: string, targetId: string) => {
+      setDraggingId(null);
+      setDragOverId(null);
+      if (sourceId === targetId) return;
+      const ids = services.map((s) => s.id);
+      const fromIdx = ids.indexOf(sourceId);
+      const toIdx = ids.indexOf(targetId);
+      if (fromIdx < 0 || toIdx < 0) return;
+      const [moved] = ids.splice(fromIdx, 1);
+      ids.splice(toIdx, 0, moved);
+      await onReorder(ids);
+    },
+    [services, onReorder],
+  );
+
+  const handleDragStartCard = useCallback(
+    (e: React.DragEvent, id: string) => {
+      if (armedDragId !== id) {
+        e.preventDefault();
+        return;
+      }
+      setDraggingId(id);
+      e.dataTransfer.effectAllowed = "move";
+      e.dataTransfer.setData("text/plain", id);
+    },
+    [armedDragId],
+  );
+
+  const handleDragOverCard = useCallback(
+    (e: React.DragEvent, id: string) => {
+      if (!draggingId || draggingId === id) return;
+      e.preventDefault();
+      e.dataTransfer.dropEffect = "move";
+      setDragOverId((prev) => (prev === id ? prev : id));
+    },
+    [draggingId],
+  );
+
+  // Fix drag-over flicker: ignore dragleave when pointer moves into a child element
+  const handleDragLeaveCard = useCallback((e: React.DragEvent, id: string) => {
+    const related = e.relatedTarget as Node | null;
+    if (related && e.currentTarget.contains(related)) return;
+    setDragOverId((prev) => (prev === id ? null : prev));
+  }, []);
+
+  const handleDropCard = useCallback(
+    (e: React.DragEvent, id: string) => {
+      e.preventDefault();
+      const src = draggingId || e.dataTransfer.getData("text/plain");
+      if (src) handleDropReorder(src, id);
+      setArmedDragId(null);
+    },
+    [draggingId, handleDropReorder],
+  );
+
+  const handleDragEndCard = useCallback(() => {
     setDraggingId(null);
     setDragOverId(null);
-    if (sourceId === targetId) return;
-    const ids = services.map((s) => s.id);
-    const fromIdx = ids.indexOf(sourceId);
-    const toIdx = ids.indexOf(targetId);
-    if (fromIdx < 0 || toIdx < 0) return;
-    const [moved] = ids.splice(fromIdx, 1);
-    ids.splice(toIdx, 0, moved);
-    await onReorder(ids);
-  };
+    setArmedDragId(null);
+  }, []);
 
   const poolSummary = useMemo(() => {
     if (services.length === 0) return null;
@@ -338,8 +740,9 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
         draftValues[s.id] !== undefined ? draftValues[s.id] : s.currentValue;
       const ratio = Math.max(0, Math.min(1, val / Math.max(1, s.maxValue)));
       const remRatio = s.displayMode === "remaining" ? ratio : 1 - ratio;
-      const threshold = (s.alertBelowPct ?? 20) / 100;
-      if (remRatio <= threshold) lowCount += 1;
+      if (s.alertBelowPct !== null && s.alertBelowPct > 0) {
+        if (remRatio * 100 <= s.alertBelowPct) lowCount += 1;
+      }
       if (s.unit === "usd") {
         usdCount += 1;
         usdRemaining +=
@@ -391,11 +794,12 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
         <div className="manual-empty-panel">
           <div className="manual-empty-head">
             <Sparkles size={16} />
-            <h3>Add your AI tools & credit pools</h3>
+            <h3>Add your AI tools &amp; credit pools</h3>
           </div>
           <p className="manual-empty-copy">
             Quick-add a preset below or create a custom tracker. Scrub usage
-            anytime with the interactive plasma slidebar.
+            anytime with the interactive plasma slidebar, schedule auto-refills,
+            or link OpenRouter &amp; DeepSeek API keys.
           </p>
           <div className="preset-grid">
             {PRESETS.map((preset) => (
@@ -443,157 +847,43 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
         </div>
       )}
 
-      {services.map((svc, idx) => {
-        const activeValue =
-          draftValues[svc.id] !== undefined
-            ? draftValues[svc.id]
-            : svc.currentValue;
-        const isDraggingCard = draggingId === svc.id;
-        const isDropTarget =
-          dragOverId === svc.id && draggingId !== null && draggingId !== svc.id;
-        return (
-          <article
-            key={svc.id}
-            className={`manual-card ${compactView ? "is-compact-card" : ""} ${isDraggingCard ? "is-card-dragging" : ""} ${isDropTarget ? "is-drop-target" : ""}`}
-            style={{ "--card-accent": svc.accentColor } as React.CSSProperties}
-            draggable={services.length > 1 && armedDragId === svc.id}
-            onDragStart={(e) => {
-              if (armedDragId !== svc.id) {
-                e.preventDefault();
-                return;
-              }
-              setDraggingId(svc.id);
-              e.dataTransfer.effectAllowed = "move";
-              e.dataTransfer.setData("text/plain", svc.id);
-            }}
-            onDragOver={(e) => {
-              if (!draggingId || draggingId === svc.id) return;
-              e.preventDefault();
-              e.dataTransfer.dropEffect = "move";
-              if (dragOverId !== svc.id) setDragOverId(svc.id);
-            }}
-            onDragLeave={() => {
-              if (dragOverId === svc.id) setDragOverId(null);
-            }}
-            onDrop={(e) => {
-              e.preventDefault();
-              const src = draggingId || e.dataTransfer.getData("text/plain");
-              if (src) handleDropReorder(src, svc.id);
-              setArmedDragId(null);
-            }}
-            onDragEnd={() => {
-              setDraggingId(null);
-              setDragOverId(null);
-              setArmedDragId(null);
-            }}
-          >
-            <div className="manual-card-head">
-              <div className="manual-card-identity">
-                {services.length > 1 && (
-                  <button
-                    type="button"
-                    className="drag-grip-btn"
-                    title="Drag card to reorder (or press ↑ / ↓)"
-                    aria-label={`Reorder ${svc.name}`}
-                    onMouseEnter={() => setArmedDragId(svc.id)}
-                    onMouseLeave={() => {
-                      if (!draggingId) setArmedDragId(null);
-                    }}
-                    onPointerDown={() => setArmedDragId(svc.id)}
-                    onKeyDown={(e) => {
-                      if (e.key === "ArrowUp") {
-                        e.preventDefault();
-                        handleMove(idx, -1);
-                      } else if (e.key === "ArrowDown") {
-                        e.preventDefault();
-                        handleMove(idx, 1);
-                      }
-                    }}
-                  >
-                    <GripVertical size={12} />
-                  </button>
-                )}
-                <div className="manual-icon-badge">
-                  {renderServiceIcon(svc.iconKey, 14)}
-                </div>
-                <div className="manual-titles">
-                  <div className="manual-name-row">
-                    <h3>{svc.name}</h3>
-                    {svc.resetLabel && (
-                      <span className="manual-reset-tag">{svc.resetLabel}</span>
-                    )}
-                    {svc.alertBelowPct !== null && (
-                      <span
-                        className="manual-alert-tag"
-                        title={`Notifies when remaining balance drops to ${svc.alertBelowPct}% or lower`}
-                      >
-                        <Bell size={9} />
-                        {svc.alertBelowPct}%
-                      </span>
-                    )}
-                  </div>
-                  {!compactView && (
-                    <p className="manual-subtitle">
-                      {svc.subtitle || "Manual tracker"} · updated{" "}
-                      <RelativeTimeText isoTime={svc.updatedAt} />
-                    </p>
-                  )}
-                </div>
-              </div>
-
-              <div className="manual-action-capsule">
-                <button
-                  type="button"
-                  className="icon-ghost-btn"
-                  onClick={() => handleResetService(svc)}
-                  title={
-                    svc.displayMode === "remaining"
-                      ? "Refill to 100%"
-                      : "Reset usage to 0"
-                  }
-                >
-                  <RotateCcw size={12} />
-                </button>
-                <button
-                  type="button"
-                  className="icon-ghost-btn"
-                  onClick={() => openEdit(svc)}
-                  title="Edit service"
-                >
-                  <Edit3 size={12} />
-                </button>
-                <button
-                  type="button"
-                  className="icon-ghost-btn is-danger"
-                  onClick={() => onDelete(svc.id)}
-                  title="Delete service"
-                >
-                  <Trash2 size={12} />
-                </button>
-              </div>
-            </div>
-
-            <ArsenalSlidebar
-              value={activeValue}
-              max={svc.maxValue}
-              unit={svc.unit}
-              displayMode={svc.displayMode}
-              accentColor={svc.accentColor}
-              compact={compactView}
-              pulseKey={pulseKeys[svc.id] ?? 0}
-              onChange={(next) => handleSlideChange(svc.id, next)}
-              onCommit={(finalVal) => handleSlideCommit(svc.id, finalVal)}
-            />
-
-            {!compactView && svc.notes && (
-              <p className="manual-note">{svc.notes}</p>
-            )}
-          </article>
-        );
-      })}
+      {services.map((svc, idx) => (
+        <ManualServiceCard
+          key={svc.id}
+          svc={svc}
+          index={idx}
+          canReorder={services.length > 1}
+          activeValue={
+            draftValues[svc.id] !== undefined
+              ? draftValues[svc.id]
+              : svc.currentValue
+          }
+          compactView={compactView}
+          pulseKey={pulseKeys[svc.id] ?? 0}
+          syncing={syncingId === svc.id}
+          isDragging={draggingId === svc.id}
+          isDropTarget={
+            dragOverId === svc.id && draggingId !== null && draggingId !== svc.id
+          }
+          isArmedDrag={armedDragId === svc.id}
+          onArmDrag={setArmedDragId}
+          onDragStartCard={handleDragStartCard}
+          onDragOverCard={handleDragOverCard}
+          onDragLeaveCard={handleDragLeaveCard}
+          onDropCard={handleDropCard}
+          onDragEndCard={handleDragEndCard}
+          onMove={handleMove}
+          onReset={handleResetService}
+          onEdit={openEdit}
+          onDelete={onDelete}
+          onSync={handleSync}
+          onSlideChange={handleSlideChange}
+          onSlideCommit={handleSlideCommit}
+        />
+      ))}
 
       {drawerOpen && (
-        <div className="drawer-backdrop" onClick={() => setDrawerOpen(false)}>
+        <div className="drawer-backdrop" onClick={requestCloseDrawer}>
           <form
             className="drawer-sheet"
             onClick={(e) => e.stopPropagation()}
@@ -604,11 +894,37 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
               <button
                 type="button"
                 className="icon-ghost-btn"
-                onClick={() => setDrawerOpen(false)}
+                onClick={requestCloseDrawer}
+                aria-label="Close drawer"
               >
                 <X size={15} />
               </button>
             </div>
+
+            {confirmDiscard && (
+              <div className="drawer-discard-bar" role="alert">
+                <span>Discard unsaved changes?</span>
+                <div className="drawer-discard-actions">
+                  <button
+                    type="button"
+                    className="ghost-btn is-xs"
+                    onClick={() => setConfirmDiscard(false)}
+                  >
+                    Keep editing
+                  </button>
+                  <button
+                    type="button"
+                    className="danger-btn is-xs"
+                    onClick={() => {
+                      setConfirmDiscard(false);
+                      setDrawerOpen(false);
+                    }}
+                  >
+                    Discard
+                  </button>
+                </div>
+              </div>
+            )}
 
             {!form.id && (
               <div className="drawer-presets">
@@ -718,7 +1034,7 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
               </label>
 
               <label className="field">
-                <span>Reset Cycle</span>
+                <span>Reset Label</span>
                 <input
                   type="text"
                   placeholder="e.g. Monthly, 5h window"
@@ -738,9 +1054,130 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
                 unit={form.unit}
                 displayMode={form.displayMode}
                 accentColor={form.accentColor}
+                alertThresholdPct={form.alertBelowPct}
                 compact
                 onChange={(v) => setForm({ ...form, currentValue: v })}
               />
+            </div>
+
+            {/* Structured Auto-Reset Schedule */}
+            <div className="drawer-subpanel">
+              <div className="drawer-subpanel-head">
+                <CalendarClock size={12} />
+                <span>Reset Schedule &amp; Horizon</span>
+              </div>
+              <div className="form-grid">
+                <label className="field">
+                  <span>Cadence</span>
+                  <select
+                    value={form.resetCadence ?? ""}
+                    onChange={(e) =>
+                      setForm({
+                        ...form,
+                        resetCadence: (e.target.value || null) as ResetCadence | null,
+                      })
+                    }
+                  >
+                    <option value="">None (Manual)</option>
+                    <option value="daily">Daily</option>
+                    <option value="weekly">Weekly</option>
+                    <option value="monthly">Monthly</option>
+                  </select>
+                </label>
+
+                <label className="field">
+                  <span>Next Reset Date/Time</span>
+                  <input
+                    type="datetime-local"
+                    value={isoToLocalDatetimeInput(form.nextResetAt)}
+                    onChange={(e) =>
+                      setForm({
+                        ...form,
+                        nextResetAt: localDatetimeInputToIso(e.target.value),
+                      })
+                    }
+                  />
+                </label>
+              </div>
+              {form.nextResetAt && (
+                <label className="inline-check-row">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(form.autoResetEnabled)}
+                    onChange={(e) =>
+                      setForm({ ...form, autoResetEnabled: e.target.checked })
+                    }
+                  />
+                  <span>Auto-refill balance when reset passes</span>
+                </label>
+              )}
+            </div>
+
+            {/* Optional Live API Balance Sync */}
+            <div className="drawer-subpanel">
+              <div className="drawer-subpanel-head">
+                <KeyRound size={12} />
+                <span>Live API Balance Sync (OS Keychain)</span>
+              </div>
+              <label className="field">
+                <span>Provider API</span>
+                <select
+                  value={form.apiProvider ?? ""}
+                  onChange={(e) =>
+                    setForm({
+                      ...form,
+                      apiProvider: (e.target.value || null) as ManualApiProvider | null,
+                    })
+                  }
+                >
+                  <option value="">Manual Only</option>
+                  <option value="openrouter">OpenRouter Credits API (USD)</option>
+                  <option value="deepseek">DeepSeek Balance API (USD)</option>
+                </select>
+              </label>
+
+              {form.apiProvider && form.id && (
+                <div className="api-key-box">
+                  <div className="path-input-row">
+                    <input
+                      type="password"
+                      className="settings-input"
+                      placeholder={
+                        editingService?.hasApiKey
+                          ? "API key stored in OS Keychain (enter to replace)"
+                          : `Paste read-only ${form.apiProvider} API key...`
+                      }
+                      value={apiKeyDraft}
+                      onChange={(e) => setApiKeyDraft(e.target.value)}
+                    />
+                    <button
+                      type="button"
+                      className="mini-save-btn"
+                      disabled={savingApiKey || !apiKeyDraft.trim()}
+                      onClick={handleSaveApiKeyOnly}
+                    >
+                      {savingApiKey ? "..." : "Store"}
+                    </button>
+                    {editingService?.hasApiKey && (
+                      <button
+                        type="button"
+                        className="mini-save-btn is-danger-text"
+                        disabled={savingApiKey}
+                        onClick={handleClearApiKey}
+                        title="Remove API key from OS Keychain"
+                      >
+                        Clear
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+              {form.apiProvider && !form.id && (
+                <span className="drawer-hint">
+                  Save this service first, then open Edit to store your API key
+                  securely in OS Keychain / DPAPI.
+                </span>
+              )}
             </div>
 
             <div className="picker-row">
@@ -814,7 +1251,7 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
               <button
                 type="button"
                 className="ghost-btn"
-                onClick={() => setDrawerOpen(false)}
+                onClick={requestCloseDrawer}
               >
                 Cancel
               </button>

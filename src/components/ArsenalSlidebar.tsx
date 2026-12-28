@@ -17,10 +17,17 @@ interface ArsenalSlidebarProps {
   compact?: boolean;
   hideSteppers?: boolean;
   disableHealthColors?: boolean;
+  disabled?: boolean;
+  /** Optional low-balance alert threshold % (e.g. 20); null disables health pulsing */
+  alertThresholdPct?: number | null;
   /** Increment to trigger a brief visual shimmer pulse (e.g. after Refill/Reset) */
   pulseKey?: number;
-  onChange: (nextValue: number) => void;
+  /** Optional item ID to pair with stable onChangeById/onCommitById callbacks */
+  itemId?: string;
+  onChange?: (nextValue: number) => void;
   onCommit?: (finalValue: number) => void;
+  onChangeById?: (id: string, nextValue: number) => void;
+  onCommitById?: (id: string, finalValue: number) => void;
 }
 
 const SEGMENTS = 24;
@@ -39,22 +46,42 @@ export const ArsenalSlidebar: React.FC<ArsenalSlidebarProps> = React.memo(
     compact = false,
     hideSteppers = false,
     disableHealthColors = false,
+    disabled = false,
+    alertThresholdPct = 20,
     pulseKey = 0,
+    itemId,
     onChange,
     onCommit,
+    onChangeById,
+    onCommitById,
   }) => {
     const safeMax = Math.max(1, max);
-    const safeMin = Math.max(0, Math.min(min, safeMax));
+    const safeMin = Math.max(0, Math.min(min, safeMax - 0.0001));
+    const span = Math.max(0.0001, safeMax - safeMin);
     const clamped = Math.max(safeMin, Math.min(safeMax, value));
-    const ratio = clamped / safeMax;
+    // Track ratio maps [safeMin, safeMax] -> [0, 1] cleanly so min > 0 has no dead zone
+    const trackRatio = Math.max(0, Math.min(1, (clamped - safeMin) / span));
+    // Capacity ratio maps [0, safeMax] -> [0, 1] for balance percentage & health state
+    const capacityRatio = Math.max(0, Math.min(1, clamped / safeMax));
 
     // Health ratio: in "remaining" mode high = healthy; in "used" mode high = warning
-    const healthRatio = displayMode === "remaining" ? ratio : 1 - ratio;
-    const isLowHealth = !disableHealthColors && healthRatio < 0.2;
+    const healthRatio =
+      displayMode === "remaining" ? capacityRatio : 1 - capacityRatio;
+    const healthPct = healthRatio * 100;
+    const hasAlertThreshold =
+      !disableHealthColors &&
+      alertThresholdPct !== null &&
+      alertThresholdPct !== undefined &&
+      alertThresholdPct > 0;
+    const critPct = hasAlertThreshold ? alertThresholdPct! : 0;
+    const warnPct = hasAlertThreshold ? Math.min(95, critPct + 12) : 0;
+
+    const isLowHealth = hasAlertThreshold && healthPct <= critPct;
     const isWarnHealth =
-      !disableHealthColors && healthRatio >= 0.2 && healthRatio < 0.35;
-    const baseAccent = accentColor ?? getHealthColor(healthRatio);
-    const activeColor = isLowHealth ? "#ef4444" : baseAccent;
+      hasAlertThreshold && healthPct > critPct && healthPct <= warnPct;
+    const baseAccent =
+      accentColor ?? getHealthColor(healthRatio, warnPct || 50, critPct || 20);
+    const activeColor = isLowHealth ? "var(--red)" : baseAccent;
 
     const trackRef = useRef<HTMLDivElement>(null);
     const [dragging, setDragging] = useState(false);
@@ -65,10 +92,34 @@ export const ArsenalSlidebar: React.FC<ArsenalSlidebarProps> = React.memo(
 
     const latestValRef = useRef(clamped);
     latestValRef.current = clamped;
-    const onChangeRef = useRef(onChange);
-    onChangeRef.current = onChange;
-    const onCommitRef = useRef(onCommit);
-    onCommitRef.current = onCommit;
+
+    const emitChange = useCallback(
+      (next: number) => {
+        if (itemId && onChangeById) {
+          onChangeById(itemId, next);
+        } else {
+          onChange?.(next);
+        }
+      },
+      [itemId, onChange, onChangeById],
+    );
+
+    const emitCommit = useCallback(
+      (finalVal: number) => {
+        if (itemId && onCommitById) {
+          onCommitById(itemId, finalVal);
+        } else {
+          onCommit?.(finalVal);
+        }
+      },
+      [itemId, onCommit, onCommitById],
+    );
+
+    const emitChangeRef = useRef(emitChange);
+    emitChangeRef.current = emitChange;
+    const emitCommitRef = useRef(emitCommit);
+    emitCommitRef.current = emitCommit;
+
     const commitTimerRef = useRef<number | null>(null);
     const pendingCommitRef = useRef<number | null>(null);
 
@@ -80,7 +131,7 @@ export const ArsenalSlidebar: React.FC<ArsenalSlidebarProps> = React.memo(
       if (pendingCommitRef.current !== null) {
         const val = pendingCommitRef.current;
         pendingCommitRef.current = null;
-        onCommitRef.current?.(val);
+        emitCommitRef.current(val);
       }
     }, []);
 
@@ -102,7 +153,7 @@ export const ArsenalSlidebar: React.FC<ArsenalSlidebarProps> = React.memo(
         const pending = pendingCommitRef.current;
         pendingCommitRef.current = null;
         if (pending !== null) {
-          onCommitRef.current?.(pending);
+          emitCommitRef.current(pending);
         }
       }, 180);
     }, []);
@@ -147,6 +198,7 @@ export const ArsenalSlidebar: React.FC<ArsenalSlidebarProps> = React.memo(
       if (!el) return;
 
       const onNativeWheel = (e: WheelEvent) => {
+        if (disabled) return;
         const isFocused = document.activeElement === el;
         if (!isFocused && !e.shiftKey && !e.altKey) {
           return;
@@ -154,17 +206,19 @@ export const ArsenalSlidebar: React.FC<ArsenalSlidebarProps> = React.memo(
         e.preventDefault();
         const dir = e.deltaY < 0 ? 1 : -1;
         const mult = e.shiftKey ? 5 : 1;
-        const next = roundToStep(latestValRef.current + dir * computedStep * mult);
+        const next = roundToStep(
+          latestValRef.current + dir * computedStep * mult,
+        );
         if (next !== latestValRef.current) {
           latestValRef.current = next;
-          onChangeRef.current(next);
+          emitChangeRef.current(next);
           scheduleDebouncedCommit(next);
         }
       };
 
       el.addEventListener("wheel", onNativeWheel, { passive: false });
       return () => el.removeEventListener("wheel", onNativeWheel);
-    }, [computedStep, roundToStep, scheduleDebouncedCommit]);
+    }, [computedStep, disabled, roundToStep, scheduleDebouncedCommit]);
 
     const valueFromClientX = useCallback(
       (clientX: number, shiftKey: boolean) => {
@@ -186,13 +240,13 @@ export const ArsenalSlidebar: React.FC<ArsenalSlidebarProps> = React.memo(
           }
         }
 
-        return roundToStep(targetRatio * safeMax);
+        return roundToStep(safeMin + targetRatio * span);
       },
-      [roundToStep, safeMax],
+      [roundToStep, safeMin, span],
     );
 
     const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-      if (e.button !== 0) return;
+      if (disabled || e.button !== 0) return;
       cancelPendingCommit();
       e.currentTarget.focus();
       e.currentTarget.setPointerCapture(e.pointerId);
@@ -200,7 +254,7 @@ export const ArsenalSlidebar: React.FC<ArsenalSlidebarProps> = React.memo(
       setDragStartVal(latestValRef.current);
       const next = valueFromClientX(e.clientX, e.shiftKey);
       latestValRef.current = next;
-      onChange(next);
+      emitChange(next);
     };
 
     const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -208,7 +262,7 @@ export const ArsenalSlidebar: React.FC<ArsenalSlidebarProps> = React.memo(
       const next = valueFromClientX(e.clientX, e.shiftKey);
       if (next !== latestValRef.current) {
         latestValRef.current = next;
-        onChange(next);
+        emitChange(next);
       }
     };
 
@@ -220,25 +274,28 @@ export const ArsenalSlidebar: React.FC<ArsenalSlidebarProps> = React.memo(
         // ignore
       }
       setDragging(false);
-      onCommit?.(latestValRef.current);
+      emitCommit(latestValRef.current);
     };
 
     const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+      if (disabled) return;
       let delta = 0;
       const big = e.shiftKey ? 5 : 1;
-      if (e.key === "ArrowRight" || e.key === "ArrowUp") delta = computedStep * big;
-      if (e.key === "ArrowLeft" || e.key === "ArrowDown") delta = -computedStep * big;
+      if (e.key === "ArrowRight" || e.key === "ArrowUp")
+        delta = computedStep * big;
+      if (e.key === "ArrowLeft" || e.key === "ArrowDown")
+        delta = -computedStep * big;
       if (e.key === "Home") {
         cancelPendingCommit();
-        onChange(safeMin);
-        onCommit?.(safeMin);
+        emitChange(safeMin);
+        emitCommit(safeMin);
         e.preventDefault();
         return;
       }
       if (e.key === "End") {
         cancelPendingCommit();
-        onChange(safeMax);
-        onCommit?.(safeMax);
+        emitChange(safeMax);
+        emitCommit(safeMax);
         e.preventDefault();
         return;
       }
@@ -246,17 +303,17 @@ export const ArsenalSlidebar: React.FC<ArsenalSlidebarProps> = React.memo(
         e.preventDefault();
         const next = roundToStep(latestValRef.current + delta);
         latestValRef.current = next;
-        onChange(next);
+        emitChange(next);
         scheduleDebouncedCommit(next);
       }
     };
 
     const nudge = (pctDelta: number) => {
       cancelPendingCommit();
-      const next = roundToStep(latestValRef.current + safeMax * pctDelta);
+      const next = roundToStep(latestValRef.current + span * pctDelta);
       latestValRef.current = next;
-      onChange(next);
-      onCommit?.(next);
+      emitChange(next);
+      emitCommit(next);
     };
 
     useEffect(() => {
@@ -272,23 +329,23 @@ export const ArsenalSlidebar: React.FC<ArsenalSlidebarProps> = React.memo(
       const parsed = parseFloat(draftNumber);
       if (!Number.isNaN(parsed)) {
         const next = Math.max(safeMin, Math.min(safeMax, parsed));
-        onChange(next);
-        onCommit?.(next);
+        emitChange(next);
+        emitCommit(next);
       }
       setEditingNumber(false);
     };
 
-    const activeCells = Math.round(ratio * SEGMENTS);
+    const activeCells = Math.round(trackRatio * SEGMENTS);
     const dragDelta = clamped - dragStartVal;
-    const pctDisplay = Math.round(ratio * 100);
+    const pctDisplay = Math.round(capacityRatio * 100);
 
     // Clamp floating pill anchor near 0% and 100% so it never clips outside the card
     const pillTranslateX =
-      ratio < 0.16 ? "-12%" : ratio > 0.84 ? "-88%" : "-50%";
+      trackRatio < 0.16 ? "-12%" : trackRatio > 0.84 ? "-88%" : "-50%";
 
     return (
       <div
-        className={`arsenal-slidebar ${compact ? "is-compact" : ""} ${dragging ? "is-dragging" : ""} ${isLowHealth ? "is-critical" : isWarnHealth ? "is-warn" : ""} ${shimmering ? "is-shimmering" : ""}`}
+        className={`arsenal-slidebar ${compact ? "is-compact" : ""} ${disabled ? "is-disabled" : ""} ${dragging ? "is-dragging" : ""} ${isLowHealth ? "is-critical" : isWarnHealth ? "is-warn" : ""} ${shimmering ? "is-shimmering" : ""}`}
         style={
           {
             "--sb-accent": activeColor,
@@ -299,7 +356,8 @@ export const ArsenalSlidebar: React.FC<ArsenalSlidebarProps> = React.memo(
         <div
           ref={trackRef}
           role="slider"
-          tabIndex={0}
+          tabIndex={disabled ? -1 : 0}
+          aria-disabled={disabled}
           aria-valuemin={safeMin}
           aria-valuemax={safeMax}
           aria-valuenow={clamped}
@@ -314,7 +372,7 @@ export const ArsenalSlidebar: React.FC<ArsenalSlidebarProps> = React.memo(
         >
           <div
             className="sb-energy-glow"
-            style={{ width: `${Math.max(2, ratio * 100)}%` }}
+            style={{ width: `${Math.max(2, trackRatio * 100)}%` }}
           />
 
           <div className="sb-cells">
@@ -338,13 +396,13 @@ export const ArsenalSlidebar: React.FC<ArsenalSlidebarProps> = React.memo(
             {MILESTONES.map((m) => (
               <span
                 key={m}
-                className={`sb-tick ${Math.abs(ratio - m) < 0.025 ? "is-snapped" : ""}`}
+                className={`sb-tick ${Math.abs(trackRatio - m) < 0.025 ? "is-snapped" : ""}`}
                 style={{ left: `${m * 100}%` }}
               />
             ))}
           </div>
 
-          <div className="sb-thumb" style={{ left: `${ratio * 100}%` }}>
+          <div className="sb-thumb" style={{ left: `${trackRatio * 100}%` }}>
             <span className="sb-thumb-core" />
             {dragging && (
               <div
@@ -367,11 +425,11 @@ export const ArsenalSlidebar: React.FC<ArsenalSlidebarProps> = React.memo(
         {/* Etched milestone scale revealed smoothly on hover/drag */}
         {!compact && (
           <div className="sb-scale-row" aria-hidden="true">
-            <span>0%</span>
+            <span>{safeMin > 0 ? `${Math.round(safeMin)}%` : "0%"}</span>
             <span>25%</span>
             <span>50%</span>
             <span>75%</span>
-            <span>100%</span>
+            <span>{safeMax !== 100 && unit === "percent" ? `${Math.round(safeMax)}%` : "100%"}</span>
           </div>
         )}
 
@@ -403,14 +461,17 @@ export const ArsenalSlidebar: React.FC<ArsenalSlidebarProps> = React.memo(
                   className="sb-inline-input"
                   value={draftNumber}
                   step={computedStep}
-                  min={0}
+                  min={safeMin}
                   max={safeMax}
                   autoFocus
                   onChange={(e) => setDraftNumber(e.target.value)}
                   onBlur={commitManualInput}
                   onKeyDown={(e) => {
                     if (e.key === "Enter") commitManualInput();
-                    if (e.key === "Escape") setEditingNumber(false);
+                    if (e.key === "Escape") {
+                      e.stopPropagation();
+                      setEditingNumber(false);
+                    }
                   }}
                 />
               ) : (

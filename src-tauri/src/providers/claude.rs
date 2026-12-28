@@ -126,10 +126,21 @@ struct CachedJsonlFile {
     turns_by_id: HashMap<String, ParsedTurn>,
 }
 
+#[derive(Debug, Clone, Default)]
+struct CachedDirListing {
+    modified: Option<SystemTime>,
+    files: Vec<(PathBuf, Option<SystemTime>, u64)>,
+}
+
 static JSONL_CACHE: OnceLock<StdMutex<HashMap<PathBuf, CachedJsonlFile>>> = OnceLock::new();
+static DIR_MTIME_CACHE: OnceLock<StdMutex<HashMap<PathBuf, CachedDirListing>>> = OnceLock::new();
 
 fn jsonl_cache() -> &'static StdMutex<HashMap<PathBuf, CachedJsonlFile>> {
     JSONL_CACHE.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+fn dir_mtime_cache() -> &'static StdMutex<HashMap<PathBuf, CachedDirListing>> {
+    DIR_MTIME_CACHE.get_or_init(|| StdMutex::new(HashMap::new()))
 }
 
 fn claude_home() -> Option<PathBuf> {
@@ -241,29 +252,68 @@ fn collect_recent_jsonl_files(
     dir: &Path,
     cutoff_sys: SystemTime,
     out: &mut Vec<(PathBuf, Option<SystemTime>, u64)>,
+    visited_dirs: &mut HashSet<PathBuf>,
+    dir_cache: &mut HashMap<PathBuf, CachedDirListing>,
 ) {
+    visited_dirs.insert(dir.to_path_buf());
+    let dir_mtime = fs::metadata(dir).and_then(|m| m.modified()).ok();
+
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
+
+    // Fast path for leaf project subdirectories whose mtime hasn't changed:
+    // re-stat only the previously known recent .jsonl files instead of scanning all entries.
+    let mut subdirs: Vec<PathBuf> = Vec::new();
+    let mut direct_files: Vec<(PathBuf, Option<SystemTime>, u64)> = Vec::new();
+    let cached_hit = dir_cache
+        .get(dir)
+        .filter(|entry| dir_mtime.is_some() && entry.modified == dir_mtime)
+        .cloned();
+
     for entry in entries.flatten() {
         let Ok(file_type) = entry.file_type() else {
             continue;
         };
         let path = entry.path();
         if file_type.is_dir() {
-            collect_recent_jsonl_files(&path, cutoff_sys, out);
-        } else if file_type.is_file()
+            subdirs.push(path);
+        } else if cached_hit.is_none()
+            && file_type.is_file()
             && path.extension().and_then(|e| e.to_str()) == Some("jsonl")
         {
-            // Only invoke stat() on actual .jsonl files (d_type avoids syscalls on everything else)
             let Ok(meta) = entry.metadata() else {
                 continue;
             };
             let modified = meta.modified().ok();
             if modified.map(|m| m >= cutoff_sys).unwrap_or(false) {
-                out.push((path, modified, meta.len()));
+                direct_files.push((path, modified, meta.len()));
             }
         }
+    }
+
+    if let Some(cached) = cached_hit {
+        for (path, _, _) in cached.files {
+            if let Ok(meta) = fs::metadata(&path) {
+                let modified = meta.modified().ok();
+                if modified.map(|m| m >= cutoff_sys).unwrap_or(false) {
+                    direct_files.push((path, modified, meta.len()));
+                }
+            }
+        }
+    }
+
+    dir_cache.insert(
+        dir.to_path_buf(),
+        CachedDirListing {
+            modified: dir_mtime,
+            files: direct_files.clone(),
+        },
+    );
+    out.extend(direct_files);
+
+    for sub in subdirs {
+        collect_recent_jsonl_files(&sub, cutoff_sys, out, visited_dirs, dir_cache);
     }
 }
 
@@ -439,7 +489,18 @@ fn scan_local_claude_activity() -> LocalActivityStats {
         .unwrap_or(SystemTime::UNIX_EPOCH);
 
     let mut files = Vec::new();
-    collect_recent_jsonl_files(&projects_dir, cutoff_sys, &mut files);
+    let mut visited_dirs = HashSet::new();
+    {
+        let mut dir_cache = dir_mtime_cache().lock().unwrap_or_else(|e| e.into_inner());
+        collect_recent_jsonl_files(
+            &projects_dir,
+            cutoff_sys,
+            &mut files,
+            &mut visited_dirs,
+            &mut dir_cache,
+        );
+        dir_cache.retain(|k, _| visited_dirs.contains(k));
+    }
 
     let active_paths: HashSet<PathBuf> = files.iter().map(|(p, _, _)| p.clone()).collect();
     let mut cache = jsonl_cache().lock().unwrap_or_else(|e| e.into_inner());
@@ -715,7 +776,7 @@ async fn fetch_claude(_settings: &AppSettings) -> ProviderSnapshot {
         source_label: Some(if has_live_rate_limits {
             "Statusline bridge + incremental logs".to_string()
         } else {
-            "Incremental `~/.claude/projects` logs".to_string()
+            "Incremental ~/.claude/projects logs".to_string()
         }),
         error: None,
         description,

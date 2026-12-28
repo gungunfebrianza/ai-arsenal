@@ -1,9 +1,10 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
-use chrono::{DateTime, Local, Utc};
+use chrono::{DateTime, Datelike, Local, Timelike, Utc};
 use notify::event::ModifyKind;
 use notify::{Event, EventKind, RecursiveMode, Watcher};
 use tauri::menu::{CheckMenuItem, MenuItem};
@@ -11,15 +12,18 @@ use tauri::{AppHandle, Emitter, Manager, Wry};
 use tauri_plugin_autostart::ManagerExt;
 use tauri_plugin_notification::NotificationExt;
 use tokio::sync::{mpsc, Mutex, Notify};
+use tokio::task::JoinSet;
 
 use crate::models::{
-    AppSettings, BurnRateStats, CliDiagnostic, DashboardPayload, ExpiringQuotaInfo, HistorySample,
-    ManualService, ProviderSnapshot, QuotaBucket, ResetReminderState,
+    AppSettings, BurnRateStats, CachedSnapshotFile, CliDiagnostic, DashboardPayload,
+    ExpiringQuotaInfo, HistorySample, ManualService, ProviderSnapshot, QuotaBucket,
+    ResetReminderState,
 };
-use crate::providers::{build_live_providers, collect_cli_diagnostics};
 use crate::providers::claude::{
     is_bridge_installed, telemetry_file_path, upgrade_bridge_plugin_if_outdated, TELEMETRY_FILENAME,
 };
+use crate::providers::manual_sync::{fetch_manual_api_balance, load_api_key};
+use crate::providers::{build_live_providers, collect_cli_diagnostics};
 use crate::sound::{play_notification_sound, SoundCue};
 use crate::storage::{compute_burn_rates, AppStorage};
 use crate::tray_icon::render_quota_tray_icon;
@@ -34,13 +38,15 @@ const RESET_CYCLE_TOLERANCE_SECS: i64 = 1_800;
 
 #[derive(Default)]
 struct TrayRenderCache {
-    icon_key: Option<(Option<u32>, bool, bool)>,
+    icon_key: Option<(Option<u32>, bool, bool, u32, u32)>,
+    title: Option<String>,
     tooltip: Option<String>,
     summary_text: Option<String>,
     reset_text: Option<String>,
     notifications_checked: Option<bool>,
     sound_checked: Option<bool>,
     reset_reminders_checked: Option<bool>,
+    snooze_checked: Option<bool>,
 }
 
 static TRAY_CACHE: OnceLock<StdMutex<TrayRenderCache>> = OnceLock::new();
@@ -56,6 +62,7 @@ pub struct TrayMenuHandles {
     pub notifications_item: Option<CheckMenuItem<Wry>>,
     pub sound_item: Option<CheckMenuItem<Wry>>,
     pub reset_reminders_item: Option<CheckMenuItem<Wry>>,
+    pub snooze_item: Option<CheckMenuItem<Wry>>,
 }
 
 pub struct SharedInner {
@@ -64,6 +71,7 @@ pub struct SharedInner {
     pub providers: Vec<ProviderSnapshot>,
     pub manual_services: Vec<ManualService>,
     pub history: Vec<HistorySample>,
+    pub last_cleared_history: Option<Vec<HistorySample>>,
     pub cached_burn_rates: Vec<BurnRateStats>,
     pub cli_diagnostics: Vec<CliDiagnostic>,
     pub settings: AppSettings,
@@ -89,6 +97,8 @@ pub struct AppState {
     pub watcher_trigger: Arc<Notify>,
     /// Single-flight lock prevents overlapping poll runs & duplicate history rows
     pub poll_lock: Mutex<()>,
+    /// Suppresses focus-loss auto-hide while a native OS file picker dialog is open
+    pub dialog_open: AtomicBool,
 }
 
 impl AppState {
@@ -99,19 +109,25 @@ impl AppState {
         let cached_burn_rates = compute_burn_rates(&history);
         let cli_diagnostics = collect_cli_diagnostics(&settings);
         let reset_reminders_sent = storage.load_reset_reminder_state();
+        let cached_snap = storage.load_last_snapshot();
+        let (initial_providers, initial_poll_at) = match cached_snap {
+            Some(c) => (order_and_filter_providers(c.providers, &settings), c.last_poll_at),
+            None => (Vec::new(), None),
+        };
         upgrade_bridge_plugin_if_outdated();
         let claude_bridge_installed_cache = is_bridge_installed();
         Self {
             inner: Mutex::new(SharedInner {
                 storage,
                 revision: 1,
-                providers: Vec::new(),
+                providers: initial_providers,
                 manual_services,
                 history,
+                last_cleared_history: None,
                 cached_burn_rates,
                 cli_diagnostics,
                 settings,
-                last_poll_at: None,
+                last_poll_at: initial_poll_at,
                 autostart_enabled_cache: None,
                 claude_bridge_installed_cache,
                 alert_levels_sent: HashMap::new(),
@@ -124,6 +140,7 @@ impl AppState {
             poll_trigger: Arc::new(Notify::new()),
             watcher_trigger: Arc::new(Notify::new()),
             poll_lock: Mutex::new(()),
+            dialog_open: AtomicBool::new(false),
         }
     }
 
@@ -137,10 +154,19 @@ impl AppState {
                 v
             }
         };
-        let expiring_quotas = collect_expiring_quotas(&guard.providers, &guard.settings, Utc::now());
+        let providers = order_and_filter_providers(guard.providers.clone(), &guard.settings);
+        let mut expiring_quotas =
+            collect_expiring_quotas(&providers, &guard.settings, Utc::now());
+        append_expiring_manual_services(
+            &guard.manual_services,
+            &guard.settings,
+            Utc::now(),
+            &mut expiring_quotas,
+        );
+        expiring_quotas.sort_by_key(|item| item.secs_until_reset);
         DashboardPayload {
             revision: guard.revision,
-            providers: guard.providers.clone(),
+            providers,
             manual_services: guard.manual_services.clone(),
             burn_rates: guard.cached_burn_rates.clone(),
             expiring_quotas,
@@ -150,6 +176,170 @@ impl AppState {
             claude_bridge_installed: guard.claude_bridge_installed_cache,
             last_poll_at: guard.last_poll_at.clone(),
         }
+    }
+}
+
+pub fn order_and_filter_providers(
+    providers: Vec<ProviderSnapshot>,
+    settings: &AppSettings,
+) -> Vec<ProviderSnapshot> {
+    let mut visible: Vec<ProviderSnapshot> = providers
+        .into_iter()
+        .filter(|p| !settings.hidden_providers.iter().any(|h| h == &p.id))
+        .collect();
+    visible.sort_by_key(|p| {
+        settings
+            .provider_order
+            .iter()
+            .position(|id| id == &p.id)
+            .unwrap_or(usize::MAX)
+    });
+    visible
+}
+
+pub fn is_snoozed(settings: &AppSettings, now: DateTime<Utc>) -> bool {
+    settings
+        .snooze_until
+        .as_deref()
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| dt.with_timezone(&Utc) > now)
+        .unwrap_or(false)
+}
+
+pub fn is_in_quiet_hours(settings: &AppSettings, now_utc: DateTime<Utc>) -> bool {
+    if !settings.quiet_hours_enabled {
+        return false;
+    }
+    let start = settings.quiet_hours_start % 24;
+    let end = settings.quiet_hours_end % 24;
+    if start == end {
+        return false;
+    }
+    let local_hour = now_utc.with_timezone(&Local).hour() as u8;
+    if start < end {
+        local_hour >= start && local_hour < end
+    } else {
+        local_hour >= start || local_hour < end
+    }
+}
+
+pub fn is_alert_silenced(settings: &AppSettings, now_utc: DateTime<Utc>) -> bool {
+    !settings.notifications_enabled
+        || is_snoozed(settings, now_utc)
+        || is_in_quiet_hours(settings, now_utc)
+}
+
+fn advance_reset_timestamp(current: DateTime<Utc>, cadence: &str, now: DateTime<Utc>) -> DateTime<Utc> {
+    let mut next = current;
+    let step_days: i64 = match cadence {
+        "daily" => 1,
+        "weekly" => 7,
+        "monthly" => 30,
+        _ => return current,
+    };
+    let mut safety = 0;
+    while next <= now && safety < 400 {
+        if cadence == "monthly" {
+            let local = next.with_timezone(&Local);
+            let (year, month) = if local.month() == 12 {
+                (local.year() + 1, 1)
+            } else {
+                (local.year(), local.month() + 1)
+            };
+            let day = local.day().min(28);
+            if let Some(naive_date) = chrono::NaiveDate::from_ymd_opt(year, month, day) {
+                let naive_dt = naive_date.and_time(local.time());
+                if let Some(dt_local) = naive_dt.and_local_timezone(Local).earliest() {
+                    next = dt_local.with_timezone(&Utc);
+                    safety += 1;
+                    continue;
+                }
+            }
+        }
+        next += chrono::Duration::days(step_days);
+        safety += 1;
+    }
+    next
+}
+
+pub fn process_manual_service_resets(services: &mut [ManualService], now: DateTime<Utc>) -> bool {
+    let mut changed = false;
+    let now_str = now.to_rfc3339();
+    for svc in services.iter_mut() {
+        if !svc.auto_reset_enabled {
+            continue;
+        }
+        let Some(ref next_str) = svc.next_reset_at else {
+            continue;
+        };
+        let Ok(next_dt) = DateTime::parse_from_rfc3339(next_str) else {
+            continue;
+        };
+        let next_utc = next_dt.with_timezone(&Utc);
+        if next_utc <= now {
+            svc.current_value = if svc.display_mode == "used" {
+                0.0
+            } else {
+                svc.max_value
+            };
+            svc.updated_at = now_str.clone();
+            if let Some(ref cadence) = svc.reset_cadence {
+                let advanced = advance_reset_timestamp(next_utc, cadence, now);
+                svc.next_reset_at = Some(advanced.to_rfc3339());
+            } else {
+                svc.next_reset_at = None;
+            }
+            changed = true;
+        }
+    }
+    changed
+}
+
+pub fn append_expiring_manual_services(
+    services: &[ManualService],
+    settings: &AppSettings,
+    now: DateTime<Utc>,
+    out: &mut Vec<ExpiringQuotaInfo>,
+) {
+    let min_pct = settings.reset_reminder_min_remaining_pct.clamp(1, 95) as f64;
+    for svc in services {
+        let Some(ref reset_str) = svc.next_reset_at else {
+            continue;
+        };
+        let Ok(reset_dt) = DateTime::parse_from_rfc3339(reset_str) else {
+            continue;
+        };
+        let secs_left = (reset_dt.with_timezone(&Utc) - now).num_seconds();
+        let Some(milestone_hour) = compute_reset_milestone_hour(secs_left) else {
+            continue;
+        };
+        let ratio = (svc.current_value / svc.max_value.max(1.0)).clamp(0.0, 1.0);
+        let rem_pct = if svc.display_mode == "used" {
+            (1.0 - ratio) * 100.0
+        } else {
+            ratio * 100.0
+        };
+        if rem_pct < min_pct {
+            continue;
+        }
+        out.push(ExpiringQuotaInfo {
+            provider_id: format!("manual:{}", svc.id),
+            provider_name: svc.name.clone(),
+            group_name: if svc.subtitle.is_empty() {
+                "Manual Pool".to_string()
+            } else {
+                svc.subtitle.clone()
+            },
+            bucket_id: format!("manual:{}", svc.id),
+            bucket_name: svc
+                .reset_label
+                .clone()
+                .unwrap_or_else(|| "Scheduled Reset".to_string()),
+            remaining_pct: rem_pct.round() as u32,
+            reset_time: reset_str.clone(),
+            secs_until_reset: secs_left,
+            milestone_hour,
+        });
     }
 }
 
@@ -245,10 +435,8 @@ pub fn collect_expiring_quotas(
     items
 }
 
-/// Evaluates which unused-quota reset reminders are due on this poll cycle and updates
-/// the persisted deduplication tracker. Returns `(due_reminders, tracker_changed)`.
-pub fn evaluate_reset_reminders(
-    providers: &[ProviderSnapshot],
+pub fn evaluate_reset_reminders_for_items(
+    expiring: Vec<ExpiringQuotaInfo>,
     settings: &AppSettings,
     now: DateTime<Utc>,
     tracker: &mut HashMap<String, ResetReminderState>,
@@ -262,9 +450,7 @@ pub fn evaluate_reset_reminders(
         return (Vec::new(), mutated);
     }
 
-    let expiring = collect_expiring_quotas(providers, settings, now);
     let mut due = Vec::new();
-
     for item in expiring {
         let Ok(reset_dt) = DateTime::parse_from_rfc3339(&item.reset_time) else {
             continue;
@@ -272,9 +458,9 @@ pub fn evaluate_reset_reminders(
         let reset_epoch = reset_dt.with_timezone(&Utc).timestamp();
 
         let should_fire = match tracker.get(&item.bucket_id) {
-            Some(prev) if (reset_epoch - prev.reset_epoch_secs).abs() <= RESET_CYCLE_TOLERANCE_SECS => {
-                // Same reset cycle: only fire when we advance to a strictly closer milestone
-                // (24 -> 12 -> 11 -> ... -> 1), preventing re-fires from API clock jitter.
+            Some(prev)
+                if (reset_epoch - prev.reset_epoch_secs).abs() <= RESET_CYCLE_TOLERANCE_SECS =>
+            {
                 item.milestone_hour < prev.last_milestone_hour
             }
             _ => true,
@@ -294,6 +480,19 @@ pub fn evaluate_reset_reminders(
     }
 
     (due, mutated)
+}
+
+/// Evaluates which unused-quota reset reminders are due on this poll cycle and updates
+/// the persisted deduplication tracker. Returns `(due_reminders, tracker_changed)`.
+#[cfg(test)]
+pub fn evaluate_reset_reminders(
+    providers: &[ProviderSnapshot],
+    settings: &AppSettings,
+    now: DateTime<Utc>,
+    tracker: &mut HashMap<String, ResetReminderState>,
+) -> (Vec<ExpiringQuotaInfo>, bool) {
+    let expiring = collect_expiring_quotas(providers, settings, now);
+    evaluate_reset_reminders_for_items(expiring, settings, now, tracker)
 }
 
 fn format_duration_compact(secs: i64) -> String {
@@ -647,17 +846,72 @@ fn find_tray_metric(
     (selected_fraction, false, truncate_utf16(&tooltip, 127))
 }
 
+fn build_menu_bar_title(
+    providers: &[ProviderSnapshot],
+    fraction: Option<f64>,
+    is_error: bool,
+    mode: &str,
+) -> String {
+    match mode {
+        "lowest_pct" => {
+            if is_error {
+                "!".to_string()
+            } else if let Some(f) = fraction {
+                format!("{}%", (f.clamp(0.0, 1.0) * 100.0).round() as u32)
+            } else {
+                String::new()
+            }
+        }
+        "multi_summary" => {
+            let mut parts = Vec::new();
+            for p in providers {
+                if p.status != "ok" {
+                    continue;
+                }
+                let min_p = p
+                    .groups
+                    .iter()
+                    .flat_map(|g| g.buckets.iter())
+                    .filter(|b| !b.expired)
+                    .map(|b| b.remaining_fraction)
+                    .fold(f64::INFINITY, f64::min);
+                if min_p.is_finite() {
+                    let prefix = match p.id.as_str() {
+                        "antigravity" => "A".to_string(),
+                        "codex" => "C".to_string(),
+                        "claude" => "L".to_string(),
+                        _ => p
+                            .name
+                            .chars()
+                            .next()
+                            .map(|c| c.to_uppercase().to_string())
+                            .unwrap_or_else(|| "?".to_string()),
+                    };
+                    parts.push(format!("{}:{}", prefix, (min_p * 100.0).round() as u32));
+                }
+            }
+            parts.join(" ")
+        }
+        _ => String::new(),
+    }
+}
+
 pub fn update_tray_appearance(
     app: &AppHandle,
     providers: &[ProviderSnapshot],
+    manual_services: &[ManualService],
     settings: &AppSettings,
     handles: &TrayMenuHandles,
 ) {
+    let now_utc = Utc::now();
+    let visible_providers = order_and_filter_providers(providers.to_vec(), settings);
     let reset_watch_active = settings.notifications_enabled && settings.reset_reminders_enabled;
-    let expiring = collect_expiring_quotas(providers, settings, Utc::now());
+    let mut expiring = collect_expiring_quotas(&visible_providers, settings, now_utc);
+    append_expiring_manual_services(manual_services, settings, now_utc, &mut expiring);
+    expiring.sort_by_key(|item| item.secs_until_reset);
     let has_reset_alert = reset_watch_active && !expiring.is_empty();
     let (fraction, is_error, tooltip) = find_tray_metric(
-        providers,
+        &visible_providers,
         &settings.tray_metric,
         &expiring,
         reset_watch_active,
@@ -667,15 +921,42 @@ pub fn update_tray_appearance(
         fraction.map(|f| (f.clamp(0.0, 1.0) * 100.0).round() as u32),
         is_error,
         has_reset_alert,
+        settings.warn_threshold_pct,
+        settings.critical_threshold_pct,
+    );
+
+    let title_str = build_menu_bar_title(
+        &visible_providers,
+        fraction,
+        is_error,
+        &settings.menu_bar_display_mode,
     );
 
     let mut cache = tray_cache().lock().unwrap_or_else(|e| e.into_inner());
 
     if let Some(tray) = app.tray_by_id(TRAY_ID) {
         if cache.icon_key != Some(icon_key) {
-            let icon = render_quota_tray_icon(fraction, is_error, has_reset_alert);
+            let icon = render_quota_tray_icon(
+                fraction,
+                is_error,
+                has_reset_alert,
+                settings.warn_threshold_pct,
+                settings.critical_threshold_pct,
+            );
             let _ = tray.set_icon(Some(icon));
             cache.icon_key = Some(icon_key);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if cache.title.as_deref() != Some(title_str.as_str()) {
+                let title_opt = (!title_str.is_empty()).then_some(title_str.as_str());
+                let _ = tray.set_title(title_opt);
+                cache.title = Some(title_str);
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = title_str;
         }
         if cache.tooltip.as_deref() != Some(tooltip.as_str()) {
             let _ = tray.set_tooltip(Some(tooltip.clone()));
@@ -684,7 +965,7 @@ pub fn update_tray_appearance(
     }
 
     if let Some(ref item) = handles.summary_item {
-        let summary = summarize_providers(providers);
+        let summary = summarize_providers(&visible_providers);
         let text = if summary.is_empty() {
             if is_error {
                 "Live Quota: Providers offline".to_string()
@@ -703,6 +984,8 @@ pub fn update_tray_appearance(
     if let Some(ref item) = handles.reset_item {
         let text = if !settings.notifications_enabled {
             "Reset Watch: Notifications Off".to_string()
+        } else if is_snoozed(settings, now_utc) {
+            "Reset Watch: Snoozed".to_string()
         } else if !settings.reset_reminders_enabled {
             "Reset Watch: Paused".to_string()
         } else if is_error {
@@ -738,6 +1021,14 @@ pub fn update_tray_appearance(
             cache.reset_reminders_checked = Some(settings.reset_reminders_enabled);
         }
     }
+
+    if let Some(ref item) = handles.snooze_item {
+        let snoozed_now = is_snoozed(settings, now_utc);
+        if cache.snooze_checked != Some(snoozed_now) {
+            let _ = item.set_checked(snoozed_now);
+            cache.snooze_checked = Some(snoozed_now);
+        }
+    }
 }
 
 pub fn check_manual_service_alert(
@@ -746,7 +1037,7 @@ pub fn check_manual_service_alert(
     settings: &AppSettings,
     alert_levels: &mut HashMap<String, u8>,
 ) {
-    if !settings.notifications_enabled {
+    if is_alert_silenced(settings, Utc::now()) {
         return;
     }
     let Some(threshold) = svc.alert_below_pct else {
@@ -789,15 +1080,21 @@ async fn apply_snapshots(
     let mut alerts_to_send: Vec<(String, String, SoundCue)> = Vec::new();
     let (
         storage_handle,
-        history_to_save,
+        history_delta_to_save,
         reminders_to_save,
+        manual_to_save,
+        manual_snapshot,
+        cached_snap_to_save,
         settings_snapshot,
         tray_handles,
     ) = {
         let mut guard = state.inner.lock().await;
         guard.revision = guard.revision.wrapping_add(1);
         guard.providers = snapshots.clone();
-        guard.last_poll_at = Some(now_str);
+        guard.last_poll_at = Some(now_str.clone());
+
+        let manual_reset_changed = process_manual_service_resets(&mut guard.manual_services, now_utc);
+        let manual_to_save = manual_reset_changed.then(|| guard.manual_services.clone());
 
         // Only record history and evaluate alerts against providers that were freshly fetched
         // on this poll (prevents fast-path Claude refreshes from acting on stale AGY/Codex data).
@@ -811,18 +1108,19 @@ async fn apply_snapshots(
         };
 
         let mut history_clone = std::mem::take(&mut guard.history);
-        let history_changed =
-            AppStorage::record_snapshot_history(&mut history_clone, &fresh_snapshots);
-        let history_to_save = if history_changed {
+        let delta = AppStorage::record_snapshot_history(&mut history_clone, &fresh_snapshots);
+        let history_delta_to_save = if !delta.is_empty() {
             guard.cached_burn_rates = compute_burn_rates(&history_clone);
             let seq = guard.storage.next_history_seq();
-            Some((seq, history_clone.clone()))
+            Some((seq, delta, history_clone.clone()))
         } else {
             None
         };
         guard.history = history_clone;
 
-        if guard.settings.notifications_enabled {
+        let silenced = is_alert_silenced(&guard.settings, now_utc);
+
+        if !silenced {
             let warn_pct = guard.settings.warn_threshold_pct as f64;
             let crit_pct = guard.settings.critical_threshold_pct as f64;
 
@@ -873,11 +1171,24 @@ async fn apply_snapshots(
             }
         }
 
-        // Always call evaluate_reset_reminders so expired tracker entries get pruned
-        // even when notifications are toggled off (it returns empty due list when off).
-        let settings_copy = guard.settings.clone();
-        let (due_resets, state_mutated) = evaluate_reset_reminders(
-            &fresh_snapshots,
+        // Always evaluate reset reminders (live providers + scheduled manual services on full polls)
+        // so expired tracker entries get pruned and UI/desktop reminders stay 100% consistent.
+        let mut settings_copy = guard.settings.clone();
+        if silenced {
+            settings_copy.notifications_enabled = false;
+        }
+        let mut expiring_all = collect_expiring_quotas(&fresh_snapshots, &settings_copy, now_utc);
+        if refreshed_provider_id.is_none() {
+            append_expiring_manual_services(
+                &guard.manual_services,
+                &settings_copy,
+                now_utc,
+                &mut expiring_all,
+            );
+            expiring_all.sort_by_key(|item| item.secs_until_reset);
+        }
+        let (due_resets, state_mutated) = evaluate_reset_reminders_for_items(
+            expiring_all,
             &settings_copy,
             now_utc,
             &mut guard.reset_reminders_sent,
@@ -891,25 +1202,45 @@ async fn apply_snapshots(
             alerts_to_send.push(reset_alert);
         }
 
+        let cached_snap = CachedSnapshotFile {
+            providers: guard.providers.clone(),
+            last_poll_at: guard.last_poll_at.clone(),
+        };
+
         (
             guard.storage.clone(),
-            history_to_save,
+            history_delta_to_save,
             reminders_to_save,
+            manual_to_save,
+            guard.manual_services.clone(),
+            cached_snap,
             guard.settings.clone(),
             guard.tray_handles.clone(),
         )
     };
 
-    // Persist off-lock on a blocking pool thread so APFS `sync_all()` never stalls Tokio workers;
-    // dedicated `AtomicU64` sequence guarantees a delayed poll never overwrites a newer `clear_history`.
-    if let Some((seq, hist)) = history_to_save {
-        let _ = storage_handle.save_history_async(seq, hist).await;
+    if let Some((seq, delta, full_hist)) = history_delta_to_save {
+        let _ = storage_handle
+            .append_history_delta_async(seq, delta, Some(full_hist))
+            .await;
     }
     if let Some(rem) = reminders_to_save {
         let _ = storage_handle.save_reset_reminder_state_async(rem).await;
     }
+    if let Some(man) = manual_to_save {
+        let _ = storage_handle.save_manual_services_async(man).await;
+    }
+    let _ = storage_handle
+        .save_last_snapshot_async(cached_snap_to_save)
+        .await;
 
-    update_tray_appearance(app, &snapshots, &settings_snapshot, &tray_handles);
+    update_tray_appearance(
+        app,
+        &snapshots,
+        &manual_snapshot,
+        &settings_snapshot,
+        &tray_handles,
+    );
 
     // Play the single highest-priority sound once per poll batch so alerts never overlap
     let top_cue = alerts_to_send
@@ -936,43 +1267,212 @@ async fn apply_snapshots(
     payload
 }
 
-pub async fn poll_once(app: &AppHandle) -> DashboardPayload {
+pub async fn sync_manual_service_by_id(app: &AppHandle, service_id: &str) -> Result<DashboardPayload, String> {
     let state = app.state::<AppState>();
-    let _flight_guard = state.poll_lock.lock().await;
-
-    let settings_snapshot = {
+    let target = {
         let guard = state.inner.lock().await;
-        guard.settings.clone()
+        guard
+            .manual_services
+            .iter()
+            .find(|s| s.id == service_id)
+            .cloned()
+    };
+    let Some(svc) = target else {
+        return Err("Service not found.".to_string());
+    };
+    let Some(api_provider) = svc.api_provider.clone() else {
+        return Err("This service does not have an API balance provider configured.".to_string());
+    };
+    let sid_clone = service_id.to_string();
+    let api_key = tokio::task::spawn_blocking(move || load_api_key(&sid_clone))
+        .await
+        .ok()
+        .flatten()
+        .ok_or_else(|| "No API key stored for this service.".to_string())?;
+
+    let result = fetch_manual_api_balance(&api_provider, &api_key).await;
+
+    let _write_guard = state.write_lock.lock().await;
+    let now = Utc::now().to_rfc3339();
+    let (storage, services_to_save, updated_svc) = {
+        let guard = state.inner.lock().await;
+        let mut next = guard.manual_services.clone();
+        let mut matched = None;
+        if let Some(slot) = next.iter_mut().find(|s| s.id == service_id) {
+            match &result {
+                Ok(reading) => {
+                    if let Some(total) = reading.total_usd {
+                        if total > slot.max_value {
+                            slot.max_value = total;
+                        }
+                    }
+                    if reading.remaining_usd > slot.max_value {
+                        slot.max_value = reading.remaining_usd.max(1.0);
+                    }
+                    slot.current_value = if slot.display_mode == "used" {
+                        (slot.max_value - reading.remaining_usd).clamp(0.0, slot.max_value)
+                    } else {
+                        reading.remaining_usd.clamp(0.0, slot.max_value)
+                    };
+                    slot.last_sync_error = None;
+                    slot.updated_at = now;
+                }
+                Err(err) => {
+                    slot.last_sync_error = Some(err.clone());
+                }
+            }
+            matched = Some(slot.clone());
+        }
+        (guard.storage.clone(), next, matched)
     };
 
-    let live_providers = build_live_providers();
-    let cfg_for_diag = settings_snapshot.clone();
-    let diag_handle =
-        tokio::task::spawn_blocking(move || collect_cli_diagnostics(&cfg_for_diag));
-
-    let mut handles = Vec::with_capacity(live_providers.len());
-    for provider in live_providers {
-        let cfg = settings_snapshot.clone();
-        handles.push(tokio::spawn(async move { provider.fetch(&cfg).await }));
+    if updated_svc.is_some() {
+        let _ = storage.save_manual_services_async(services_to_save.clone()).await;
+        let (providers_snap, manual_snap, settings_snap, tray_handles) = {
+            let mut guard = state.inner.lock().await;
+            guard.manual_services = services_to_save;
+            guard.revision = guard.revision.wrapping_add(1);
+            if let Some(ref svc_ref) = updated_svc {
+                let settings_copy = guard.settings.clone();
+                check_manual_service_alert(app, svc_ref, &settings_copy, &mut guard.alert_levels_sent);
+            }
+            (
+                guard.providers.clone(),
+                guard.manual_services.clone(),
+                guard.settings.clone(),
+                guard.tray_handles.clone(),
+            )
+        };
+        update_tray_appearance(
+            app,
+            &providers_snap,
+            &manual_snap,
+            &settings_snap,
+            &tray_handles,
+        );
     }
 
-    let mut snapshots = Vec::with_capacity(handles.len());
-    for h in handles {
-        if let Ok(snap) = h.await {
-            snapshots.push(snap);
-        }
+    if let Err(err) = result {
+        let payload = state.build_payload(app).await;
+        let _ = app.emit(EVENT_STATE_UPDATED, &payload);
+        return Err(err);
     }
 
-    if let Ok(diags) = diag_handle.await {
-        let mut guard = state.inner.lock().await;
-        guard.cli_diagnostics = diags;
-    }
-
-    apply_snapshots(app, snapshots, None).await
+    let payload = state.build_payload(app).await;
+    let _ = app.emit(EVENT_STATE_UPDATED, &payload);
+    Ok(payload)
 }
 
-/// Fast-path refresh for a single provider (e.g. Claude statusline telemetry update)
-/// without re-running `agy.exe` or Codex RPC.
+async fn sync_linked_manual_services(app: AppHandle) {
+    let state = app.state::<AppState>();
+    let linked_ids: Vec<String> = {
+        let guard = state.inner.lock().await;
+        guard
+            .manual_services
+            .iter()
+            .filter(|s| s.api_provider.is_some() && s.has_api_key)
+            .map(|s| s.id.clone())
+            .collect()
+    };
+    if linked_ids.is_empty() {
+        return;
+    }
+    // Fetch linked manual API balances concurrently so a slow endpoint never blocks others
+    let mut set = JoinSet::new();
+    for id in linked_ids {
+        let handle = app.clone();
+        set.spawn(async move {
+            let _ = sync_manual_service_by_id(&handle, &id).await;
+        });
+    }
+    while set.join_next().await.is_some() {}
+}
+
+pub async fn poll_once(app: &AppHandle) -> DashboardPayload {
+    let payload = {
+        let state = app.state::<AppState>();
+        let _flight_guard = state.poll_lock.lock().await;
+
+        let (settings_snapshot, mut existing_snapshots, manual_snapshot, tray_handles) = {
+            let guard = state.inner.lock().await;
+            (
+                guard.settings.clone(),
+                guard.providers.clone(),
+                guard.manual_services.clone(),
+                guard.tray_handles.clone(),
+            )
+        };
+
+        let live_providers: Vec<_> = build_live_providers()
+            .into_iter()
+            .filter(|p| !settings_snapshot.hidden_providers.iter().any(|h| h == p.id()))
+            .collect();
+
+        let cfg_for_diag = settings_snapshot.clone();
+        let diag_handle =
+            tokio::task::spawn_blocking(move || collect_cli_diagnostics(&cfg_for_diag));
+
+        // Progressive JoinSet streaming: update UI immediately as each provider arrives
+        // WITHOUT writing disk or firing per-provider alerts mid-batch.
+        let mut join_set = JoinSet::new();
+        for provider in live_providers {
+            let cfg = settings_snapshot.clone();
+            join_set.spawn(async move { provider.fetch(&cfg).await });
+        }
+
+        let total_expected = join_set.len();
+        let mut completed = 0usize;
+        while let Some(res) = join_set.join_next().await {
+            completed += 1;
+            if let Ok(snap) = res {
+                let pid = snap.id.clone();
+                if let Some(slot) = existing_snapshots.iter_mut().find(|p| p.id == pid) {
+                    *slot = snap;
+                } else {
+                    existing_snapshots.push(snap);
+                }
+                existing_snapshots =
+                    order_and_filter_providers(existing_snapshots, &settings_snapshot);
+
+                // Emit lightweight progressive UI update for intermediate completions
+                if completed < total_expected {
+                    {
+                        let mut guard = state.inner.lock().await;
+                        guard.providers = existing_snapshots.clone();
+                        guard.revision = guard.revision.wrapping_add(1);
+                    }
+                    update_tray_appearance(
+                        app,
+                        &existing_snapshots,
+                        &manual_snapshot,
+                        &settings_snapshot,
+                        &tray_handles,
+                    );
+                    let partial_payload = state.build_payload(app).await;
+                    let _ = app.emit(EVENT_STATE_UPDATED, &partial_payload);
+                }
+            }
+        }
+
+        if let Ok(diags) = diag_handle.await {
+            let mut guard = state.inner.lock().await;
+            guard.cli_diagnostics = diags;
+        }
+
+        existing_snapshots = order_and_filter_providers(existing_snapshots, &settings_snapshot);
+        // Single atomic batch commit: 1 last_snapshot.json fsync, 1 grouped alert batch, 1 sound cue
+        apply_snapshots(app, existing_snapshots, None).await
+    };
+
+    // Spawn linked manual API syncs detached OUTSIDE `poll_lock` so slow external APIs
+    // never block live CLI refreshes.
+    tauri::async_runtime::spawn(sync_linked_manual_services(app.clone()));
+
+    payload
+}
+
+/// Fast-path refresh for a single provider (e.g. Claude statusline telemetry update
+/// or per-provider refresh button) without re-running other CLIs.
 pub async fn poll_single_provider(app: &AppHandle, provider_id: &str) -> DashboardPayload {
     let state = app.state::<AppState>();
     let _flight_guard = state.poll_lock.lock().await;
@@ -994,6 +1494,7 @@ pub async fn poll_single_provider(app: &AppHandle, provider_id: &str) -> Dashboa
         }
     }
 
+    existing = order_and_filter_providers(existing, &settings_snapshot);
     apply_snapshots(app, existing, Some(provider_id)).await
 }
 
@@ -1147,13 +1648,44 @@ pub fn spawn_background_poller(app: AppHandle) {
         let _ = poll_once(&app).await;
 
         loop {
-            let (interval_secs, notify) = {
+            let (base_interval, smart_polling, notify, all_calm) = {
                 let state = app.state::<AppState>();
                 let guard = state.inner.lock().await;
+                let now_utc = Utc::now();
+                let warn_frac = (guard.settings.warn_threshold_pct as f64 / 100.0).clamp(0.05, 0.95);
+                let any_low_or_soon = guard.providers.iter().any(|p| {
+                    p.status != "ok"
+                        || p.groups.iter().flat_map(|g| g.buckets.iter()).any(|b| {
+                            if b.expired {
+                                return false;
+                            }
+                            if b.remaining_fraction <= warn_frac {
+                                return true;
+                            }
+                            b.reset_time
+                                .as_deref()
+                                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                                .map(|dt| (dt.with_timezone(&Utc) - now_utc).num_seconds() <= 7_200)
+                                .unwrap_or(false)
+                        })
+                });
                 (
                     guard.settings.poll_interval_secs.max(15),
+                    guard.settings.smart_polling_enabled,
                     state.poll_trigger.clone(),
+                    !any_low_or_soon,
                 )
+            };
+
+            let window_hidden = !app
+                .get_webview_window("main")
+                .and_then(|w| w.is_visible().ok())
+                .unwrap_or(false);
+
+            let interval_secs = if smart_polling && window_hidden && all_calm {
+                (base_interval.saturating_mul(2)).min(600)
+            } else {
+                base_interval
             };
 
             // Sleep in <=120s slices when interval > 2m so waking from macOS sleep catches
@@ -1491,5 +2023,75 @@ mod tests {
         // When reset_watch_active is false (e.g. master notifications off), Reset Soon is omitted
         let (_, _, tooltip_off) = find_tray_metric(&providers, "lowest_all", &expiring, false);
         assert!(!tooltip_off.contains("Reset Soon:"));
+    }
+
+    #[test]
+    fn snooze_and_provider_ordering_work_as_expected() {
+        let now = Utc::now();
+        let snoozed_settings = AppSettings {
+            snooze_until: Some((now + ChronoDuration::hours(2)).to_rfc3339()),
+            ..AppSettings::default()
+        };
+        assert!(is_snoozed(&snoozed_settings, now));
+        assert!(is_alert_silenced(&snoozed_settings, now));
+
+        let expired_snooze = AppSettings {
+            snooze_until: Some((now - ChronoDuration::minutes(5)).to_rfc3339()),
+            ..AppSettings::default()
+        };
+        assert!(!is_snoozed(&expired_snooze, now));
+
+        let providers = vec![
+            make_provider("antigravity", "Antigravity", "g-5h", "5h", 0.9, None),
+            make_provider("codex", "OpenAI Codex", "c-5h", "5h", 0.8, None),
+            make_provider("claude", "Claude Code", "l-5h", "5h", 0.7, None),
+        ];
+        let cfg = AppSettings {
+            hidden_providers: vec!["codex".to_string()],
+            provider_order: vec![
+                "claude".to_string(),
+                "antigravity".to_string(),
+                "codex".to_string(),
+            ],
+            ..AppSettings::default()
+        };
+        let ordered = order_and_filter_providers(providers, &cfg);
+        assert_eq!(ordered.len(), 2);
+        assert_eq!(ordered[0].id, "claude");
+        assert_eq!(ordered[1].id, "antigravity");
+    }
+
+    #[test]
+    fn manual_service_auto_resets_and_advances_cadence() {
+        let now = Utc::now();
+        let mut services = vec![ManualService {
+            id: "svc-1".to_string(),
+            name: "Cursor".to_string(),
+            subtitle: "Pro".to_string(),
+            icon_key: "terminal".to_string(),
+            accent_color: "#06b6d4".to_string(),
+            unit: "requests".to_string(),
+            display_mode: "remaining".to_string(),
+            current_value: 45.0,
+            max_value: 500.0,
+            reset_label: Some("Weekly".to_string()),
+            reset_cadence: Some("weekly".to_string()),
+            next_reset_at: Some((now - ChronoDuration::minutes(10)).to_rfc3339()),
+            auto_reset_enabled: true,
+            api_provider: None,
+            has_api_key: false,
+            last_sync_error: None,
+            notes: String::new(),
+            alert_below_pct: Some(20),
+            updated_at: (now - ChronoDuration::days(1)).to_rfc3339(),
+        }];
+
+        let changed = process_manual_service_resets(&mut services, now);
+        assert!(changed);
+        assert!((services[0].current_value - 500.0).abs() < 0.001);
+        let next_dt = DateTime::parse_from_rfc3339(services[0].next_reset_at.as_deref().unwrap())
+            .unwrap()
+            .with_timezone(&Utc);
+        assert!(next_dt > now);
     }
 }

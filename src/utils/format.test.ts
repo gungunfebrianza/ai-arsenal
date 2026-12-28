@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  computeSafePacePctPerHr,
   formatCountdown,
   formatCountdownCompact,
   formatHoursShort,
@@ -7,6 +8,7 @@ import {
   formatUnitDelta,
   formatUnitValue,
   getHealthColor,
+  getHealthColorHex,
 } from "./format";
 
 describe("format utilities", () => {
@@ -38,12 +40,21 @@ describe("format utilities", () => {
     expect(formatHoursShort(52)).toBe("2d 4h");
   });
 
-  it("maps remaining ratios to health colors", () => {
-    expect(getHealthColor(0.85)).toBe("#10b981");
-    expect(getHealthColor(0.5)).toBe("#10b981");
-    expect(getHealthColor(0.35)).toBe("#f59e0b");
-    expect(getHealthColor(0.2)).toBe("#f59e0b");
-    expect(getHealthColor(0.12)).toBe("#ef4444");
+  it("maps remaining ratios to health colors respecting thresholds", () => {
+    expect(getHealthColor(0.85)).toBe("var(--emerald)");
+    expect(getHealthColor(0.35)).toBe("var(--amber)");
+    expect(getHealthColor(0.12)).toBe("var(--red)");
+
+    // Custom thresholds: warn=30%, crit=15%
+    expect(getHealthColorHex(0.35, 30, 15)).toBe("#10b981");
+    expect(getHealthColorHex(0.25, 30, 15)).toBe("#f59e0b");
+    expect(getHealthColorHex(0.15, 30, 15)).toBe("#ef4444");
+  });
+
+  it("computes safe burn pace until reset", () => {
+    expect(computeSafePacePctPerHr(0.8, 4)).toBeCloseTo(20, 4);
+    expect(computeSafePacePctPerHr(0.5, null)).toBeNull();
+    expect(computeSafePacePctPerHr(0.5, 0)).toBeNull();
   });
 
   it("formats manual service values and deltas across all units", () => {
