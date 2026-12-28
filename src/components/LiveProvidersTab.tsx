@@ -1,17 +1,22 @@
-import React, { useCallback, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Activity,
   AlertTriangle,
   ArrowRight,
   BarChart3,
   BellRing,
+  ChevronDown,
   Clock,
   Coins,
+  Copy,
+  EyeOff,
   Flame,
+  Gauge,
   Info,
   Link2,
   Plus,
   RefreshCw,
+  Settings,
   ShieldCheck,
   Wallet,
   X,
@@ -31,7 +36,14 @@ import type {
   ProviderSnapshot,
   QuotaBucket,
 } from "../types";
-import { formatHoursShort, getHealthColor } from "../utils/format";
+import {
+  computeSafePacePctPerHr,
+  formatCountdownCompact,
+  formatHoursShort,
+  formatLocalResetClock,
+  getHealthColor,
+  getHealthColorHex,
+} from "../utils/format";
 import { CountdownText, useMinuteClockMs } from "./ClockText";
 import { ResetHorizon } from "./ResetHorizon";
 import { Sparkline } from "./Sparkline";
@@ -44,16 +56,23 @@ interface LiveProvidersTabProps {
   manualServices: ManualService[];
   burnRates: BurnRateStats[];
   expiringQuotas: ExpiringQuotaInfo[];
+  warnThresholdPct: number;
+  criticalThresholdPct: number;
+  resetMinRemainingPct: number;
   resetWatchActive: boolean;
   claudeBridgeInstalled: boolean;
   refreshing: boolean;
+  refreshingProviderId: string | null;
   density: HudDensity;
   miniMode?: boolean;
   filterId: string;
   onFilterChange: (id: string) => void;
-  onRefresh: () => void;
+  onRefreshProvider: (providerId: string) => void;
+  onHideProvider: (providerId: string) => void;
   onToggleClaudeBridge: (enabled: boolean) => Promise<void>;
   onJumpToManual: () => void;
+  onJumpToCliSettings: () => void;
+  onCopyText: (text: string, label: string) => void;
 }
 
 const SEGMENTS_DETAILED = 20;
@@ -92,6 +111,19 @@ function shortProviderLabel(p: ProviderSnapshot): string {
   return p.name;
 }
 
+function installHintForProvider(id: string): string {
+  switch (id) {
+    case "antigravity":
+      return "agy auth login && agy usage --json";
+    case "codex":
+      return "codex login";
+    case "claude":
+      return "claude";
+    default:
+      return id;
+  }
+}
+
 const MiniRadialGauge: React.FC<{
   fraction: number | null;
   color: string;
@@ -123,7 +155,7 @@ const MiniRadialGauge: React.FC<{
           cy="17"
           r={r}
           fill="none"
-          stroke={isError ? "#ef4444" : color}
+          stroke={isError ? "var(--red)" : color}
           strokeWidth="3"
           strokeLinecap="round"
           strokeDasharray={c}
@@ -133,7 +165,7 @@ const MiniRadialGauge: React.FC<{
       </svg>
       <span
         className="pulse-ring-val"
-        style={{ color: isError ? "#ef4444" : undefined }}
+        style={{ color: isError ? "var(--red)" : undefined }}
       >
         {label}
       </span>
@@ -172,7 +204,9 @@ const DailyActivityBars: React.FC<{
         >
           {hovered ? (
             <>
-              <strong>{hovered.label === "Today" ? "Today" : hovered.date.slice(5)}</strong>
+              <strong>
+                {hovered.label === "Today" ? "Today" : hovered.date.slice(5)}
+              </strong>
               {" · "}
               {formatCompactTokens(hovered.tokens)}
               {" · "}
@@ -190,8 +224,8 @@ const DailyActivityBars: React.FC<{
         {points.map((pt, idx) => {
           const pct =
             maxTokens > 0 && pt.tokens > 0
-              ? Math.max(10, Math.round((pt.tokens / maxTokens) * 100))
-              : 4;
+              ? Math.max(6, Math.round((pt.tokens / maxTokens) * 100))
+              : 3;
           const isToday = pt.label === "Today";
           const isActive = hoveredIdx === idx;
           return (
@@ -212,7 +246,7 @@ const DailyActivityBars: React.FC<{
                 />
               </div>
               <span className="activity-bar-label">
-                {isToday ? "Now" : pt.label.slice(0, 2)}
+                {isToday ? "Today" : pt.label.slice(0, 2)}
               </span>
             </div>
           );
@@ -226,71 +260,302 @@ const BucketCard: React.FC<{
   bucket: QuotaBucket;
   stats?: BurnRateStats;
   expiring?: ExpiringQuotaInfo;
+  warnThresholdPct: number;
+  criticalThresholdPct: number;
   bento?: boolean;
-}> = React.memo(({ bucket, stats, expiring, bento = false }) => {
-  const nowMs = useMinuteClockMs();
-  const pct = Math.max(0, Math.min(100, bucket.remainingFraction * 100));
-  const color = getHealthColor(bucket.remainingFraction);
-  const segCount = bento ? SEGMENTS_BENTO : SEGMENTS_DETAILED;
-  const segIndices = bento ? SEGMENT_INDICES_BENTO : SEGMENT_INDICES_DETAILED;
-  const litCount = Math.round(bucket.remainingFraction * segCount);
+  fullWidthBento?: boolean;
+}> = React.memo(
+  ({
+    bucket,
+    stats,
+    expiring,
+    warnThresholdPct,
+    criticalThresholdPct,
+    bento = false,
+    fullWidthBento = false,
+  }) => {
+    const nowMs = useMinuteClockMs();
+    const [expanded, setExpanded] = useState(false);
 
-  const windowShort =
-    bucket.window === "5h"
-      ? "5H WINDOW"
-      : bucket.window === "weekly"
-        ? "WEEKLY CAP"
-        : bucket.window.toUpperCase();
+    const pct = Math.max(0, Math.min(100, bucket.remainingFraction * 100));
+    const color = getHealthColor(
+      bucket.remainingFraction,
+      warnThresholdPct,
+      criticalThresholdPct,
+    );
+    const sparkColor = getHealthColorHex(
+      bucket.remainingFraction,
+      warnThresholdPct,
+      criticalThresholdPct,
+    );
+    // Keep segment aspect ratio uniform: 12 segments only in 2-col grid, 20 when full-width
+    const useCompactSegs = bento && !fullWidthBento;
+    const segCount = useCompactSegs ? SEGMENTS_BENTO : SEGMENTS_DETAILED;
+    const segIndices = useCompactSegs
+      ? SEGMENT_INDICES_BENTO
+      : SEGMENT_INDICES_DETAILED;
+    const litCount = Math.round(bucket.remainingFraction * segCount);
 
-  const hoursUntilReset = useMemo(() => {
-    if (!bucket.resetTime || bucket.expired) return null;
-    const ts = Date.parse(bucket.resetTime);
-    if (Number.isNaN(ts)) return null;
-    const hrs = (ts - nowMs) / 3_600_000;
-    return hrs > 0 ? hrs : null;
-  }, [bucket.resetTime, bucket.expired, nowMs]);
+    const windowShort =
+      bucket.window === "5h"
+        ? "5H WINDOW"
+        : bucket.window === "weekly"
+          ? "WEEKLY CAP"
+          : bucket.window.toUpperCase();
 
-  const burnRate = stats?.percentPerHour ?? 0;
-  const depletesBeforeReset =
-    burnRate > 0.15 &&
-    stats?.estimatedHoursLeft !== null &&
-    stats?.estimatedHoursLeft !== undefined &&
-    hoursUntilReset !== null &&
-    stats.estimatedHoursLeft < hoursUntilReset;
+    const hoursUntilReset = useMemo(() => {
+      if (!bucket.resetTime || bucket.expired) return null;
+      const ts = Date.parse(bucket.resetTime);
+      if (Number.isNaN(ts)) return null;
+      const hrs = (ts - nowMs) / 3_600_000;
+      return hrs > 0 ? hrs : null;
+    }, [bucket.resetTime, bucket.expired, nowMs]);
 
-  const sparkPoints = useMemo(
-    () =>
-      stats && stats.sparkline.length > 0
-        ? stats.sparkline
-        : [bucket.remainingFraction, bucket.remainingFraction],
-    [stats, bucket.remainingFraction],
-  );
+    const burnRate = stats?.percentPerHour ?? 0;
+    const safePace = computeSafePacePctPerHr(
+      bucket.remainingFraction,
+      hoursUntilReset,
+    );
+    const depletesBeforeReset =
+      burnRate > 0.15 &&
+      stats?.estimatedHoursLeft !== null &&
+      stats?.estimatedHoursLeft !== undefined &&
+      hoursUntilReset !== null &&
+      stats.estimatedHoursLeft < hoursUntilReset;
 
-  if (bento) {
-    return (
+    const sparkPoints = useMemo(
+      () =>
+        stats && stats.sparkline.length > 0
+          ? stats.sparkline
+          : [bucket.remainingFraction, bucket.remainingFraction],
+      [stats, bucket.remainingFraction],
+    );
+
+    const min24h = Math.round(
+      sparkPoints.reduce((m, v) => Math.min(m, v), 1) * 100,
+    );
+    const max24h = Math.round(
+      sparkPoints.reduce((m, v) => Math.max(m, v), 0) * 100,
+    );
+
+    const analyticsDrawer = expanded && (
       <div
-        className={`bucket-card is-bento ${bucket.expired ? "is-expired" : ""} ${expiring ? "is-expiring-soon" : ""}`}
-        style={{ "--bucket-accent": color } as React.CSSProperties}
+        className="bucket-analytics-drawer"
+        onClick={(e) => e.stopPropagation()}
       >
-        <div className="bento-head">
-          <div className="bucket-pill-row">
-            <span className="bucket-window-pill">{windowShort}</span>
-            {expiring && (
-              <span
-                className={`bucket-reset-badge ${expiring.milestoneHour <= 12 ? "is-hourly" : ""}`}
-                title="Unused quota expiring soon — alerts active"
-              >
-                <BellRing size={8} />
+        <div className="analytics-metrics-row">
+          <div className="analytics-stat">
+            <span>Safe Pace</span>
+            <strong>
+              {safePace !== null ? `${safePace.toFixed(1)}%/h` : "—"}
+            </strong>
+          </div>
+          <div className="analytics-stat">
+            <span>24h Range</span>
+            <strong>
+              {min24h}%–{max24h}%
+            </strong>
+          </div>
+          <div className="analytics-stat">
+            <span>Samples</span>
+            <strong>{stats?.sampleCount ?? 1}</strong>
+          </div>
+        </div>
+        <div className="analytics-spark-large">
+          <Sparkline
+            points={sparkPoints}
+            color={sparkColor}
+            width={useCompactSegs ? 156 : 360}
+            height={38}
+            burnRatePctPerHr={burnRate}
+            hoursUntilReset={hoursUntilReset}
+          />
+        </div>
+        <div className="analytics-reset-foot">
+          <span>
+            {bucket.resetTime
+              ? formatLocalResetClock(bucket.resetTime) ?? "Scheduled reset"
+              : "No active reset window"}
+          </span>
+          {stats?.estimatedHoursLeft !== null &&
+            stats?.estimatedHoursLeft !== undefined && (
+              <span className={depletesBeforeReset ? "is-danger" : ""}>
+                Est. {formatHoursShort(stats.estimatedHoursLeft)} at current pace
               </span>
             )}
+        </div>
+      </div>
+    );
+
+    if (bento) {
+      return (
+        <div
+          className={`bucket-card is-bento ${bucket.expired ? "is-expired" : ""} ${expiring ? "is-expiring-soon" : ""} ${expanded ? "is-expanded" : ""}`}
+          style={{ "--bucket-accent": color } as React.CSSProperties}
+          role="button"
+          tabIndex={0}
+          aria-expanded={expanded}
+          onClick={() => setExpanded((v) => !v)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              setExpanded((v) => !v);
+            }
+          }}
+        >
+          <div className="bento-head">
+            <div className="bucket-pill-row">
+              <span className="bucket-window-pill">{windowShort}</span>
+              {expiring && (
+                <span
+                  className={`bucket-reset-badge ${expiring.milestoneHour <= 12 ? "is-hourly" : ""}`}
+                  title="Unused quota expiring soon — alerts active"
+                >
+                  <BellRing size={8} />
+                </span>
+              )}
+              <ChevronDown
+                size={10}
+                className={`bucket-chevron ${expanded ? "is-open" : ""}`}
+              />
+            </div>
+            <div className="bucket-pct is-bento" style={{ color }}>
+              {pct.toFixed(pct < 10 ? 1 : 0)}
+              <span className="bucket-pct-sym">%</span>
+            </div>
           </div>
-          <div className="bucket-pct is-bento" style={{ color }}>
+
+          <div
+            className={`bucket-bar-track ${useCompactSegs ? "is-bento" : ""}`}
+            aria-hidden="true"
+          >
+            {segIndices.map((idx) => {
+              const lit = idx < litCount;
+              return (
+                <span
+                  key={idx}
+                  className={`bucket-seg ${lit ? "is-lit" : ""}`}
+                  style={
+                    lit
+                      ? {
+                          backgroundColor: color,
+                          opacity: 0.45 + (0.55 * (idx + 1)) / segCount,
+                        }
+                      : undefined
+                  }
+                />
+              );
+            })}
+          </div>
+
+          <div className="bento-foot">
+            <div className="bento-meta-col">
+              <span className="bento-stat-line">
+                <Clock size={9} />
+                <CountdownText
+                  isoTime={bucket.resetTime}
+                  expired={bucket.expired}
+                  compact
+                  fallback="Idle"
+                />
+              </span>
+              <span
+                className={`bento-stat-line ${depletesBeforeReset ? "is-danger" : "is-muted"}`}
+              >
+                <Flame size={9} />
+                {burnRate > 0.15 ? (
+                  <span>
+                    -{burnRate.toFixed(1)}%/h
+                    {depletesBeforeReset ? " !" : ""}
+                  </span>
+                ) : safePace !== null ? (
+                  <span>
+                    <Gauge size={8} style={{ verticalAlign: "-1px", marginRight: 2 }} />
+                    {safePace.toFixed(0)}%/h ok
+                  </span>
+                ) : (
+                  <span>Steady</span>
+                )}
+              </span>
+            </div>
+            <div
+              className="bucket-spark-wrap is-bento"
+              title={
+                depletesBeforeReset
+                  ? "Current burn rate projects depletion before reset"
+                  : "Click card for burn-rate analytics"
+              }
+            >
+              <Sparkline
+                points={sparkPoints}
+                color={sparkColor}
+                width={64}
+                height={20}
+                burnRatePctPerHr={burnRate}
+                hoursUntilReset={hoursUntilReset}
+              />
+            </div>
+          </div>
+
+          {analyticsDrawer}
+        </div>
+      );
+    }
+
+    return (
+      <div
+        className={`bucket-card ${bucket.expired ? "is-expired" : ""} ${expiring ? "is-expiring-soon" : ""} ${expanded ? "is-expanded" : ""}`}
+        style={{ "--bucket-accent": color } as React.CSSProperties}
+        role="button"
+        tabIndex={0}
+        aria-expanded={expanded}
+        onClick={() => setExpanded((v) => !v)}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            setExpanded((v) => !v);
+          }
+        }}
+      >
+        <div className="bucket-top">
+          <div className="bucket-meta">
+            <div className="bucket-pill-row">
+              <span className="bucket-window-pill">{windowShort}</span>
+              {expiring && (
+                <span
+                  className={`bucket-reset-badge ${expiring.milestoneHour <= 12 ? "is-hourly" : ""}`}
+                  title="Unused quota expiring soon — tray reminders active"
+                >
+                  <BellRing size={9} />
+                  <span>
+                    {expiring.milestoneHour <= 12
+                      ? "HOURLY ALERT"
+                      : "USE BEFORE RESET"}
+                  </span>
+                </span>
+              )}
+              {depletesBeforeReset && (
+                <span
+                  className="bucket-deplete-badge"
+                  title="At current pace, quota is projected to hit 0% before reset"
+                >
+                  DEPLETES EARLY
+                </span>
+              )}
+              <ChevronDown
+                size={11}
+                className={`bucket-chevron ${expanded ? "is-open" : ""}`}
+              />
+            </div>
+            <span className="bucket-name">{bucket.name}</span>
+          </div>
+          <div className="bucket-pct" style={{ color }}>
             {pct.toFixed(pct < 10 ? 1 : 0)}
             <span className="bucket-pct-sym">%</span>
           </div>
         </div>
 
-        <div className="bucket-bar-track is-bento" aria-hidden="true">
+        <div className="bucket-bar-track" aria-hidden="true">
           {segIndices.map((idx) => {
             const lit = idx < litCount;
             return (
@@ -310,159 +575,56 @@ const BucketCard: React.FC<{
           })}
         </div>
 
-        <div className="bento-foot">
-          <div className="bento-meta-col">
-            <span className="bento-stat-line">
-              <Clock size={9} />
+        <div className="bucket-bottom">
+          <div className="bucket-info-col">
+            <div className="bucket-stat-line">
+              <Clock size={11} />
               <CountdownText
                 isoTime={bucket.resetTime}
                 expired={bucket.expired}
-                compact
-                fallback="Idle"
               />
-            </span>
-            <span
-              className={`bento-stat-line ${depletesBeforeReset ? "is-danger" : "is-muted"}`}
-            >
-              <Flame size={9} />
-              {burnRate > 0.15 ? (
+            </div>
+            <div className="bucket-stat-line is-muted">
+              <Flame size={11} />
+              {stats && burnRate > 0.15 ? (
                 <span>
-                  -{burnRate.toFixed(1)}%/h
-                  {depletesBeforeReset ? " !" : ""}
+                  -{burnRate.toFixed(1)}%/hr
+                  {stats.estimatedHoursLeft !== null
+                    ? ` · ~${formatHoursShort(stats.estimatedHoursLeft)} left`
+                    : ""}
                 </span>
               ) : (
-                <span>Steady</span>
+                <span>
+                  {stats && stats.sampleCount > 1
+                    ? `Steady (${stats.sampleCount} samples)`
+                    : "Collecting burn rate..."}
+                </span>
               )}
-            </span>
+            </div>
           </div>
+
           <div
-            className="bucket-spark-wrap is-bento"
+            className="bucket-spark-wrap"
             title={
               depletesBeforeReset
-                ? "Current burn rate projects depletion before reset"
-                : "Recent trend & projected trajectory"
+                ? "Dashed red line indicates projected depletion before reset"
+                : "Click card for burn-rate analytics"
             }
           >
             <Sparkline
               points={sparkPoints}
-              color={color}
-              width={64}
-              height={20}
+              color={sparkColor}
               burnRatePctPerHr={burnRate}
               hoursUntilReset={hoursUntilReset}
             />
           </div>
         </div>
+
+        {analyticsDrawer}
       </div>
     );
-  }
-
-  return (
-    <div
-      className={`bucket-card ${bucket.expired ? "is-expired" : ""} ${expiring ? "is-expiring-soon" : ""}`}
-      style={{ "--bucket-accent": color } as React.CSSProperties}
-    >
-      <div className="bucket-top">
-        <div className="bucket-meta">
-          <div className="bucket-pill-row">
-            <span className="bucket-window-pill">{windowShort}</span>
-            {expiring && (
-              <span
-                className={`bucket-reset-badge ${expiring.milestoneHour <= 12 ? "is-hourly" : ""}`}
-                title="Unused quota expiring soon — tray reminders active"
-              >
-                <BellRing size={9} />
-                <span>
-                  {expiring.milestoneHour <= 12
-                    ? "HOURLY ALERT"
-                    : "USE BEFORE RESET"}
-                </span>
-              </span>
-            )}
-            {depletesBeforeReset && (
-              <span
-                className="bucket-deplete-badge"
-                title="At current pace, quota is projected to hit 0% before reset"
-              >
-                DEPLETES EARLY
-              </span>
-            )}
-          </div>
-          <span className="bucket-name">{bucket.name}</span>
-        </div>
-        <div className="bucket-pct" style={{ color }}>
-          {pct.toFixed(pct < 10 ? 1 : 0)}
-          <span className="bucket-pct-sym">%</span>
-        </div>
-      </div>
-
-      <div className="bucket-bar-track" aria-hidden="true">
-        {segIndices.map((idx) => {
-          const lit = idx < litCount;
-          return (
-            <span
-              key={idx}
-              className={`bucket-seg ${lit ? "is-lit" : ""}`}
-              style={
-                lit
-                  ? {
-                      backgroundColor: color,
-                      opacity: 0.45 + (0.55 * (idx + 1)) / segCount,
-                    }
-                  : undefined
-              }
-            />
-          );
-        })}
-      </div>
-
-      <div className="bucket-bottom">
-        <div className="bucket-info-col">
-          <div className="bucket-stat-line">
-            <Clock size={11} />
-            <CountdownText
-              isoTime={bucket.resetTime}
-              expired={bucket.expired}
-            />
-          </div>
-          <div className="bucket-stat-line is-muted">
-            <Flame size={11} />
-            {stats && burnRate > 0.15 ? (
-              <span>
-                -{burnRate.toFixed(1)}%/hr
-                {stats.estimatedHoursLeft !== null
-                  ? ` · ~${formatHoursShort(stats.estimatedHoursLeft)} left`
-                  : ""}
-              </span>
-            ) : (
-              <span>
-                {stats && stats.sampleCount > 1
-                  ? `Steady (${stats.sampleCount} samples)`
-                  : "Collecting burn rate..."}
-              </span>
-            )}
-          </div>
-        </div>
-
-        <div
-          className="bucket-spark-wrap"
-          title={
-            depletesBeforeReset
-              ? "Dashed red line indicates projected depletion before reset"
-              : "Recent remaining quota trend & forecast"
-          }
-        >
-          <Sparkline
-            points={sparkPoints}
-            color={color}
-            burnRatePctPerHr={burnRate}
-            hoursUntilReset={hoursUntilReset}
-          />
-        </div>
-      </div>
-    </div>
-  );
-});
+  },
+);
 
 const ExpiringResetBanner: React.FC<{
   items: ExpiringQuotaInfo[];
@@ -501,6 +663,7 @@ const ExpiringResetBanner: React.FC<{
       </div>
       <div className="expiring-chip-list">
         {liveItems.map((item) => {
+          const isManual = item.providerId.startsWith("manual:");
           const shortName =
             item.providerId === "antigravity"
               ? "AGY"
@@ -514,13 +677,9 @@ const ExpiringResetBanner: React.FC<{
               key={item.bucketId}
               type="button"
               className={`expiring-chip ${filterId === item.providerId ? "is-selected" : ""}`}
-              onClick={() => {
-                if (item.providerId.startsWith("manual:")) {
-                  onJumpToManual();
-                } else {
-                  onToggleFilter(item.providerId);
-                }
-              }}
+              onClick={() =>
+                isManual ? onJumpToManual() : onToggleFilter(item.providerId)
+              }
               title={`Focus ${item.providerName} — ${item.groupName}`}
             >
               <span className="expiring-chip-name">{shortName}</span>
@@ -541,17 +700,33 @@ export const LiveProvidersTab: React.FC<LiveProvidersTabProps> = ({
   manualServices,
   burnRates,
   expiringQuotas,
+  warnThresholdPct,
+  criticalThresholdPct,
+  resetMinRemainingPct,
   resetWatchActive,
   claudeBridgeInstalled,
   refreshing,
+  refreshingProviderId,
   density,
   miniMode = false,
   filterId,
   onFilterChange,
-  onRefresh,
+  onRefreshProvider,
+  onHideProvider,
   onToggleClaudeBridge,
   onJumpToManual,
+  onJumpToCliSettings,
+  onCopyText,
 }) => {
+  const nowMs = useMinuteClockMs();
+
+  // Auto-reset orphaned filter if a provider was hidden in Settings
+  useEffect(() => {
+    if (filterId !== "all" && providers.length > 0 && !providers.some((p) => p.id === filterId)) {
+      onFilterChange("all");
+    }
+  }, [filterId, providers, onFilterChange]);
+
   const burnMap = useMemo(
     () => new Map(burnRates.map((b) => [b.bucketId, b])),
     [burnRates],
@@ -602,6 +777,10 @@ export const LiveProvidersTab: React.FC<LiveProvidersTabProps> = ({
     },
     [filterId, onFilterChange],
   );
+  const handleCopySummary = useCallback(
+    (summary: string) => onCopyText(summary, "Copied live quota summary"),
+    [onCopyText],
+  );
 
   if (providers.length === 0) {
     return (
@@ -619,12 +798,17 @@ export const LiveProvidersTab: React.FC<LiveProvidersTabProps> = ({
     filterId === "all"
       ? providers
       : providers.filter((p) => p.id === filterId);
+  const renderedProviders =
+    visibleProviders.length > 0 ? visibleProviders : providers;
 
   return (
     <div className="tab-stack">
       {/* Arsenal Pulse — 0.5-second glance strip across all live providers */}
       <div
         className="pulse-strip"
+        style={{
+          gridTemplateColumns: `repeat(${Math.min(3, providers.length)}, 1fr)`,
+        }}
         role="tablist"
         aria-label="Provider quick filter"
       >
@@ -641,24 +825,55 @@ export const LiveProvidersTab: React.FC<LiveProvidersTabProps> = ({
               : null;
           const isError = p.status !== "ok";
           const ringColor =
-            minFrac !== null ? getHealthColor(minFrac) : p.accentColor;
+            minFrac !== null
+              ? getHealthColor(minFrac, warnThresholdPct, criticalThresholdPct)
+              : p.accentColor;
           const isSelected = filterId === p.id;
           const isDimmed = filterId !== "all" && !isSelected;
+
+          // Non-redundant subtitle: nearest reset countdown or active burn rate
+          const nearestReset = activeBuckets
+            .map((b) => b.resetTime)
+            .filter((t): t is string => Boolean(t))
+            .map((t) => ({ iso: t, ts: Date.parse(t) }))
+            .filter((x) => !Number.isNaN(x.ts) && x.ts > nowMs)
+            .sort((a, b) => a.ts - b.ts)[0];
+          const maxBurn = activeBuckets.reduce(
+            (m, b) => Math.max(m, burnMap.get(b.id)?.percentPerHour ?? 0),
+            0,
+          );
+
           const subText = isError
             ? "Offline"
-            : minFrac !== null
-              ? `${Math.round(minFrac * 100)}% min`
-              : p.metrics.find((m) => m.label.includes("5h"))?.value ??
-                p.badge ??
-                "Ready";
+            : maxBurn >= 3.0
+              ? `-${maxBurn.toFixed(1)}%/h`
+              : nearestReset
+                ? `↺ ${formatCountdownCompact(nearestReset.iso, nowMs)}`
+                : p.metrics.find((m) => m.label.includes("5h"))?.value ??
+                  p.badge ??
+                  "Ready";
 
           return (
             <button
               key={p.id}
               type="button"
+              role="tab"
+              aria-selected={isSelected}
               className={`pulse-card ${isSelected ? "is-selected" : ""} ${isDimmed ? "is-dimmed" : ""}`}
               style={{ "--pulse-accent": p.accentColor } as React.CSSProperties}
               onClick={() => toggleFocus(p.id)}
+              onKeyDown={(e) => {
+                if (e.key === "ArrowRight") {
+                  e.preventDefault();
+                  const next = providers[(idx + 1) % providers.length];
+                  if (next) onFilterChange(next.id);
+                } else if (e.key === "ArrowLeft") {
+                  e.preventDefault();
+                  const prev =
+                    providers[(idx - 1 + providers.length) % providers.length];
+                  if (prev) onFilterChange(prev.id);
+                }
+              }}
               title={
                 isSelected
                   ? `Showing ${shortProviderLabel(p)} only — click or press 0 to show all`
@@ -684,19 +899,22 @@ export const LiveProvidersTab: React.FC<LiveProvidersTabProps> = ({
         })}
       </div>
 
-      {/* Tactical Agent Advisor — live optimal routing recommendation */}
+      {/* Tactical Agent Advisor — context-aware routing & safe-pace recommendation */}
       <TacticalAdvisor
         providers={providers}
         burnRates={burnRates}
         expiringQuotas={activeExpiring}
+        warnThresholdPct={warnThresholdPct}
+        resetMinRemainingPct={resetMinRemainingPct}
         activeFilterId={filterId}
         onFocusProvider={toggleFocus}
         onJumpToManual={onJumpToManual}
+        onCopyStatus={handleCopySummary}
       />
 
       {!miniMode && (
         <>
-          {/* Reset Horizon — logarithmic visual timeline of all active reset windows */}
+          {/* Reset Horizon — collapsible logarithmic visual timeline of all active reset windows */}
           {filterId === "all" && (
             <ResetHorizon
               providers={providers}
@@ -752,8 +970,10 @@ export const LiveProvidersTab: React.FC<LiveProvidersTabProps> = ({
             />
           )}
 
-      {visibleProviders.map((provider) => {
+      {renderedProviders.map((provider) => {
         const isOk = provider.status === "ok";
+        const isCardRefreshing =
+          refreshing || refreshingProviderId === provider.id;
         return (
           <section
             key={provider.id}
@@ -787,11 +1007,14 @@ export const LiveProvidersTab: React.FC<LiveProvidersTabProps> = ({
               <button
                 type="button"
                 className="mini-action-btn"
-                onClick={onRefresh}
-                disabled={refreshing}
-                title={`Refresh ${provider.name} now`}
+                onClick={() => onRefreshProvider(provider.id)}
+                disabled={isCardRefreshing}
+                title={`Refresh ${provider.name} only`}
               >
-                <RefreshCw size={12} className={refreshing ? "spin" : ""} />
+                <RefreshCw
+                  size={12}
+                  className={isCardRefreshing ? "spin" : ""}
+                />
               </button>
             </div>
 
@@ -801,12 +1024,44 @@ export const LiveProvidersTab: React.FC<LiveProvidersTabProps> = ({
                 <div className="error-text">
                   <strong>Unable to fetch {provider.name} usage</strong>
                   <span>{provider.error ?? "Unknown error"}</span>
+                  <div className="error-quick-actions">
+                    <button
+                      type="button"
+                      className="error-chip-btn"
+                      onClick={() =>
+                        onCopyText(
+                          installHintForProvider(provider.id),
+                          `Copied ${provider.name} command`,
+                        )
+                      }
+                    >
+                      <Copy size={10} />
+                      <span>Copy CLI cmd</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="error-chip-btn"
+                      onClick={onJumpToCliSettings}
+                    >
+                      <Settings size={10} />
+                      <span>CLI Settings</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="error-chip-btn"
+                      onClick={() => onHideProvider(provider.id)}
+                      title={`Hide ${provider.name} from Live Quota (re-enable anytime in Settings)`}
+                    >
+                      <EyeOff size={10} />
+                      <span>Hide</span>
+                    </button>
+                  </div>
                 </div>
                 <button
                   type="button"
                   className="retry-btn"
-                  onClick={onRefresh}
-                  disabled={refreshing}
+                  onClick={() => onRefreshProvider(provider.id)}
+                  disabled={isCardRefreshing}
                 >
                   Retry
                 </button>
@@ -864,7 +1119,10 @@ export const LiveProvidersTab: React.FC<LiveProvidersTabProps> = ({
                           bucket={bucket}
                           stats={burnMap.get(bucket.id)}
                           expiring={expiringMap.get(bucket.id)}
+                          warnThresholdPct={warnThresholdPct}
+                          criticalThresholdPct={criticalThresholdPct}
                           bento={isBento}
+                          fullWidthBento={isBento && !useTwoCol}
                         />
                       ))}
                     </div>

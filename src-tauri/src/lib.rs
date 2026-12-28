@@ -6,6 +6,7 @@ mod storage;
 mod tray_icon;
 
 use std::io::Write;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
@@ -13,6 +14,8 @@ use chrono::Utc;
 use tauri::menu::Submenu;
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+#[cfg(target_os = "macos")]
+use tauri::window::{Effect, EffectState, EffectsBuilder};
 use tauri::{
     AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, Rect, RunEvent, WebviewWindow,
     WindowEvent,
@@ -24,18 +27,23 @@ use uuid::Uuid;
 
 use crate::models::{
     AppSettings, BackupPayload, DashboardPayload, ManualService, ManualServiceInput,
+    PathValidationResult,
 };
 use crate::monitor::{
-    check_manual_service_alert, dispatch_notification, evaluate_manual_reminders_now, poll_once,
-    poll_single_provider, spawn_background_poller, sync_on_flyout_open, update_tray_appearance,
-    AppState, TrayMenuHandles, ACTION_TYPE_QUOTA_ALERT, EVENT_STATE_UPDATED,
-    EVENT_VISIBILITY_CHANGED, TRAY_ID,
+    check_manual_service_alert, dispatch_notification, evaluate_manual_reminders_now, is_snoozed,
+    poll_once, poll_single_provider, spawn_background_poller, sync_manual_service_by_id,
+    sync_on_flyout_open, update_tray_appearance, AppState, TrayMenuHandles,
+    ACTION_TYPE_QUOTA_ALERT, EVENT_STATE_UPDATED, EVENT_VISIBILITY_CHANGED, TRAY_ID,
 };
 use crate::providers::claude::{install_bridge_plugin, remove_bridge_plugin};
 use crate::providers::codex::{shutdown_codex_client, shutdown_codex_client_sync};
-use crate::providers::{collect_cli_diagnostics, invalidate_cli_cache};
+use crate::providers::manual_sync::{delete_api_key, has_api_key, store_api_key};
+use crate::providers::{
+    collect_cli_diagnostics, expand_tilde, format_display_path, invalidate_cli_cache,
+    is_executable_file,
+};
 use crate::sound::{cleanup_sound, play_notification_sound, SoundCue};
-use crate::storage::AppStorage;
+use crate::storage::{compute_burn_rates, AppStorage};
 use crate::tray_icon::render_quota_tray_icon;
 
 const MENU_SUMMARY: &str = "summary";
@@ -45,13 +53,178 @@ const MENU_REFRESH: &str = "refresh";
 const MENU_NOTIFICATIONS: &str = "notifications";
 const MENU_SOUND: &str = "sound";
 const MENU_RESET_REMINDERS: &str = "reset_reminders";
+const MENU_SNOOZE: &str = "snooze_2h";
 const MENU_AUTOSTART: &str = "autostart";
 const MENU_QUIT: &str = "quit";
+
+fn apply_window_theme_effects(window: &WebviewWindow, theme: &str, windows_acrylic: bool) {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = windows_acrylic;
+        if theme == "glass" {
+            let effects = EffectsBuilder::new()
+                .effect(Effect::HudWindow)
+                .state(EffectState::Active)
+                .radius(12.0)
+                .build();
+            let _ = window.set_effects(effects);
+        } else {
+            let _ = window.set_effects(None);
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        apply_windows11_theme_chrome(window, theme, windows_acrylic);
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = (window, theme, windows_acrylic);
+    }
+}
+
+fn height_for_preset(preset: &str) -> f64 {
+    match preset {
+        "compact" => 540.0,
+        "tall" => 780.0,
+        _ => 660.0,
+    }
+}
+
+fn apply_window_height_preset(window: &WebviewWindow, preset: &str) {
+    let target_h = height_for_preset(preset);
+    let _ = window.set_size(LogicalSize::new(440.0, target_h));
+}
+
+/// Detects Windows 11+ (build >= 22000) accurately via `ntdll!RtlGetVersion`.
+/// On Windows 10 (e.g. 19045), Win11 DWM Acrylic / rounded-corner attributes are
+/// unavailable or stutter in DWM, so we skip them cleanly for crisp 100Hz rendering.
+#[cfg(target_os = "windows")]
+fn is_windows11_or_newer() -> bool {
+    use std::sync::OnceLock;
+    static IS_WIN11: OnceLock<bool> = OnceLock::new();
+    *IS_WIN11.get_or_init(|| {
+        #[repr(C)]
+        struct RtlOsVersionInfoW {
+            dw_os_version_info_size: u32,
+            dw_major_version: u32,
+            dw_minor_version: u32,
+            dw_build_number: u32,
+            dw_platform_id: u32,
+            sz_csd_version: [u16; 128],
+        }
+        #[link(name = "ntdll")]
+        extern "system" {
+            fn RtlGetVersion(lp_version_information: *mut RtlOsVersionInfoW) -> i32;
+        }
+        let mut info = RtlOsVersionInfoW {
+            dw_os_version_info_size: std::mem::size_of::<RtlOsVersionInfoW>() as u32,
+            dw_major_version: 0,
+            dw_minor_version: 0,
+            dw_build_number: 0,
+            dw_platform_id: 0,
+            sz_csd_version: [0; 128],
+        };
+        let status = unsafe { RtlGetVersion(&mut info) };
+        status == 0 && (info.dw_major_version > 10 || info.dw_build_number >= 22_000)
+    })
+}
+
+/// Trims the current process's idle working set on Windows after hiding to the tray.
+#[cfg(target_os = "windows")]
+fn trim_process_working_set() {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> isize;
+        fn SetProcessWorkingSetSizeEx(
+            h_process: isize,
+            dw_minimum_working_set_size: usize,
+            dw_maximum_working_set_size: usize,
+            flags: u32,
+        ) -> i32;
+    }
+    unsafe {
+        let _ = SetProcessWorkingSetSizeEx(GetCurrentProcess(), usize::MAX, usize::MAX, 0);
+    }
+}
+
+/// Switches WebView2 between active normal mode and low-memory suspended tray-idle mode
+/// using `ICoreWebView2_19::SetMemoryUsageTargetLevel` + `ICoreWebView2_3::TrySuspend`/`Resume`.
+#[cfg(target_os = "windows")]
+fn set_webview_idle_mode(window: &WebviewWindow, suspend: bool) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        ICoreWebView2_19, ICoreWebView2_3, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
+        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
+    };
+    use webview2_com::TrySuspendCompletedHandler;
+    use windows_core::Interface;
+
+    let _ = window.with_webview(move |platform_webview| unsafe {
+        let controller = platform_webview.controller();
+        let Ok(core) = controller.CoreWebView2() else {
+            return;
+        };
+
+        if suspend {
+            if let Ok(wv19) = core.cast::<ICoreWebView2_19>() {
+                let _ = wv19.SetMemoryUsageTargetLevel(
+                    COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
+                );
+            }
+            if let Ok(wv3) = core.cast::<ICoreWebView2_3>() {
+                let handler = TrySuspendCompletedHandler::create(Box::new(|_hr, _ok| Ok(())));
+                let _ = wv3.TrySuspend(&handler);
+            }
+        } else {
+            if let Ok(wv3) = core.cast::<ICoreWebView2_3>() {
+                let _ = wv3.Resume();
+            }
+            if let Ok(wv19) = core.cast::<ICoreWebView2_19>() {
+                let _ = wv19.SetMemoryUsageTargetLevel(
+                    COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
+                );
+            }
+        }
+    });
+
+    if suspend {
+        trim_process_working_set();
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn set_webview_idle_mode(_window: &WebviewWindow, _suspend: bool) {}
+
+fn schedule_idle_suspend(app: &AppHandle, delay_secs: u64) {
+    let state = app.state::<AppState>();
+    let gen = state.suspend_gen.fetch_add(1, Ordering::AcqRel) + 1;
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(delay_secs)).await;
+        let state = handle.state::<AppState>();
+        if state.window_visible.load(Ordering::Acquire)
+            || state.suspend_gen.load(Ordering::Acquire) != gen
+        {
+            return;
+        }
+        let main_handle = handle.clone();
+        let _ = handle.run_on_main_thread(move || {
+            let state = main_handle.state::<AppState>();
+            if state.window_visible.load(Ordering::Acquire)
+                || state.suspend_gen.load(Ordering::Acquire) != gen
+            {
+                return;
+            }
+            if let Some(window) = main_handle.get_webview_window("main") {
+                set_webview_idle_mode(&window, true);
+            }
+        });
+    });
+}
 
 /// Applies hardware-accelerated Windows 11 rounded corners (`DWMWCP_ROUND = 2`),
 /// native DWM dark/light chrome, theme-matched border color, and optional Windows 11
 /// Acrylic backdrop (`DWMSBT_TRANSIENTWINDOW = 3`) to our frameless tray flyout HWND.
-/// Safely no-ops on older Windows versions.
+/// On Windows 10 (build < 22000), skips Win11-only attributes & Acrylic to avoid DWM stutter.
 #[cfg(target_os = "windows")]
 fn apply_windows11_theme_chrome(window: &WebviewWindow, resolved_theme: &str, acrylic: bool) {
     #[repr(C)]
@@ -82,6 +255,7 @@ fn apply_windows11_theme_chrome(window: &WebviewWindow, resolved_theme: &str, ac
         const DWMSBT_NONE: u32 = 1;
         const DWMSBT_TRANSIENTWINDOW: u32 = 3;
 
+        let is_win11 = is_windows11_or_newer();
         let is_light = resolved_theme == "light";
         let dark_mode: u32 = if is_light { 0 } else { 1 };
         // COLORREF format: 0x00BBGGRR
@@ -92,14 +266,15 @@ fn apply_windows11_theme_chrome(window: &WebviewWindow, resolved_theme: &str, ac
             "cyber" => 0x00B8_36_8E,    // neon violet-magenta rim
             _ => 0x0033_27_1E,          // obsidian slate rim
         };
-        let acrylic_active = acrylic && matches!(resolved_theme, "glass" | "cyber");
+        let acrylic_active = is_win11 && acrylic && matches!(resolved_theme, "glass" | "cyber");
         let backdrop_type: u32 = if acrylic_active {
             DWMSBT_TRANSIENTWINDOW
         } else {
             DWMSBT_NONE
         };
 
-        // Enable WebView2 alpha channel when Acrylic is active so Windows 11 backdrop shows through
+        // Enable WebView2 alpha channel ONLY when Win11 Acrylic is active; keep opaque on Win10
+        // so DirectComposition avoids per-pixel alpha blending overhead on every frame.
         let bg = if acrylic_active {
             tauri::window::Color(0, 0, 0, 0)
         } else if is_light {
@@ -109,8 +284,6 @@ fn apply_windows11_theme_chrome(window: &WebviewWindow, resolved_theme: &str, ac
         };
         let _ = window.set_background_color(Some(bg));
 
-        // Extend DWM glass sheet across frameless client area when Acrylic is active;
-        // restore 1px bottom margin when off to preserve native drop shadow without halo.
         let margins = if acrylic_active {
             Margins {
                 cx_left_width: -1,
@@ -131,28 +304,30 @@ fn apply_windows11_theme_chrome(window: &WebviewWindow, resolved_theme: &str, ac
             let _ = DwmExtendFrameIntoClientArea(hwnd.0 as isize, &margins);
             let _ = DwmSetWindowAttribute(
                 hwnd.0 as isize,
-                DWMWA_WINDOW_CORNER_PREFERENCE,
-                (&DWMWCP_ROUND as *const u32).cast(),
-                std::mem::size_of::<u32>() as u32,
-            );
-            let _ = DwmSetWindowAttribute(
-                hwnd.0 as isize,
                 DWMWA_USE_IMMERSIVE_DARK_MODE,
                 (&dark_mode as *const u32).cast(),
                 std::mem::size_of::<u32>() as u32,
             );
-            let _ = DwmSetWindowAttribute(
-                hwnd.0 as isize,
-                DWMWA_BORDER_COLOR,
-                (&border_color as *const u32).cast(),
-                std::mem::size_of::<u32>() as u32,
-            );
-            let _ = DwmSetWindowAttribute(
-                hwnd.0 as isize,
-                DWMWA_SYSTEMBACKDROP_TYPE,
-                (&backdrop_type as *const u32).cast(),
-                std::mem::size_of::<u32>() as u32,
-            );
+            if is_win11 {
+                let _ = DwmSetWindowAttribute(
+                    hwnd.0 as isize,
+                    DWMWA_WINDOW_CORNER_PREFERENCE,
+                    (&DWMWCP_ROUND as *const u32).cast(),
+                    std::mem::size_of::<u32>() as u32,
+                );
+                let _ = DwmSetWindowAttribute(
+                    hwnd.0 as isize,
+                    DWMWA_BORDER_COLOR,
+                    (&border_color as *const u32).cast(),
+                    std::mem::size_of::<u32>() as u32,
+                );
+                let _ = DwmSetWindowAttribute(
+                    hwnd.0 as isize,
+                    DWMWA_SYSTEMBACKDROP_TYPE,
+                    (&backdrop_type as *const u32).cast(),
+                    std::mem::size_of::<u32>() as u32,
+                );
+            }
         }
     }
 }
@@ -266,6 +441,10 @@ fn resolve_tray_rect(app: &AppHandle, tray_rect: Option<Rect>) -> Option<Rect> {
 
 fn show_flyout(app: &AppHandle, tray_rect: Option<Rect>) {
     if let Some(window) = app.get_webview_window("main") {
+        let state = app.state::<AppState>();
+        state.suspend_gen.fetch_add(1, Ordering::AcqRel);
+        state.window_visible.store(true, Ordering::Release);
+        set_webview_idle_mode(&window, false);
         let resolved_rect = resolve_tray_rect(app, tray_rect);
         position_flyout_window(&window, resolved_rect);
         let _ = window.show();
@@ -278,8 +457,11 @@ fn show_flyout(app: &AppHandle, tray_rect: Option<Rect>) {
 
 fn hide_flyout(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
-        let _ = window.hide();
+        let state = app.state::<AppState>();
+        state.window_visible.store(false, Ordering::Release);
         let _ = app.emit(EVENT_VISIBILITY_CHANGED, false);
+        let _ = window.hide();
+        schedule_idle_suspend(app, 4);
     }
 }
 
@@ -326,15 +508,274 @@ async fn refresh_now(app: AppHandle) -> Result<DashboardPayload, String> {
     Ok(poll_once(&app).await)
 }
 
+#[tauri::command]
+async fn refresh_provider(app: AppHandle, provider_id: String) -> Result<DashboardPayload, String> {
+    invalidate_cli_cache();
+    Ok(poll_single_provider(&app, &provider_id).await)
+}
+
+#[tauri::command]
+async fn validate_cli_path(path: String) -> Result<PathValidationResult, String> {
+    tokio::task::spawn_blocking(move || {
+        let trimmed = path.trim();
+        if trimmed.is_empty() {
+            return PathValidationResult {
+                exists: false,
+                executable: false,
+                resolved_path: String::new(),
+            };
+        }
+        let expanded = expand_tilde(trimmed);
+        let exists = expanded.exists();
+        let executable = is_executable_file(&expanded);
+        PathValidationResult {
+            exists,
+            executable,
+            resolved_path: format_display_path(&expanded),
+        }
+    })
+    .await
+    .map_err(|e| format!("Path validation failed: {}", e))
+}
+
+/// Opens a native Win32 file picker via `comdlg32.dll!GetOpenFileNameW` (< 10 ms,
+/// zero PowerShell / .NET CLR cold-start overhead).
+#[cfg(target_os = "windows")]
+fn windows_open_file_dialog(title: &str, filter_pairs: &[(&str, &str)]) -> Option<String> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use std::ptr;
+
+    #[repr(C)]
+    struct OpenFileNameW {
+        l_struct_size: u32,
+        hwnd_owner: isize,
+        h_instance: isize,
+        lpstr_filter: *const u16,
+        lpstr_custom_filter: *mut u16,
+        n_max_cust_filter: u32,
+        n_filter_index: u32,
+        lpstr_file: *mut u16,
+        n_max_file: u32,
+        lpstr_file_title: *mut u16,
+        n_max_file_title: u32,
+        lpstr_initial_dir: *const u16,
+        lpstr_title: *const u16,
+        flags: u32,
+        n_file_offset: u16,
+        n_file_extension: u16,
+        lpstr_def_ext: *const u16,
+        l_cust_data: isize,
+        lpfn_hook: isize,
+        lp_template_name: *const u16,
+        pv_reserved: *mut std::ffi::c_void,
+        dw_reserved: u32,
+        flags_ex: u32,
+    }
+
+    #[link(name = "comdlg32")]
+    extern "system" {
+        fn GetOpenFileNameW(lpofn: *mut OpenFileNameW) -> i32;
+    }
+
+    const OFN_PATHMUSTEXIST: u32 = 0x0000_0800;
+    const OFN_FILEMUSTEXIST: u32 = 0x0000_1000;
+    const OFN_NOCHANGEDIR: u32 = 0x0000_0008;
+    const OFN_EXPLORER: u32 = 0x0008_0000;
+
+    let mut filter_utf16: Vec<u16> = Vec::new();
+    for (desc, pattern) in filter_pairs {
+        filter_utf16.extend(desc.encode_utf16());
+        filter_utf16.push(0);
+        filter_utf16.extend(pattern.encode_utf16());
+        filter_utf16.push(0);
+    }
+    filter_utf16.push(0);
+
+    let title_utf16: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut file_buf = vec![0u16; 32_768];
+
+    let mut ofn = OpenFileNameW {
+        l_struct_size: std::mem::size_of::<OpenFileNameW>() as u32,
+        hwnd_owner: 0,
+        h_instance: 0,
+        lpstr_filter: filter_utf16.as_ptr(),
+        lpstr_custom_filter: ptr::null_mut(),
+        n_max_cust_filter: 0,
+        n_filter_index: 1,
+        lpstr_file: file_buf.as_mut_ptr(),
+        n_max_file: file_buf.len() as u32,
+        lpstr_file_title: ptr::null_mut(),
+        n_max_file_title: 0,
+        lpstr_initial_dir: ptr::null(),
+        lpstr_title: title_utf16.as_ptr(),
+        flags: OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER,
+        n_file_offset: 0,
+        n_file_extension: 0,
+        lpstr_def_ext: ptr::null(),
+        l_cust_data: 0,
+        lpfn_hook: 0,
+        lp_template_name: ptr::null(),
+        pv_reserved: ptr::null_mut(),
+        dw_reserved: 0,
+        flags_ex: 0,
+    };
+
+    let ok = unsafe { GetOpenFileNameW(&mut ofn) };
+    if ok == 0 {
+        return None;
+    }
+    let nul_pos = file_buf
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(file_buf.len());
+    if nul_pos == 0 {
+        return None;
+    }
+    let chosen = OsString::from_wide(&file_buf[..nul_pos])
+        .to_string_lossy()
+        .trim()
+        .to_string();
+    (!chosen.is_empty()).then_some(chosen)
+}
+
+#[tauri::command]
+async fn browse_cli_path(app: AppHandle) -> Result<Option<String>, String> {
+    let state = app.state::<AppState>();
+    // Reject overlapping dialogs on rapid double-click
+    if state
+        .dialog_open
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return Ok(None);
+    }
+
+    let res = tokio::task::spawn_blocking(|| {
+        #[cfg(target_os = "macos")]
+        {
+            let out = std::process::Command::new("/usr/bin/osascript")
+                .args([
+                    "-e",
+                    r#"POSIX path of (choose file with prompt "Select CLI executable")"#,
+                ])
+                .output()
+                .map_err(|e| format!("Unable to open macOS file picker: {}", e))?;
+            if !out.status.success() {
+                return Ok(None);
+            }
+            let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            Ok((!p.is_empty()).then_some(p))
+        }
+        #[cfg(target_os = "windows")]
+        {
+            Ok(windows_open_file_dialog(
+                "Select CLI executable",
+                &[
+                    ("Executables (*.exe;*.cmd;*.bat)", "*.exe;*.cmd;*.bat"),
+                    ("All files (*.*)", "*.*"),
+                ],
+            ))
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            Ok(None)
+        }
+    })
+    .await
+    .map_err(|e| format!("File picker task failed: {}", e));
+
+    // Re-focus flyout before clearing `dialog_open` so transient blur events never hide it
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+    state.dialog_open.store(false, Ordering::Release);
+
+    res?
+}
+
+#[tauri::command]
+async fn browse_backup_json(app: AppHandle) -> Result<Option<String>, String> {
+    const MAX_BACKUP_BYTES: u64 = 5 * 1024 * 1024;
+    let state = app.state::<AppState>();
+    if state
+        .dialog_open
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return Ok(None);
+    }
+
+    let res = tokio::task::spawn_blocking(|| {
+        let chosen_path: Option<String> = {
+            #[cfg(target_os = "macos")]
+            {
+                let out = std::process::Command::new("/usr/bin/osascript")
+                    .args([
+                        "-e",
+                        r#"POSIX path of (choose file with prompt "Select AI Arsenal backup JSON" of type {"public.json", "json"})"#,
+                    ])
+                    .output()
+                    .map_err(|e| format!("Unable to open macOS file picker: {}", e))?;
+                if !out.status.success() {
+                    None
+                } else {
+                    let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    (!p.is_empty()).then_some(p)
+                }
+            }
+            #[cfg(target_os = "windows")]
+            {
+                windows_open_file_dialog(
+                    "Select AI Arsenal backup JSON",
+                    &[("JSON backups (*.json)", "*.json"), ("All files (*.*)", "*.*")],
+                )
+            }
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+            {
+                None
+            }
+        };
+
+        match chosen_path {
+            Some(path) => {
+                let meta = std::fs::metadata(&path)
+                    .map_err(|e| format!("Failed to inspect backup file: {}", e))?;
+                if meta.len() > MAX_BACKUP_BYTES {
+                    return Err("Backup file is too large (maximum 5 MB).".to_string());
+                }
+                let text = std::fs::read_to_string(&path)
+                    .map_err(|e| format!("Failed to read backup file: {}", e))?;
+                Ok(Some(text))
+            }
+            None => Ok(None),
+        }
+    })
+    .await
+    .map_err(|e| format!("Backup file picker task failed: {}", e));
+
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+    state.dialog_open.store(false, Ordering::Release);
+
+    res?
+}
+
 fn clean_settings(mut settings: AppSettings) -> AppSettings {
     settings.poll_interval_secs = settings.poll_interval_secs.clamp(15, 3600);
-    settings.warn_threshold_pct = settings.warn_threshold_pct.clamp(1, 95);
+    // Keep at least 1% separation between Critical and Warning thresholds (matches DualRangeBar)
+    settings.warn_threshold_pct = settings.warn_threshold_pct.clamp(2, 95);
     settings.critical_threshold_pct = settings
         .critical_threshold_pct
-        .clamp(1, settings.warn_threshold_pct);
+        .clamp(1, settings.warn_threshold_pct - 1);
     settings.notification_sound_volume = settings.notification_sound_volume.clamp(10, 100);
     settings.reset_reminder_min_remaining_pct =
         settings.reset_reminder_min_remaining_pct.clamp(1, 95);
+    settings.quiet_hours_start %= 24;
+    settings.quiet_hours_end %= 24;
     if !matches!(
         settings.notification_sound_style.as_str(),
         "chime" | "ping" | "radar" | "system"
@@ -347,6 +788,45 @@ fn clean_settings(mut settings: AppSettings) -> AppSettings {
     ) {
         settings.theme = "obsidian".to_string();
     }
+    if !matches!(
+        settings.menu_bar_display_mode.as_str(),
+        "icon_only" | "lowest_pct" | "multi_summary"
+    ) {
+        settings.menu_bar_display_mode = "icon_only".to_string();
+    }
+    if !matches!(
+        settings.window_height_preset.as_str(),
+        "compact" | "standard" | "tall"
+    ) {
+        settings.window_height_preset = "standard".to_string();
+    }
+    let known = ["antigravity", "codex", "claude"];
+    let mut normalized_order: Vec<String> = Vec::new();
+    for id in &settings.provider_order {
+        if known.contains(&id.as_str()) && !normalized_order.contains(id) {
+            normalized_order.push(id.clone());
+        }
+    }
+    for k in known {
+        if !normalized_order.iter().any(|x| x == k) {
+            normalized_order.push(k.to_string());
+        }
+    }
+    settings.provider_order = normalized_order;
+
+    let mut cleaned_hidden: Vec<String> = Vec::new();
+    for id in &settings.hidden_providers {
+        if known.contains(&id.as_str()) && !cleaned_hidden.contains(id) {
+            cleaned_hidden.push(id.clone());
+        }
+    }
+    // Never allow hiding all known live providers (prevents empty infinite-spinner state)
+    if cleaned_hidden.len() >= known.len() {
+        if let Some(first) = settings.provider_order.first() {
+            cleaned_hidden.retain(|id| id != first);
+        }
+    }
+    settings.hidden_providers = cleaned_hidden;
     settings
 }
 
@@ -427,6 +907,20 @@ fn sanitize_reset_at(raw: Option<String>) -> Option<String> {
     None
 }
 
+fn sanitize_cadence(cadence: Option<String>) -> Option<String> {
+    cadence.and_then(|c| match c.trim() {
+        "daily" | "weekly" | "monthly" => Some(c.trim().to_string()),
+        _ => None,
+    })
+}
+
+fn sanitize_api_provider(provider: Option<String>) -> Option<String> {
+    provider.and_then(|p| match p.trim() {
+        "openrouter" | "deepseek" => Some(p.trim().to_string()),
+        _ => None,
+    })
+}
+
 fn sanitize_unit(unit: &str) -> String {
     if matches!(unit, "percent" | "credits" | "usd" | "requests") {
         unit.to_string()
@@ -495,6 +989,11 @@ fn sanitize_backup_payload(
         if !svc.spent_this_month.is_finite() || svc.spent_this_month < 0.0 {
             svc.spent_this_month = 0.0;
         }
+        svc.reset_cadence = sanitize_cadence(svc.reset_cadence);
+        svc.api_provider = sanitize_api_provider(svc.api_provider);
+        // Keychain status is probed asynchronously off-lock in `import_backup_json`
+        svc.has_api_key = false;
+        svc.last_sync_error = None;
         svc.alert_below_pct = svc.alert_below_pct.map(|v| v.clamp(1, 95));
         if svc.updated_at.trim().is_empty() {
             svc.updated_at = now.clone();
@@ -555,7 +1054,15 @@ async fn update_settings(
         return Err(err);
     }
 
-    let (providers_snapshot, manual_snapshot, should_repoll, path_changed, tray_handles) = {
+    let (
+        providers_snapshot,
+        manual_snapshot,
+        should_repoll,
+        path_changed,
+        theme_changed,
+        height_changed,
+        tray_handles,
+    ) = {
         let mut guard = state.inner.lock().await;
         let reminder_activated =
             (!guard.settings.notifications_enabled && cleaned.notifications_enabled)
@@ -566,9 +1073,14 @@ async fn update_settings(
             || cleaned.codex_path_override != guard.settings.codex_path_override;
         let api_keys_changed = cleaned.deepseek_api_key != guard.settings.deepseek_api_key
             || cleaned.openrouter_api_key != guard.settings.openrouter_api_key;
+        let visibility_changed = cleaned.hidden_providers != guard.settings.hidden_providers;
+        let theme_changed = cleaned.theme != guard.settings.theme
+            || cleaned.windows_acrylic != guard.settings.windows_acrylic;
+        let height_changed = cleaned.window_height_preset != guard.settings.window_height_preset;
         let needs_poll = cleaned.poll_interval_secs != guard.settings.poll_interval_secs
             || paths_changed
             || api_keys_changed
+            || visibility_changed
             || reminder_activated;
 
         guard.settings = cleaned.clone();
@@ -578,9 +1090,24 @@ async fn update_settings(
             guard.manual_services.clone(),
             needs_poll,
             paths_changed,
+            theme_changed,
+            height_changed,
             guard.tray_handles.clone(),
         )
     };
+
+    if theme_changed || height_changed {
+        if let Some(window) = app.get_webview_window("main") {
+            if theme_changed {
+                apply_window_theme_effects(&window, &cleaned.theme, cleaned.windows_acrylic);
+            }
+            if height_changed {
+                apply_window_height_preset(&window, &cleaned.window_height_preset);
+                let resolved_rect = resolve_tray_rect(&app, None);
+                position_flyout_window(&window, resolved_rect);
+            }
+        }
+    }
 
     if path_changed {
         invalidate_cli_cache();
@@ -603,6 +1130,44 @@ async fn update_settings(
         state.poll_trigger.notify_one();
     }
 
+    Ok(state.build_payload(&app).await)
+}
+
+#[tauri::command]
+async fn snooze_alerts(app: AppHandle, hours: Option<u32>) -> Result<DashboardPayload, String> {
+    let state = app.state::<AppState>();
+    let _write_guard = state.write_lock.lock().await;
+    let (storage, next_settings) = {
+        let guard = state.inner.lock().await;
+        let mut next = guard.settings.clone();
+        next.snooze_until = match hours {
+            Some(h) if h > 0 => {
+                Some((Utc::now() + chrono::Duration::hours(h.min(24) as i64)).to_rfc3339())
+            }
+            _ => None,
+        };
+        (guard.storage.clone(), next)
+    };
+
+    storage.save_settings_async(next_settings.clone()).await?;
+
+    let (providers_snapshot, manual_snapshot, tray_handles) = {
+        let mut guard = state.inner.lock().await;
+        guard.settings = next_settings.clone();
+        guard.revision = guard.revision.wrapping_add(1);
+        (
+            guard.providers.clone(),
+            guard.manual_services.clone(),
+            guard.tray_handles.clone(),
+        )
+    };
+    update_tray_appearance(
+        &app,
+        &providers_snapshot,
+        &manual_snapshot,
+        &next_settings,
+        &tray_handles,
+    );
     Ok(state.build_payload(&app).await)
 }
 
@@ -640,6 +1205,7 @@ async fn upsert_manual_service(
     let state = app.state::<AppState>();
     let _write_guard = state.write_lock.lock().await;
     let now = Utc::now().to_rfc3339();
+    let mut key_to_delete: Option<String> = None;
     let (storage, services_to_save, saved_svc, reset_schedule_changed) = {
         let guard = state.inner.lock().await;
         let (cur_val, max_val) = sanitize_bounds(input.current_value, input.max_value);
@@ -660,6 +1226,12 @@ async fn upsert_manual_service(
             .filter(|&d| d > 0)
             .map(|d| d.min(90));
         let auto_renew_prompt = input.auto_renew_prompt;
+        let reset_cadence = sanitize_cadence(input.reset_cadence);
+        let next_reset_at = input
+            .next_reset_at
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && chrono::DateTime::parse_from_rfc3339(s).is_ok());
+        let api_provider = sanitize_api_provider(input.api_provider);
 
         let mut next_services = guard.manual_services.clone();
         let mut reset_schedule_changed = false;
@@ -669,6 +1241,7 @@ async fn upsert_manual_service(
                 let same_unit = existing.unit == unit;
                 let same_mode = existing.display_mode == display_mode;
                 if existing.reset_at != reset_at
+                    || existing.next_reset_at != next_reset_at
                     || existing.reminder_lead_hours != reminder_lead_hours
                     || (!existing.remind_before_reset && remind_before_reset)
                 {
@@ -695,6 +1268,17 @@ async fn upsert_manual_service(
                 } else if same_mode {
                     accumulate_monthly_spend(existing, prev_val, cur_val);
                 }
+                existing.reset_cadence = reset_cadence;
+                existing.next_reset_at = next_reset_at;
+                existing.auto_reset_enabled = input.auto_reset_enabled;
+                if existing.api_provider != api_provider {
+                    existing.last_sync_error = None;
+                    if api_provider.is_none() && existing.has_api_key {
+                        existing.has_api_key = false;
+                        key_to_delete = Some(existing.id.clone());
+                    }
+                }
+                existing.api_provider = api_provider;
                 existing.notes = input.notes;
                 existing.alert_below_pct = alert_pct;
                 existing.updated_at = now;
@@ -722,6 +1306,12 @@ async fn upsert_manual_service(
                 auto_renew_prompt,
                 spent_this_month: 0.0,
                 spent_month_key: Some(current_month_key()),
+                reset_cadence,
+                next_reset_at,
+                auto_reset_enabled: input.auto_reset_enabled,
+                api_provider,
+                has_api_key: false,
+                last_sync_error: None,
                 notes: input.notes,
                 alert_below_pct: alert_pct,
                 updated_at: now,
@@ -736,6 +1326,10 @@ async fn upsert_manual_service(
             reset_schedule_changed,
         )
     };
+
+    if let Some(orphan_id) = key_to_delete {
+        let _ = tokio::task::spawn_blocking(move || delete_api_key(&orphan_id)).await;
+    }
 
     if saved_svc.is_some() {
         storage
@@ -938,6 +1532,106 @@ async fn delete_manual_service(app: AppHandle, id: String) -> Result<DashboardPa
 }
 
 #[tauri::command]
+async fn restore_manual_service(
+    app: AppHandle,
+    mut service: ManualService,
+    index: usize,
+) -> Result<DashboardPayload, String> {
+    // Check Keychain status off-lock on a blocking pool thread
+    if service.api_provider.is_some() {
+        let sid = service.id.clone();
+        service.has_api_key = tokio::task::spawn_blocking(move || has_api_key(&sid))
+            .await
+            .unwrap_or(false);
+    }
+
+    let state = app.state::<AppState>();
+    let _write_guard = state.write_lock.lock().await;
+    let (storage, services_to_save) = {
+        let guard = state.inner.lock().await;
+        let mut next = guard.manual_services.clone();
+        if !next.iter().any(|s| s.id == service.id) {
+            let pos = index.min(next.len());
+            next.insert(pos, service);
+        }
+        (guard.storage.clone(), next)
+    };
+
+    storage
+        .save_manual_services_async(services_to_save.clone())
+        .await?;
+
+    let (providers_snap, manual_snap, settings_snap, tray_handles) = {
+        let mut guard = state.inner.lock().await;
+        guard.manual_services = services_to_save;
+        guard.revision = guard.revision.wrapping_add(1);
+        (
+            guard.providers.clone(),
+            guard.manual_services.clone(),
+            guard.settings.clone(),
+            guard.tray_handles.clone(),
+        )
+    };
+    update_tray_appearance(
+        &app,
+        &providers_snap,
+        &manual_snap,
+        &settings_snap,
+        &tray_handles,
+    );
+
+    Ok(state.build_payload(&app).await)
+}
+
+#[tauri::command]
+async fn set_manual_api_key(
+    app: AppHandle,
+    service_id: String,
+    api_key: String,
+) -> Result<DashboardPayload, String> {
+    let sid_clone = service_id.clone();
+    let stored = tokio::task::spawn_blocking(move || store_api_key(&sid_clone, &api_key))
+        .await
+        .map_err(|e| format!("Keychain task failed: {}", e))??;
+
+    let state = app.state::<AppState>();
+    let _write_guard = state.write_lock.lock().await;
+    let (storage, services_to_save) = {
+        let guard = state.inner.lock().await;
+        let mut next = guard.manual_services.clone();
+        if let Some(svc) = next.iter_mut().find(|s| s.id == service_id) {
+            svc.has_api_key = stored;
+            if !stored {
+                svc.last_sync_error = None;
+            }
+        }
+        (guard.storage.clone(), next)
+    };
+    storage
+        .save_manual_services_async(services_to_save.clone())
+        .await?;
+    {
+        let mut guard = state.inner.lock().await;
+        guard.manual_services = services_to_save;
+        guard.revision = guard.revision.wrapping_add(1);
+    }
+
+    if stored {
+        let _ = sync_manual_service_by_id(&app, &service_id).await;
+    }
+
+    Ok(state.build_payload(&app).await)
+}
+
+#[tauri::command]
+async fn sync_manual_service_now(
+    app: AppHandle,
+    service_id: String,
+) -> Result<DashboardPayload, String> {
+    sync_manual_service_by_id(&app, &service_id).await
+}
+
+#[tauri::command]
 async fn export_backup_json(app: AppHandle) -> Result<String, String> {
     let state = app.state::<AppState>();
     let guard = state.inner.lock().await;
@@ -1010,7 +1704,30 @@ async fn export_backup_to_downloads(app: AppHandle) -> Result<String, String> {
 async fn import_backup_json(app: AppHandle, json_text: String) -> Result<DashboardPayload, String> {
     let backup: BackupPayload = serde_json::from_str(&json_text)
         .map_err(|e| format!("Invalid AI Arsenal backup JSON: {}", e))?;
-    let (mut cleaned_settings, cleaned_services) = sanitize_backup_payload(backup)?;
+    let (mut cleaned_settings, mut cleaned_services) = sanitize_backup_payload(backup)?;
+
+    // Probe OS Keychain status off-lock on a blocking pool thread
+    let ids_to_probe: Vec<String> = cleaned_services
+        .iter()
+        .filter(|s| s.api_provider.is_some())
+        .map(|s| s.id.clone())
+        .collect();
+    if !ids_to_probe.is_empty() {
+        let found_keys: std::collections::HashSet<String> =
+            tokio::task::spawn_blocking(move || {
+                ids_to_probe
+                    .into_iter()
+                    .filter(|id| has_api_key(id))
+                    .collect()
+            })
+            .await
+            .unwrap_or_default();
+        for svc in &mut cleaned_services {
+            if svc.api_provider.is_some() {
+                svc.has_api_key = found_keys.contains(&svc.id);
+            }
+        }
+    }
 
     let state = app.state::<AppState>();
     let _write_guard = state.write_lock.lock().await;
@@ -1069,6 +1786,8 @@ async fn import_backup_json(app: AppHandle, json_text: String) -> Result<Dashboa
         manual_snapshot,
         should_repoll,
         path_changed,
+        theme_changed,
+        height_changed,
         tray_handles,
         reminders_to_save,
         checkins_to_save,
@@ -1084,9 +1803,16 @@ async fn import_backup_json(app: AppHandle, json_text: String) -> Result<Dashboa
             || cleaned_settings.codex_path_override != guard.settings.codex_path_override;
         let api_keys_changed = cleaned_settings.deepseek_api_key != guard.settings.deepseek_api_key
             || cleaned_settings.openrouter_api_key != guard.settings.openrouter_api_key;
+        let visibility_changed =
+            cleaned_settings.hidden_providers != guard.settings.hidden_providers;
+        let theme_changed = cleaned_settings.theme != guard.settings.theme
+            || cleaned_settings.windows_acrylic != guard.settings.windows_acrylic;
+        let height_changed =
+            cleaned_settings.window_height_preset != guard.settings.window_height_preset;
         let needs_poll = cleaned_settings.poll_interval_secs != guard.settings.poll_interval_secs
             || paths_changed
             || api_keys_changed
+            || visibility_changed
             || reminder_activated;
 
         let valid_raw_ids: std::collections::HashSet<String> =
@@ -1112,6 +1838,8 @@ async fn import_backup_json(app: AppHandle, json_text: String) -> Result<Dashboa
             guard.manual_services.clone(),
             needs_poll,
             paths_changed,
+            theme_changed,
+            height_changed,
             guard.tray_handles.clone(),
             (guard.reset_reminders_sent.len() != rem_before)
                 .then(|| guard.reset_reminders_sent.clone()),
@@ -1125,6 +1853,22 @@ async fn import_backup_json(app: AppHandle, json_text: String) -> Result<Dashboa
     }
     if let Some(chk) = checkins_to_save {
         let _ = storage.save_stale_checkins_async(chk).await;
+    }
+    if theme_changed || height_changed {
+        if let Some(window) = app.get_webview_window("main") {
+            if theme_changed {
+                apply_window_theme_effects(
+                    &window,
+                    &cleaned_settings.theme,
+                    cleaned_settings.windows_acrylic,
+                );
+            }
+            if height_changed {
+                apply_window_height_preset(&window, &cleaned_settings.window_height_preset);
+                let resolved_rect = resolve_tray_rect(&app, None);
+                position_flyout_window(&window, resolved_rect);
+            }
+        }
     }
 
     if path_changed {
@@ -1183,11 +1927,32 @@ async fn clear_usage_history(app: AppHandle) -> Result<DashboardPayload, String>
 
     {
         let mut guard = state.inner.lock().await;
-        guard.history.clear();
+        if !guard.history.is_empty() {
+            guard.last_cleared_history = Some(std::mem::take(&mut guard.history));
+        }
         guard.cached_burn_rates.clear();
         guard.revision = guard.revision.wrapping_add(1);
     }
 
+    Ok(state.build_payload(&app).await)
+}
+
+#[tauri::command]
+async fn restore_usage_history(app: AppHandle) -> Result<DashboardPayload, String> {
+    let state = app.state::<AppState>();
+    let _write_guard = state.write_lock.lock().await;
+    let (storage, restore_seq, to_restore) = {
+        let mut guard = state.inner.lock().await;
+        let seq = guard.storage.next_history_seq();
+        (guard.storage.clone(), seq, guard.last_cleared_history.take())
+    };
+    if let Some(hist) = to_restore {
+        storage.save_history_async(restore_seq, hist.clone()).await?;
+        let mut guard = state.inner.lock().await;
+        guard.cached_burn_rates = compute_burn_rates(&hist);
+        guard.history = hist;
+        guard.revision = guard.revision.wrapping_add(1);
+    }
     Ok(state.build_payload(&app).await)
 }
 
@@ -1354,6 +2119,17 @@ async fn quit_app(app: AppHandle) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Cap Tokio worker pool to 2 threads (instead of 1 per logical core) to reduce
+    // background thread stacks & context switching for a lightweight tray utility.
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(8)
+        .thread_name("arsenal-rt")
+        .enable_all()
+        .build()
+        .expect("failed to build Tokio runtime");
+    tauri::async_runtime::set(rt.handle().clone());
+
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             show_flyout(app, None);
@@ -1403,6 +2179,10 @@ pub fn run() {
                 initial_notifications_on,
                 initial_sound_on,
                 initial_reset_reminders_on,
+                initial_snoozed,
+                initial_height_preset,
+                initial_warn_pct,
+                initial_crit_pct,
             ) = {
                 let inner = app_state.inner.blocking_lock();
                 (
@@ -1412,6 +2192,10 @@ pub fn run() {
                     inner.settings.notifications_enabled,
                     inner.settings.notification_sound_enabled,
                     inner.settings.reset_reminders_enabled,
+                    is_snoozed(&inner.settings, Utc::now()),
+                    inner.settings.window_height_preset.clone(),
+                    inner.settings.warn_threshold_pct,
+                    inner.settings.critical_threshold_pct,
                 )
             };
 
@@ -1477,6 +2261,14 @@ pub fn run() {
                 initial_reset_reminders_on,
                 None::<&str>,
             )?;
+            let snooze_item = CheckMenuItem::with_id(
+                app,
+                MENU_SNOOZE,
+                "Snooze Alerts (2h)",
+                true,
+                initial_snoozed,
+                None::<&str>,
+            )?;
             let autostart_label = if cfg!(target_os = "windows") {
                 "Start with Windows"
             } else {
@@ -1504,6 +2296,7 @@ pub fn run() {
                     notifications_item: Some(notifications_item.clone()),
                     sound_item: Some(sound_item.clone()),
                     reset_reminders_item: Some(reset_reminders_item.clone()),
+                    snooze_item: Some(snooze_item.clone()),
                 };
             }
             app.manage(app_state);
@@ -1520,6 +2313,7 @@ pub fn run() {
                     &notifications_item,
                     &sound_item,
                     &reset_reminders_item,
+                    &snooze_item,
                     &autostart_item,
                     &sep2,
                     &quit_item,
@@ -1529,7 +2323,13 @@ pub fn run() {
             let autostart_item_handle = autostart_item.clone();
 
             TrayIconBuilder::with_id(TRAY_ID)
-                .icon(render_quota_tray_icon(None, false, false))
+                .icon(render_quota_tray_icon(
+                    None,
+                    false,
+                    false,
+                    initial_warn_pct,
+                    initial_crit_pct,
+                ))
                 .tooltip("AI Arsenal — Monitoring Antigravity, Codex & Claude")
                 .menu(&menu)
                 .show_menu_on_left_click(false)
@@ -1655,6 +2455,20 @@ pub fn run() {
                             let _ = handle.emit(EVENT_STATE_UPDATED, &payload);
                         });
                     }
+                    MENU_SNOOZE => {
+                        let handle = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let state = handle.state::<AppState>();
+                            let currently_snoozed = {
+                                let guard = state.inner.lock().await;
+                                is_snoozed(&guard.settings, Utc::now())
+                            };
+                            let hours = if currently_snoozed { None } else { Some(2) };
+                            if let Ok(payload) = snooze_alerts(handle.clone(), hours).await {
+                                let _ = handle.emit(EVENT_STATE_UPDATED, &payload);
+                            }
+                        });
+                    }
                     MENU_AUTOSTART => {
                         let currently = app.autolaunch().is_enabled().unwrap_or(false);
                         let next = !currently;
@@ -1723,7 +2537,8 @@ pub fn run() {
                 .build(app)?;
 
             if let Some(window) = app.get_webview_window("main") {
-                apply_windows11_theme_chrome(&window, &initial_theme, initial_acrylic);
+                apply_window_theme_effects(&window, &initial_theme, initial_acrylic);
+                apply_window_height_preset(&window, &initial_height_preset);
 
                 #[cfg(target_os = "macos")]
                 {
@@ -1747,8 +2562,11 @@ pub fn run() {
                     WindowEvent::Focused(false) => {
                         let app_clone = app_handle.clone();
                         tauri::async_runtime::spawn(async move {
+                            let state = app_clone.state::<AppState>();
+                            if state.dialog_open.load(Ordering::Acquire) {
+                                return;
+                            }
                             let should_hide = {
-                                let state = app_clone.state::<AppState>();
                                 let mut guard = state.inner.lock().await;
                                 let suppressed = guard
                                     .suppress_blur_hide_until
@@ -1782,6 +2600,9 @@ pub fn run() {
             let launched_minimized = std::env::args().any(|a| a == "--minimized");
             if !launched_minimized {
                 show_flyout(app.handle(), None);
+            } else {
+                // Suspend WebView2 & trim working set shortly after hidden `--minimized` startup
+                schedule_idle_suspend(app.handle(), 3);
             }
 
             spawn_background_poller(app.handle().clone());
@@ -1791,17 +2612,26 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_dashboard_state,
             refresh_now,
+            refresh_provider,
+            validate_cli_path,
+            browse_cli_path,
+            browse_backup_json,
             update_settings,
+            snooze_alerts,
             set_autostart,
             upsert_manual_service,
             update_manual_service_value,
             reorder_manual_services,
             delete_manual_service,
+            restore_manual_service,
+            set_manual_api_key,
+            sync_manual_service_now,
             export_backup_json,
             export_backup_to_downloads,
             import_backup_json,
             set_claude_bridge,
             clear_usage_history,
+            restore_usage_history,
             play_test_sound,
             send_test_notification,
             is_window_visible,
@@ -1868,6 +2698,12 @@ mod tests {
             auto_renew_prompt: true,
             spent_this_month: 0.0,
             spent_month_key: None,
+            reset_cadence: None,
+            next_reset_at: None,
+            auto_reset_enabled: false,
+            api_provider: None,
+            has_api_key: false,
+            last_sync_error: None,
             notes: "".to_string(),
             alert_below_pct: Some(250),
             updated_at: "".to_string(),
@@ -1891,7 +2727,7 @@ mod tests {
 
         let (settings, services) = sanitize_backup_payload(backup).unwrap();
         assert_eq!(settings.poll_interval_secs, 15);
-        assert_eq!(settings.critical_threshold_pct, 10);
+        assert_eq!(settings.critical_threshold_pct, 9);
         assert_eq!(settings.theme, "obsidian");
         assert_eq!(settings.notification_sound_style, "chime");
         assert_eq!(settings.notification_sound_volume, 75);
@@ -1912,12 +2748,23 @@ mod tests {
             notification_sound_style: "invalid-style".to_string(),
             notification_sound_volume: 0,
             reset_reminder_min_remaining_pct: 250,
+            warn_threshold_pct: 1,
+            critical_threshold_pct: 5,
+            hidden_providers: vec![
+                "antigravity".to_string(),
+                "codex".to_string(),
+                "claude".to_string(),
+            ],
             ..AppSettings::default()
         };
         let cleaned = clean_settings(dirty);
         assert_eq!(cleaned.notification_sound_style, "chime");
         assert_eq!(cleaned.notification_sound_volume, 10);
         assert_eq!(cleaned.reset_reminder_min_remaining_pct, 95);
+        assert_eq!(cleaned.warn_threshold_pct, 2);
+        assert_eq!(cleaned.critical_threshold_pct, 1);
+        assert_eq!(cleaned.hidden_providers.len(), 2);
+        assert!(!cleaned.hidden_providers.contains(&"antigravity".to_string()));
     }
 
     #[test]

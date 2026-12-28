@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from "react";
-import { Clock } from "lucide-react";
+import { ChevronDown, ChevronRight, Clock } from "lucide-react";
 import type { ManualService, ProviderSnapshot } from "../types";
 import { formatLocalResetClock } from "../utils/format";
 import { CountdownText, useMinuteClockMs } from "./ClockText";
@@ -14,6 +14,7 @@ interface ResetHorizonProps {
 interface HorizonNode {
   id: string;
   providerId: string;
+  isManual: boolean;
   providerShort: string;
   windowLabel: string;
   accentColor: string;
@@ -40,10 +41,32 @@ const TICKS = [
   { label: "7d", secs: MAX_HORIZON_SECS, pct: 100 },
 ];
 
+// 3-lane vertical stagger offsets so clustered 5h dots never collide
+const LANE_OFFSETS = [0, -6, 6];
+
 export const ResetHorizon: React.FC<ResetHorizonProps> = React.memo(
   ({ providers, manualServices = [], onFocusProvider, onJumpToManual }) => {
     const nowMs = useMinuteClockMs();
     const [hoveredId, setHoveredId] = useState<string | null>(null);
+    const [collapsed, setCollapsed] = useState<boolean>(() => {
+      try {
+        return window.localStorage.getItem("arsenal:horizon-collapsed") === "1";
+      } catch {
+        return false;
+      }
+    });
+
+    const toggleCollapsed = () => {
+      setCollapsed((prev) => {
+        const next = !prev;
+        try {
+          window.localStorage.setItem("arsenal:horizon-collapsed", next ? "1" : "0");
+        } catch {
+          // ignore
+        }
+        return next;
+      });
+    };
 
     const nodes = useMemo<HorizonNode[]>(() => {
       const raw: Omit<HorizonNode, "rowOffset">[] = [];
@@ -77,6 +100,7 @@ export const ResetHorizon: React.FC<ResetHorizonProps> = React.memo(
             raw.push({
               id: b.id,
               providerId: p.id,
+              isManual: false,
               providerShort: short,
               windowLabel: b.window === "weekly" ? "Wk" : b.window,
               accentColor: p.accentColor,
@@ -90,28 +114,43 @@ export const ResetHorizon: React.FC<ResetHorizonProps> = React.memo(
         }
       }
 
+      // Include Manual Services that have an explicit scheduled reset (`resetAt` or `nextResetAt`)
       for (const svc of manualServices) {
-        if (!svc.resetAt) continue;
-        const ts = Date.parse(svc.resetAt);
+        const effectiveResetAt = svc.resetAt ?? svc.nextResetAt ?? null;
+        if (!effectiveResetAt) continue;
+        const ts = Date.parse(effectiveResetAt);
         if (Number.isNaN(ts)) continue;
         const secsLeft = Math.floor((ts - nowMs) / 1000);
         if (secsLeft <= 0 || secsLeft > MAX_HORIZON_SECS) continue;
-        const safeMax = Math.max(1, svc.maxValue);
-        const ratio = Math.max(0, Math.min(1, svc.currentValue / safeMax));
-        const remRatio = svc.displayMode === "used" ? 1 - ratio : ratio;
+
+        const ratio = Math.max(
+          0,
+          Math.min(1, svc.currentValue / Math.max(1, svc.maxValue)),
+        );
+        const remRatio = svc.displayMode === "remaining" ? ratio : 1 - ratio;
         const remainingPct = Math.round(remRatio * 100);
         const leadSecs = Math.max(24, svc.reminderLeadHours || 24) * 3_600;
         const isUrgentUnused =
-          svc.remindBeforeReset && secsLeft <= leadSecs && remainingPct >= 10;
+          (svc.remindBeforeReset ?? true) &&
+          secsLeft <= leadSecs &&
+          remainingPct >= 10;
 
         raw.push({
           id: `manual:${svc.id}`,
-          providerId: `manual:${svc.id}`,
-          providerShort: svc.name,
-          windowLabel: "Vault",
+          providerId: svc.id,
+          isManual: true,
+          providerShort: svc.name.slice(0, 12),
+          windowLabel:
+            svc.resetCadence === "monthly"
+              ? "Mo"
+              : svc.resetCadence === "weekly"
+                ? "Wk"
+                : svc.resetCadence === "daily"
+                  ? "1d"
+                  : "Vault",
           accentColor: svc.accentColor,
           remainingPct,
-          resetTime: svc.resetAt,
+          resetTime: effectiveResetAt,
           secsLeft,
           posPct: logPositionPct(secsLeft),
           isUrgentUnused,
@@ -120,13 +159,24 @@ export const ResetHorizon: React.FC<ResetHorizonProps> = React.memo(
 
       raw.sort((a, b) => a.posPct - b.posPct);
 
-      // Gently stagger dots vertically if two sit within 4.5% horizontally
-      return raw.map((item, idx) => {
-        let rowOffset = 0;
-        if (idx > 0 && Math.abs(item.posPct - raw[idx - 1].posPct) < 4.5) {
-          rowOffset = idx % 2 === 1 ? -4 : 4;
+      // Greedy 3-lane packing so clustered dots near 5h stay cleanly separated
+      const laneLastX = [-100, -100, -100];
+      return raw.map((item) => {
+        let bestLane = 0;
+        let bestClearance = -Infinity;
+        for (let lane = 0; lane < LANE_OFFSETS.length; lane++) {
+          const clearance = item.posPct - laneLastX[lane];
+          if (clearance >= 5.5) {
+            bestLane = lane;
+            break;
+          }
+          if (clearance > bestClearance) {
+            bestClearance = clearance;
+            bestLane = lane;
+          }
         }
-        return { ...item, rowOffset };
+        laneLastX[bestLane] = item.posPct;
+        return { ...item, rowOffset: LANE_OFFSETS[bestLane] };
       });
     }, [providers, manualServices, nowMs]);
 
@@ -136,12 +186,20 @@ export const ResetHorizon: React.FC<ResetHorizonProps> = React.memo(
       (hoveredId ? nodes.find((n) => n.id === hoveredId) : null) ?? nodes[0];
 
     return (
-      <div className="horizon-card">
+      <div className={`horizon-card ${collapsed ? "is-collapsed" : ""}`}>
         <div className="horizon-head">
-          <span className="horizon-title">
+          <button
+            type="button"
+            className="horizon-toggle-btn"
+            onClick={toggleCollapsed}
+            aria-expanded={!collapsed}
+            title={collapsed ? "Expand reset timeline" : "Collapse reset timeline"}
+          >
+            {collapsed ? <ChevronRight size={11} /> : <ChevronDown size={11} />}
             <Clock size={10} />
             <span>Reset Horizon</span>
-          </span>
+            {collapsed && <span className="horizon-count">{nodes.length}</span>}
+          </button>
           <span className="horizon-readout">
             <span
               className="horizon-readout-dot"
@@ -165,70 +223,76 @@ export const ResetHorizon: React.FC<ResetHorizonProps> = React.memo(
           </span>
         </div>
 
-        <div className="horizon-track">
-          <div className="horizon-rail" />
-          <div
-            className="horizon-zone-24h"
-            style={{ width: `${TICKS[2].pct}%` }}
-            aria-hidden="true"
-          />
-          {TICKS.slice(1, -1).map((tick) => (
-            <span
-              key={tick.label}
-              className="horizon-tick-mark"
-              style={{ left: `${tick.pct}%` }}
-            />
-          ))}
-          {nodes.map((node) => {
-            const isHovered = hoveredId === node.id;
-            return (
-              <button
-                key={node.id}
-                type="button"
-                className={`horizon-node ${isHovered ? "is-hovered" : ""} ${node.isUrgentUnused ? "is-urgent" : ""}`}
-                style={
-                  {
-                    left: `${node.posPct}%`,
-                    transform: `translate(-50%, calc(-50% + ${node.rowOffset}px))`,
-                    "--node-color": node.accentColor,
-                  } as React.CSSProperties
-                }
-                onMouseEnter={() => setHoveredId(node.id)}
-                onMouseLeave={() => setHoveredId(null)}
-                onFocus={() => setHoveredId(node.id)}
-                onBlur={() => setHoveredId(null)}
-                onClick={() => {
-                  if (node.providerId.startsWith("manual:")) {
-                    onJumpToManual?.();
-                  } else {
-                    onFocusProvider(node.providerId);
-                  }
-                }}
-                aria-label={`${node.providerShort} ${node.windowLabel} resets ${formatLocalResetClock(node.resetTime)}`}
+        {!collapsed && (
+          <>
+            <div className="horizon-track">
+              <div className="horizon-rail" />
+              <div
+                className="horizon-zone-24h"
+                style={{ width: `${TICKS[2].pct}%` }}
+                aria-hidden="true"
               />
-            );
-          })}
-        </div>
+              {TICKS.slice(1, -1).map((tick) => (
+                <span
+                  key={tick.label}
+                  className="horizon-tick-mark"
+                  style={{ left: `${tick.pct}%` }}
+                />
+              ))}
+              {nodes.map((node) => {
+                const isHovered = hoveredId === node.id;
+                return (
+                  <button
+                    key={node.id}
+                    type="button"
+                    className={`horizon-node-hit ${isHovered ? "is-hovered" : ""} ${node.isUrgentUnused ? "is-urgent" : ""}`}
+                    style={
+                      {
+                        left: `${node.posPct}%`,
+                        transform: `translate(-50%, calc(-50% + ${node.rowOffset}px))`,
+                        "--node-color": node.accentColor,
+                      } as React.CSSProperties
+                    }
+                    onMouseEnter={() => setHoveredId(node.id)}
+                    onMouseLeave={() => setHoveredId(null)}
+                    onFocus={() => setHoveredId(node.id)}
+                    onBlur={() => setHoveredId(null)}
+                    onClick={() => {
+                      if (node.isManual) {
+                        onJumpToManual?.();
+                      } else {
+                        onFocusProvider(node.providerId);
+                      }
+                    }}
+                    aria-label={`${node.providerShort} ${node.windowLabel} resets ${formatLocalResetClock(node.resetTime)}`}
+                  >
+                    <span className="horizon-node-dot" />
+                  </button>
+                );
+              })}
+            </div>
 
-        <div className="horizon-labels" aria-hidden="true">
-          {TICKS.map((tick) => (
-            <span
-              key={tick.label}
-              className="horizon-tick-label"
-              style={{
-                left: `${tick.pct}%`,
-                transform:
-                  tick.pct === 0
-                    ? "translateX(0)"
-                    : tick.pct === 100
-                      ? "translateX(-100%)"
-                      : "translateX(-50%)",
-              }}
-            >
-              {tick.label}
-            </span>
-          ))}
-        </div>
+            <div className="horizon-labels" aria-hidden="true">
+              {TICKS.map((tick) => (
+                <span
+                  key={tick.label}
+                  className="horizon-tick-label"
+                  style={{
+                    left: `${tick.pct}%`,
+                    transform:
+                      tick.pct === 0
+                        ? "translateX(0)"
+                        : tick.pct === 100
+                          ? "translateX(-100%)"
+                          : "translateX(-50%)",
+                  }}
+                >
+                  {tick.label}
+                </span>
+              ))}
+            </div>
+          </>
+        )}
       </div>
     );
   },

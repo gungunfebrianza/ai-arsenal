@@ -19,6 +19,8 @@ import {
   X,
 } from "lucide-react";
 import {
+  browseBackupJson,
+  browseCliPath,
   clearUsageHistory,
   deleteManualService,
   exportBackupJson,
@@ -32,15 +34,22 @@ import {
   playTestSound,
   quitApp,
   refreshNow,
+  refreshProvider,
   reorderManualServices,
+  restoreManualService,
+  restoreUsageHistory,
   sendTestNotification,
   setAutostart,
   setClaudeBridge,
+  setManualApiKey,
   setMiniMode,
   setWindowTheme,
+  snoozeAlerts,
+  syncManualServiceNow,
   updateManualServiceValue,
   updateSettings,
   upsertManualService,
+  validateCliPath,
 } from "./api";
 import type {
   AppSettings,
@@ -60,11 +69,21 @@ import {
   type HudDensity,
 } from "./components/LiveProvidersTab";
 import { ManualServicesTab } from "./components/ManualServicesTab";
-import { SettingsTab } from "./components/SettingsTab";
+import {
+  SettingsTab,
+  type SettingsSection,
+} from "./components/SettingsTab";
 import { buildFleetStatusReport, getHealthColor } from "./utils/format";
 import { isMacOS } from "./utils/platform";
 
 type ActiveTab = "live" | "manual" | "settings";
+
+interface ToastState {
+  kind: "error" | "success";
+  message: string;
+  undoLabel?: string;
+  onUndo?: () => void;
+}
 
 const DEFAULT_SETTINGS: AppSettings = {
   pollIntervalSecs: 60,
@@ -74,9 +93,18 @@ const DEFAULT_SETTINGS: AppSettings = {
   notificationSoundVolume: 75,
   resetRemindersEnabled: true,
   resetReminderMinRemainingPct: 1,
+  quietHoursEnabled: false,
+  quietHoursStart: 23,
+  quietHoursEnd: 8,
+  snoozeUntil: null,
   warnThresholdPct: 20,
   criticalThresholdPct: 10,
   trayMetric: "lowest_all",
+  menuBarDisplayMode: "lowest_pct",
+  windowHeightPreset: "standard",
+  smartPollingEnabled: true,
+  hiddenProviders: [],
+  providerOrder: ["antigravity", "codex", "claude"],
   pinWindow: false,
   theme: "obsidian",
   globalShortcut: "Ctrl+Shift+A",
@@ -99,6 +127,8 @@ export const App: React.FC = () => {
     if (q === "manual" || q === "settings" || q === "live") return q;
     return "live";
   });
+  const [settingsSection, setSettingsSection] =
+    useState<SettingsSection>("general");
   const [hudDensity, setHudDensity] = useState<HudDensity>(() => {
     try {
       const saved = window.localStorage.getItem("arsenal:hud-density");
@@ -122,59 +152,84 @@ export const App: React.FC = () => {
     lastPollAt: null,
   });
   const [refreshing, setRefreshing] = useState(false);
+  const [refreshingProviderId, setRefreshingProviderId] = useState<
+    string | null
+  >(null);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [miniMode, setMiniModeState] = useState(false);
   const [previewTheme, setPreviewTheme] = useState<ThemeMode | null>(null);
   const [focusedManualId, setFocusedManualId] = useState<string | null>(null);
   const [windowVisible, setWindowVisible] = useState(true);
-  const [deletedUndo, setDeletedUndo] = useState<{
-    svc: ManualService;
-    index: number;
-  } | null>(null);
-  const [errorToast, setErrorToast] = useState<string | null>(null);
-  const [successToast, setSuccessToast] = useState<string | null>(null);
+  const [toast, setToast] = useState<ToastState | null>(null);
   const shellRef = useRef<HTMLDivElement>(null);
+  const mainScrollRef = useRef<HTMLElement>(null);
+  const refreshingRef = useRef(false);
+  refreshingRef.current = refreshing;
+  const pendingSettingsCountRef = useRef(0);
   const isMac = isMacOS();
 
   useEffect(() => {
     document.documentElement.classList.toggle("is-macos", isMac);
+    const hasTauri = Boolean(
+      (window as unknown as { __TAURI_INTERNALS__?: unknown })
+        .__TAURI_INTERNALS__,
+    );
+    document.documentElement.classList.toggle("is-tauri", hasTauri);
   }, [isMac]);
 
-  const applyPayload = useCallback((next: DashboardPayload) => {
-    setData((prev) => {
-      if (next.revision < prev.revision) return prev;
-      if (next.revision > 0 && next.revision === prev.revision) return prev;
-      return next;
-    });
-  }, []);
+  const applyPayload = useCallback(
+    (next: DashboardPayload, fromSettingsCommit = false) => {
+      setData((prev) => {
+        if (next.revision < prev.revision) return prev;
+        if (next.revision > 0 && next.revision === prev.revision) return prev;
+        // Prevent background poll events from flickering stale settings while an
+        // optimistic settings save is still in flight.
+        if (!fromSettingsCommit && pendingSettingsCountRef.current > 0) {
+          return { ...next, settings: prev.settings };
+        }
+        return next;
+      });
+    },
+    [],
+  );
 
   const reportError = useCallback((err: unknown) => {
-    setSuccessToast(null);
-    setErrorToast(formatIpcError(err));
+    setToast({ kind: "error", message: formatIpcError(err) });
   }, []);
 
-  const reportSuccess = useCallback((msg: string) => {
-    setErrorToast(null);
-    setSuccessToast(msg);
+  const reportSuccess = useCallback(
+    (msg: string, undo?: { label: string; onUndo: () => void }) => {
+      setToast({
+        kind: "success",
+        message: msg,
+        undoLabel: undo?.label,
+        onUndo: undo?.onUndo,
+      });
+    },
+    [],
+  );
+
+  useEffect(() => {
+    if (!toast) return;
+    const ms = toast.onUndo ? 5500 : toast.kind === "error" ? 5000 : 3400;
+    const t = window.setTimeout(() => setToast(null), ms);
+    return () => window.clearTimeout(t);
+  }, [toast]);
+
+  // Reset scroll position when switching primary tabs
+  const switchTab = useCallback((next: ActiveTab) => {
+    setTab(next);
+    if (mainScrollRef.current) {
+      mainScrollRef.current.scrollTop = 0;
+    }
   }, []);
 
-  useEffect(() => {
-    if (!errorToast) return;
-    const t = window.setTimeout(() => setErrorToast(null), 5000);
-    return () => window.clearTimeout(t);
-  }, [errorToast]);
-
-  useEffect(() => {
-    if (!successToast) return;
-    const t = window.setTimeout(() => setSuccessToast(null), 3200);
-    return () => window.clearTimeout(t);
-  }, [successToast]);
-
-  useEffect(() => {
-    if (!deletedUndo) return;
-    const t = window.setTimeout(() => setDeletedUndo(null), 5500);
-    return () => window.clearTimeout(t);
-  }, [deletedUndo]);
+  const handleSettingsSectionChange = useCallback((next: SettingsSection) => {
+    setSettingsSection(next);
+    if (mainScrollRef.current) {
+      mainScrollRef.current.scrollTop = 0;
+    }
+  }, []);
 
   // Clear any transient theme skin hover preview when switching tabs via keyboard
   useEffect(() => {
@@ -299,14 +354,17 @@ export const App: React.FC = () => {
       try {
         const payload = await action();
         applyPayload(payload);
+        return true;
       } catch (err) {
         reportError(err);
+        return false;
       }
     },
     [applyPayload, reportError],
   );
 
   const handleRefresh = useCallback(async () => {
+    if (refreshingRef.current) return;
     setRefreshing(true);
     try {
       const payload = await refreshNow();
@@ -318,9 +376,54 @@ export const App: React.FC = () => {
     }
   }, [applyPayload, reportError]);
 
+  const handleRefreshProvider = useCallback(
+    async (providerId: string) => {
+      if (refreshingRef.current || refreshingProviderId === providerId) return;
+      setRefreshingProviderId(providerId);
+      try {
+        const payload = await refreshProvider(providerId);
+        applyPayload(payload);
+      } catch (err) {
+        reportError(err);
+      } finally {
+        setRefreshingProviderId((cur) => (cur === providerId ? null : cur));
+      }
+    },
+    [applyPayload, refreshingProviderId, reportError],
+  );
+
+  // Optimistic settings update: apply immediately in UI, protect against mid-flight
+  // background poll overwrites, and resync from backend on IPC error.
   const handleUpdateSettings = useCallback(
-    (next: AppSettings) => runPayloadAction(() => updateSettings(next)),
-    [runPayloadAction],
+    async (next: AppSettings) => {
+      pendingSettingsCountRef.current += 1;
+      setData((prev) => ({ ...prev, settings: next }));
+      try {
+        const payload = await updateSettings(next);
+        pendingSettingsCountRef.current = Math.max(
+          0,
+          pendingSettingsCountRef.current - 1,
+        );
+        if (pendingSettingsCountRef.current === 0) {
+          applyPayload(payload, true);
+        }
+      } catch (err) {
+        pendingSettingsCountRef.current = Math.max(
+          0,
+          pendingSettingsCountRef.current - 1,
+        );
+        reportError(err);
+        // Re-fetch authoritative backend state on error so concurrent edits never corrupt rollback
+        getDashboardState()
+          .then((fresh) => {
+            if (pendingSettingsCountRef.current === 0) {
+              setData(fresh);
+            }
+          })
+          .catch(() => {});
+      }
+    },
+    [applyPayload, reportError],
   );
 
   const handleTogglePin = useCallback(async () => {
@@ -338,13 +441,13 @@ export const App: React.FC = () => {
   const handleToggleMiniMode = useCallback(() => {
     setMiniModeState((prev) => {
       const next = !prev;
-      if (next) setTab("live");
+      if (next) switchTab("live");
       setMiniMode(next, computeMiniHeight(data.providers.length)).catch(
         () => {},
       );
       return next;
     });
-  }, [computeMiniHeight, data.providers.length]);
+  }, [computeMiniHeight, data.providers.length, switchTab]);
 
   const openCommandPalette = useCallback(() => {
     // Expand out of Mini HUD so the full searchable command list has room
@@ -361,14 +464,17 @@ export const App: React.FC = () => {
     setMiniMode(true, computeMiniHeight(data.providers.length)).catch(() => {});
   }, [computeMiniHeight, data.providers.length, miniMode]);
 
-  const handleFocusManualService = useCallback((id: string) => {
-    if (miniMode) {
-      setMiniModeState(false);
-      setMiniMode(false).catch(() => {});
-    }
-    setTab("manual");
-    setFocusedManualId(id);
-  }, [miniMode]);
+  const handleFocusManualService = useCallback(
+    (id: string) => {
+      if (miniMode) {
+        setMiniModeState(false);
+        setMiniMode(false).catch(() => {});
+      }
+      switchTab("manual");
+      setFocusedManualId(id);
+    },
+    [miniMode, switchTab],
+  );
 
   const handleSetTheme = useCallback(
     async (theme: ThemeMode) => {
@@ -406,9 +512,36 @@ export const App: React.FC = () => {
     }
   }, [data.manualServices, data.providers, reportError, reportSuccess]);
 
+  const handleHideProvider = useCallback(
+    async (providerId: string) => {
+      const current = data.settings.hiddenProviders ?? [];
+      if (current.includes(providerId)) return;
+      const totalKnown = Math.max(
+        1,
+        data.settings.providerOrder?.length || data.providers.length || 3,
+      );
+      if (totalKnown - current.length <= 1) {
+        reportError("Keep at least one live provider enabled.");
+        return;
+      }
+      await handleUpdateSettings({
+        ...data.settings,
+        hiddenProviders: [...current, providerId],
+      });
+      reportSuccess("Provider hidden (re-enable in Settings → CLIs & Data)");
+    },
+    [
+      data.providers.length,
+      data.settings,
+      handleUpdateSettings,
+      reportError,
+      reportSuccess,
+    ],
+  );
+
   // Keyboard-first navigation: Ctrl/Cmd+K command palette, Esc hides flyout,
   // Cmd/Ctrl+1/2/3/, switches tabs, Cmd/Ctrl+R refreshes, Cmd/Ctrl+P pins,
-  // Cmd/Ctrl+Shift+C copies fleet report, and 1/2/3/0 focuses providers on Live tab
+  // Cmd/Ctrl+M toggles Mini HUD, Cmd/Ctrl+Shift+C copies fleet report, and 1-5/0 focuses providers
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.defaultPrevented) return;
@@ -438,22 +571,22 @@ export const App: React.FC = () => {
       if (mod && !e.altKey) {
         if (e.key === "1") {
           e.preventDefault();
-          setTab("live");
+          switchTab("live");
           return;
         }
         if (e.key === "2") {
           e.preventDefault();
-          setTab("manual");
+          switchTab("manual");
           return;
         }
         if (e.key === "3" || e.key === ",") {
           e.preventDefault();
-          setTab("settings");
+          switchTab("settings");
           return;
         }
         if (e.key.toLowerCase() === "r") {
           e.preventDefault();
-          handleRefresh();
+          if (!refreshingRef.current) handleRefresh();
           return;
         }
         if (e.key.toLowerCase() === "p") {
@@ -505,97 +638,144 @@ export const App: React.FC = () => {
     isMac,
     openCommandPalette,
     paletteOpen,
+    switchTab,
     tab,
   ]);
 
   const handleToggleAutostart = useCallback(
-    (enabled: boolean) => runPayloadAction(() => setAutostart(enabled)),
+    async (enabled: boolean) => {
+      setData((prev) => ({ ...prev, autostartEnabled: enabled }));
+      const ok = await runPayloadAction(() => setAutostart(enabled));
+      if (!ok) {
+        setData((prev) => ({ ...prev, autostartEnabled: !enabled }));
+      }
+    },
     [runPayloadAction],
   );
 
   const handleToggleClaudeBridge = useCallback(
-    (enabled: boolean) => runPayloadAction(() => setClaudeBridge(enabled)),
+    async (enabled: boolean) => {
+      setData((prev) => ({ ...prev, claudeBridgeInstalled: enabled }));
+      const ok = await runPayloadAction(() => setClaudeBridge(enabled));
+      if (!ok) {
+        setData((prev) => ({ ...prev, claudeBridgeInstalled: !enabled }));
+      }
+    },
+    [runPayloadAction],
+  );
+
+  const handleSnoozeAlerts = useCallback(
+    async (hours: number | null) => {
+      await runPayloadAction(() => snoozeAlerts(hours));
+    },
     [runPayloadAction],
   );
 
   const handleUpsertManual = useCallback(
-    (input: ManualServiceInput) =>
-      runPayloadAction(() => upsertManualService(input)),
+    async (input: ManualServiceInput) => {
+      await runPayloadAction(() => upsertManualService(input));
+    },
     [runPayloadAction],
   );
 
   const handleUpdateManualVal = useCallback(
-    (id: string, value: number) =>
-      runPayloadAction(() => updateManualServiceValue(id, value)),
+    async (id: string, value: number) => {
+      await runPayloadAction(() => updateManualServiceValue(id, value));
+    },
     [runPayloadAction],
   );
 
   const handleReorderManual = useCallback(
-    (orderedIds: string[]) =>
-      runPayloadAction(() => reorderManualServices(orderedIds)),
+    async (orderedIds: string[]) => {
+      // Optimistic reorder for zero-latency drag & drop
+      let snapshot: ManualService[] = [];
+      setData((prev) => {
+        snapshot = prev.manualServices;
+        const map = new Map(prev.manualServices.map((m) => [m.id, m]));
+        const next = orderedIds
+          .map((id) => map.get(id))
+          .filter((x): x is ManualService => Boolean(x));
+        return { ...prev, manualServices: next };
+      });
+      const ok = await runPayloadAction(() =>
+        reorderManualServices(orderedIds),
+      );
+      if (!ok) {
+        setData((prev) => ({ ...prev, manualServices: snapshot }));
+      }
+    },
     [runPayloadAction],
   );
 
   const handleDeleteManual = useCallback(
     async (svc: ManualService, index: number) => {
-      await runPayloadAction(() => deleteManualService(svc.id));
-      setDeletedUndo({ svc, index });
-    },
-    [runPayloadAction],
-  );
-
-  const handleUndoDelete = useCallback(async () => {
-    if (!deletedUndo) return;
-    const { svc: restore, index } = deletedUndo;
-    setDeletedUndo(null);
-    try {
-      const afterCreate = await upsertManualService({
-        id: null,
-        name: restore.name,
-        subtitle: restore.subtitle,
-        iconKey: restore.iconKey,
-        accentColor: restore.accentColor,
-        unit: restore.unit,
-        displayMode: restore.displayMode,
-        currentValue: restore.currentValue,
-        maxValue: restore.maxValue,
-        resetLabel: restore.resetLabel,
-        resetAt: restore.resetAt,
-        remindBeforeReset: restore.remindBeforeReset,
-        reminderLeadHours: restore.reminderLeadHours ?? 24,
-        dashboardUrl: restore.dashboardUrl ?? null,
-        staleCheckinDays: restore.staleCheckinDays ?? null,
-        autoRenewPrompt: restore.autoRenewPrompt ?? true,
-        notes: restore.notes,
-        alertBelowPct: restore.alertBelowPct,
+      // Optimistic delete with rollback on failure and 5.5s Undo toast on success
+      let prevServices: ManualService[] = [];
+      setData((prev) => {
+        prevServices = prev.manualServices;
+        return {
+          ...prev,
+          manualServices: prev.manualServices.filter((m) => m.id !== svc.id),
+        };
       });
-      // Re-insert restored item at its original slot if it wasn't at the end
-      const created =
-        afterCreate.manualServices[afterCreate.manualServices.length - 1];
-      if (
-        created &&
-        index >= 0 &&
-        index < afterCreate.manualServices.length - 1
-      ) {
-        const ids = afterCreate.manualServices
-          .map((s) => s.id)
-          .filter((id) => id !== created.id);
-        ids.splice(index, 0, created.id);
-        const reordered = await reorderManualServices(ids);
-        applyPayload(reordered);
-      } else {
-        applyPayload(afterCreate);
+      const ok = await runPayloadAction(() => deleteManualService(svc.id));
+      if (!ok) {
+        setData((prev) => ({ ...prev, manualServices: prevServices }));
+        return;
       }
-      reportSuccess(`Restored ${restore.name}`);
-    } catch (err) {
-      reportError(err);
-    }
-  }, [applyPayload, deletedUndo, reportError, reportSuccess]);
-
-  const handleClearHistory = useCallback(
-    () => runPayloadAction(() => clearUsageHistory()),
-    [runPayloadAction],
+      reportSuccess(`Deleted "${svc.name}"`, {
+        label: "Undo",
+        onUndo: () => {
+          setToast(null);
+          runPayloadAction(() => restoreManualService(svc, index)).then(
+            (restored) => {
+              if (restored) reportSuccess(`Restored "${svc.name}"`);
+            },
+          );
+        },
+      });
+    },
+    [reportSuccess, runPayloadAction],
   );
+
+  const handleSetManualApiKey = useCallback(
+    async (serviceId: string, apiKey: string) => {
+      const ok = await runPayloadAction(() =>
+        setManualApiKey(serviceId, apiKey),
+      );
+      if (ok) {
+        reportSuccess(
+          apiKey.trim()
+            ? "API key stored securely & synced"
+            : "API key removed from secure vault",
+        );
+      }
+    },
+    [reportSuccess, runPayloadAction],
+  );
+
+  const handleSyncManualService = useCallback(
+    async (serviceId: string) => {
+      const ok = await runPayloadAction(() => syncManualServiceNow(serviceId));
+      if (ok) reportSuccess("Balance synced");
+    },
+    [reportSuccess, runPayloadAction],
+  );
+
+  const handleClearHistory = useCallback(async () => {
+    const ok = await runPayloadAction(() => clearUsageHistory());
+    if (ok) {
+      reportSuccess("Burn-rate history cleared", {
+        label: "Undo",
+        onUndo: () => {
+          setToast(null);
+          runPayloadAction(() => restoreUsageHistory()).then((restored) => {
+            if (restored) reportSuccess("Burn-rate history restored");
+          });
+        },
+      });
+    }
+  }, [reportSuccess, runPayloadAction]);
 
   const handleExportBackup = useCallback(async () => {
     try {
@@ -654,6 +834,23 @@ export const App: React.FC = () => {
     },
     [reportError],
   );
+
+  const handleCopyText = useCallback(
+    async (text: string, label: string) => {
+      try {
+        await navigator.clipboard.writeText(text);
+        reportSuccess(label);
+      } catch {
+        reportError("Could not access clipboard");
+      }
+    },
+    [reportError, reportSuccess],
+  );
+
+  const handleJumpToCliSettings = useCallback(() => {
+    setSettingsSection("providers");
+    switchTab("settings");
+  }, [switchTab]);
 
   const isHealthy = data.providers.some((p) => p.status === "ok");
 
@@ -801,7 +998,7 @@ export const App: React.FC = () => {
             className="chrome-btn"
             onClick={handleRefresh}
             disabled={refreshing}
-            title={isMac ? "Refresh now (⌘R)" : "Refresh now (Ctrl+R)"}
+            title={isMac ? "Refresh all now (⌘R)" : "Refresh all now (Ctrl+R)"}
           >
             <RefreshCw size={13} className={refreshing ? "spin" : ""} />
           </button>
@@ -845,8 +1042,9 @@ export const App: React.FC = () => {
           <span className="nav-tab-glider" aria-hidden="true" />
           <button
             type="button"
+            aria-current={tab === "live" ? "page" : undefined}
             className={`nav-tab ${tab === "live" ? "is-active" : ""}`}
-            onClick={() => setTab("live")}
+            onClick={() => switchTab("live")}
             title={isMac ? "Live Quota (⌘1)" : "Live Quota (Ctrl+1)"}
           >
             <Activity size={13} />
@@ -854,8 +1052,9 @@ export const App: React.FC = () => {
           </button>
           <button
             type="button"
+            aria-current={tab === "manual" ? "page" : undefined}
             className={`nav-tab ${tab === "manual" ? "is-active" : ""}`}
-            onClick={() => setTab("manual")}
+            onClick={() => switchTab("manual")}
             title={isMac ? "AI Credit Vault (⌘2)" : "AI Credit Vault (Ctrl+2)"}
           >
             <SlidersHorizontal size={13} />
@@ -866,8 +1065,9 @@ export const App: React.FC = () => {
           </button>
           <button
             type="button"
+            aria-current={tab === "settings" ? "page" : undefined}
             className={`nav-tab ${tab === "settings" ? "is-active" : ""}`}
-            onClick={() => setTab("settings")}
+            onClick={() => switchTab("settings")}
             title={isMac ? "Settings (⌘,)" : "Settings (Ctrl+3)"}
           >
             <Settings size={13} />
@@ -876,84 +1076,71 @@ export const App: React.FC = () => {
         </nav>
       )}
 
-      {errorToast && (
-        <div className="error-toast" role="alert">
-          <AlertCircle size={13} />
-          <span>{errorToast}</span>
+      {toast && (
+        <div
+          className={toast.kind === "error" ? "error-toast" : "success-toast"}
+          role={toast.kind === "error" ? "alert" : "status"}
+        >
+          {toast.kind === "error" ? (
+            <AlertCircle size={13} className="toast-icon" />
+          ) : (
+            <CheckCircle2 size={13} className="toast-icon" />
+          )}
+          <span className="toast-message">{toast.message}</span>
+          {toast.onUndo && (
+            <button
+              type="button"
+              className="toast-undo-btn"
+              onClick={toast.onUndo}
+            >
+              <RotateCcw size={10} />
+              <span>{toast.undoLabel ?? "Undo"}</span>
+            </button>
+          )}
           <button
             type="button"
             className="icon-ghost-btn"
-            onClick={() => setErrorToast(null)}
-            aria-label="Dismiss error"
+            onClick={() => setToast(null)}
+            aria-label="Dismiss notification"
           >
             <X size={12} />
           </button>
         </div>
       )}
 
-      {successToast && (
-        <div className="success-toast" role="status">
-          <CheckCircle2 size={13} />
-          <span>{successToast}</span>
-          <button
-            type="button"
-            className="icon-ghost-btn"
-            onClick={() => setSuccessToast(null)}
-            aria-label="Dismiss notice"
-          >
-            <X size={12} />
-          </button>
-        </div>
-      )}
-
-      {deletedUndo && (
-        <div className="undo-toast" role="status">
-          <span>Removed {deletedUndo.svc.name}</span>
-          <button
-            type="button"
-            className="undo-toast-btn"
-            onClick={handleUndoDelete}
-          >
-            <RotateCcw size={11} />
-            <span>Undo</span>
-          </button>
-          <button
-            type="button"
-            className="icon-ghost-btn"
-            onClick={() => setDeletedUndo(null)}
-            aria-label="Dismiss undo"
-          >
-            <X size={12} />
-          </button>
-        </div>
-      )}
-
-      <main className="main-scroll">
+      <main ref={mainScrollRef} className="main-scroll">
         {(miniMode || tab === "live") && (
           <LiveProvidersTab
             providers={data.providers}
             manualServices={data.manualServices}
             burnRates={data.burnRates}
             expiringQuotas={data.expiringQuotas}
+            warnThresholdPct={data.settings.warnThresholdPct}
+            criticalThresholdPct={data.settings.criticalThresholdPct}
+            resetMinRemainingPct={data.settings.resetReminderMinRemainingPct}
             resetWatchActive={
               data.settings.notificationsEnabled &&
               data.settings.resetRemindersEnabled
             }
             claudeBridgeInstalled={data.claudeBridgeInstalled}
             refreshing={refreshing}
+            refreshingProviderId={refreshingProviderId}
             density={hudDensity}
             miniMode={miniMode}
             filterId={providerFilterId}
             onFilterChange={setProviderFilterId}
-            onRefresh={handleRefresh}
+            onRefreshProvider={handleRefreshProvider}
+            onHideProvider={handleHideProvider}
             onToggleClaudeBridge={handleToggleClaudeBridge}
             onJumpToManual={() => {
               if (miniMode) {
                 setMiniModeState(false);
                 setMiniMode(false).catch(() => {});
               }
-              setTab("manual");
+              switchTab("manual");
             }}
+            onJumpToCliSettings={handleJumpToCliSettings}
+            onCopyText={handleCopyText}
           />
         )}
 
@@ -966,27 +1153,37 @@ export const App: React.FC = () => {
             onUpdateValue={handleUpdateManualVal}
             onReorder={handleReorderManual}
             onDelete={handleDeleteManual}
+            onSetApiKey={handleSetManualApiKey}
+            onSyncService={handleSyncManualService}
           />
         )}
 
         {!miniMode && tab === "settings" && (
           <SettingsTab
             settings={data.settings}
+            providers={data.providers}
             autostartEnabled={data.autostartEnabled}
             claudeBridgeInstalled={data.claudeBridgeInstalled}
             cliDiagnostics={data.cliDiagnostics}
             rescanning={refreshing}
+            initialSection={settingsSection}
+            onSectionChange={handleSettingsSectionChange}
             onUpdateSettings={handleUpdateSettings}
             onPreviewTheme={setPreviewTheme}
+            onSnoozeAlerts={handleSnoozeAlerts}
             onToggleAutostart={handleToggleAutostart}
             onToggleClaudeBridge={handleToggleClaudeBridge}
             onRescanClis={handleRefresh}
+            onValidateCliPath={validateCliPath}
+            onBrowseCliPath={browseCliPath}
             onPlayTestSound={handlePlayTestSound}
             onSendTestAlert={handleSendTestAlert}
             onSaveBackupFile={handleSaveBackupFile}
             onCopyBackupJson={handleExportBackup}
+            onBrowseBackupJson={browseBackupJson}
             onImportBackup={handleImportBackup}
             onNotify={reportSuccess}
+            onError={reportError}
             onClearHistory={handleClearHistory}
             onQuit={quitApp}
           />

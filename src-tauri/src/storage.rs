@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fs;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -10,7 +10,8 @@ use serde::de::DeserializeOwned;
 use uuid::Uuid;
 
 use crate::models::{
-    AppSettings, BurnRateStats, HistorySample, ManualService, ProviderSnapshot, ResetReminderState,
+    AppSettings, BurnRateStats, CachedSnapshotFile, HistorySample, ManualService,
+    ProviderSnapshot, ResetReminderState,
 };
 
 /// Per-bucket cap prevents a fast-changing bucket from evicting other providers'
@@ -19,10 +20,15 @@ const MAX_SAMPLES_PER_BUCKET: usize = 1_000;
 const HISTORY_RETENTION_DAYS: i64 = 7;
 /// Minimum interval before re-recording an unchanged quota reading.
 const HISTORY_HEARTBEAT_SECS: i64 = 300;
+/// Compact the append-only JSONL history log after this many delta appends.
+const HISTORY_COMPACT_EVERY: usize = 60;
 
 #[derive(Default)]
 struct StorageIoState {
     last_history_rev: u64,
+    appends_since_compact: usize,
+    last_snapshot_sig: Option<u64>,
+    last_snapshot_written_at: Option<std::time::Instant>,
 }
 
 #[derive(Clone)]
@@ -31,7 +37,7 @@ pub struct AppStorage {
     /// Serializes disk writes across `spawn_blocking` tasks so concurrent saves
     /// never race on the target file, its `.bak` snapshot, or history revisions.
     io_state: Arc<StdMutex<StorageIoState>>,
-    /// Strictly monotonic sequence generator for `history.json` writes & clears.
+    /// Strictly monotonic sequence generator for history writes & clears.
     history_seq: Arc<AtomicU64>,
 }
 
@@ -113,6 +119,14 @@ impl AppStorage {
 
     fn history_path(&self) -> PathBuf {
         self.base_dir.join("history.json")
+    }
+
+    fn history_jsonl_path(&self) -> PathBuf {
+        self.base_dir.join("history.jsonl")
+    }
+
+    fn last_snapshot_path(&self) -> PathBuf {
+        self.base_dir.join("last_snapshot.json")
     }
 
     fn notification_state_path(&self) -> PathBuf {
@@ -288,38 +302,125 @@ impl AppStorage {
             .map_err(|e| format!("Storage task failed: {}", e))?
     }
 
+    pub fn load_last_snapshot(&self) -> Option<CachedSnapshotFile> {
+        let raw = fs::read_to_string(self.last_snapshot_path()).ok()?;
+        serde_json::from_str::<CachedSnapshotFile>(&raw).ok()
+    }
+
+    pub fn save_last_snapshot(&self, snap: &CachedSnapshotFile) -> Result<(), String> {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        for p in &snap.providers {
+            p.id.hash(&mut hasher);
+            p.status.hash(&mut hasher);
+            p.badge.hash(&mut hasher);
+            p.error.hash(&mut hasher);
+            for g in &p.groups {
+                g.id.hash(&mut hasher);
+                for b in &g.buckets {
+                    b.id.hash(&mut hasher);
+                    ((b.remaining_fraction * 10_000.0).round() as i64).hash(&mut hasher);
+                    b.reset_time.hash(&mut hasher);
+                    b.expired.hash(&mut hasher);
+                }
+            }
+            for m in &p.metrics {
+                m.label.hash(&mut hasher);
+                m.value.hash(&mut hasher);
+            }
+        }
+        let sig = hasher.finish();
+
+        let mut guard = self.io_state.lock().unwrap_or_else(|e| e.into_inner());
+        let unchanged_recently = guard.last_snapshot_sig == Some(sig)
+            && guard
+                .last_snapshot_written_at
+                .map(|t| t.elapsed() < std::time::Duration::from_secs(300))
+                .unwrap_or(false);
+        if unchanged_recently {
+            return Ok(());
+        }
+
+        Self::write_json_atomic(&self.last_snapshot_path(), snap, false, false)?;
+        guard.last_snapshot_sig = Some(sig);
+        guard.last_snapshot_written_at = Some(std::time::Instant::now());
+        Ok(())
+    }
+
+    pub async fn save_last_snapshot_async(&self, snap: CachedSnapshotFile) -> Result<(), String> {
+        let storage = self.clone();
+        tokio::task::spawn_blocking(move || storage.save_last_snapshot(&snap))
+            .await
+            .map_err(|e| format!("Snapshot cache task failed: {}", e))?
+    }
+
     pub fn load_history(&self) -> Vec<HistorySample> {
-        Self::load_json_with_recovery(&self.history_path(), false)
+        let jsonl_path = self.history_jsonl_path();
+        let mut samples: Vec<HistorySample> = if jsonl_path.exists() {
+            let mut out = Vec::new();
+            if let Ok(file) = fs::File::open(&jsonl_path) {
+                let reader = BufReader::new(file);
+                for line in reader.lines().map_while(Result::ok) {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    if let Ok(mut sample) = serde_json::from_str::<HistorySample>(trimmed) {
+                        ensure_ts_ms(&mut sample);
+                        if sample.ts_ms > 0 {
+                            out.push(sample);
+                        }
+                    }
+                }
+            }
+            out
+        } else {
+            let mut legacy: Vec<HistorySample> =
+                Self::load_json_with_recovery(&self.history_path(), false);
+            for sample in &mut legacy {
+                ensure_ts_ms(sample);
+            }
+            legacy.retain(|s| s.ts_ms > 0);
+            legacy
+        };
+
+        let cutoff_ms = (Utc::now() - Duration::days(HISTORY_RETENTION_DAYS)).timestamp_millis();
+        samples.retain(|s| s.ts_ms >= cutoff_ms);
+        enforce_per_bucket_cap(&mut samples, MAX_SAMPLES_PER_BUCKET);
+        samples
     }
 
     /// Updates `history` in memory with changed readings (or a 5-minute heartbeat),
-    /// pruning expired samples and enforcing per-bucket retention. Returns `true`
-    /// if `history` was modified and needs persistence.
+    /// pruning expired samples and enforcing per-bucket retention. Returns newly
+    /// appended samples (empty if unchanged) for fast delta persistence.
     pub fn record_snapshot_history(
         history: &mut Vec<HistorySample>,
         providers: &[ProviderSnapshot],
-    ) -> bool {
+    ) -> Vec<HistorySample> {
         let now = Utc::now();
+        let now_ms = now.timestamp_millis();
         let now_str = now.to_rfc3339();
-        let cutoff = now - Duration::days(HISTORY_RETENTION_DAYS);
+        let cutoff_ms = (now - Duration::days(HISTORY_RETENTION_DAYS)).timestamp_millis();
+        let heartbeat_ms = HISTORY_HEARTBEAT_SECS * 1_000;
 
-        // Build map of most recent sample per bucket_id for deduplication
-        let mut latest_by_bucket: HashMap<String, (DateTime<Utc>, f64)> = HashMap::new();
+        // Build map of most recent sample per bucket_id using integer `ts_ms` (zero RFC3339 parsing)
+        let mut latest_by_bucket: HashMap<&str, (i64, f64)> = HashMap::new();
         for sample in history.iter() {
-            if let Ok(dt) = DateTime::parse_from_rfc3339(&sample.timestamp) {
-                let utc = dt.with_timezone(&Utc);
-                latest_by_bucket
-                    .entry(sample.bucket_id.clone())
-                    .and_modify(|prev| {
-                        if utc > prev.0 {
-                            *prev = (utc, sample.remaining_fraction);
-                        }
-                    })
-                    .or_insert((utc, sample.remaining_fraction));
+            let ts = sample_ts_ms(sample);
+            if ts <= 0 {
+                continue;
             }
+            latest_by_bucket
+                .entry(sample.bucket_id.as_str())
+                .and_modify(|prev| {
+                    if ts > prev.0 {
+                        *prev = (ts, sample.remaining_fraction);
+                    }
+                })
+                .or_insert((ts, sample.remaining_fraction));
         }
 
-        let mut added = false;
+        let mut added: Vec<HistorySample> = Vec::new();
         for provider in providers {
             if provider.status != "ok" {
                 continue;
@@ -329,40 +430,76 @@ impl AppStorage {
                     if bucket.expired {
                         continue;
                     }
-                    let should_record = match latest_by_bucket.get(&bucket.id) {
+                    let should_record = match latest_by_bucket.get(bucket.id.as_str()) {
                         None => true,
-                        Some((prev_ts, prev_frac)) => {
+                        Some((prev_ms, prev_frac)) => {
                             let changed = (bucket.remaining_fraction - prev_frac).abs() >= 0.0005;
-                            let heartbeat_due =
-                                (now - *prev_ts).num_seconds() >= HISTORY_HEARTBEAT_SECS;
+                            let heartbeat_due = (now_ms - *prev_ms) >= heartbeat_ms;
                             changed || heartbeat_due
                         }
                     };
 
                     if should_record {
-                        history.push(HistorySample {
+                        added.push(HistorySample {
                             timestamp: now_str.clone(),
+                            ts_ms: now_ms,
                             bucket_id: bucket.id.clone(),
                             remaining_fraction: bucket.remaining_fraction,
                         });
-                        added = true;
                     }
                 }
             }
         }
 
-        if !added {
-            return false;
+        if added.is_empty() {
+            return added;
         }
 
-        history.retain(|sample| {
-            DateTime::parse_from_rfc3339(&sample.timestamp)
-                .map(|dt| dt.with_timezone(&Utc) >= cutoff)
-                .unwrap_or(false)
-        });
-
+        history.extend(added.iter().cloned());
+        history.retain(|sample| sample_ts_ms(sample) >= cutoff_ms);
         enforce_per_bucket_cap(history, MAX_SAMPLES_PER_BUCKET);
-        true
+        added
+    }
+
+    fn write_history_jsonl_atomic(path: &Path, history: &[HistorySample]) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let tmp_path = Self::unique_tmp_path(path);
+        {
+            let mut file = fs::File::create(&tmp_path).map_err(|e| e.to_string())?;
+            let mut buf = String::with_capacity(history.len() * 88);
+            for sample in history {
+                if let Ok(line) = serde_json::to_string(sample) {
+                    buf.push_str(&line);
+                    buf.push('\n');
+                }
+            }
+            file.write_all(buf.as_bytes()).map_err(|e| {
+                let _ = fs::remove_file(&tmp_path);
+                e.to_string()
+            })?;
+            file.sync_all().map_err(|e| {
+                let _ = fs::remove_file(&tmp_path);
+                e.to_string()
+            })?;
+        }
+        let mut last_err = None;
+        for attempt in 0..4 {
+            match fs::rename(&tmp_path, path) {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    last_err = Some(e);
+                    if attempt < 3 {
+                        std::thread::sleep(std::time::Duration::from_millis(15 * (attempt + 1)));
+                    }
+                }
+            }
+        }
+        let _ = fs::remove_file(&tmp_path);
+        Err(last_err
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "Failed to write history log".to_string()))
     }
 
     pub fn save_history(&self, rev: u64, history: &[HistorySample]) -> Result<(), String> {
@@ -370,11 +507,77 @@ impl AppStorage {
         if rev > 0 && rev < guard.last_history_rev {
             return Ok(());
         }
-        Self::write_json_atomic(&self.history_path(), &history, false, false)?;
+        Self::write_history_jsonl_atomic(&self.history_jsonl_path(), history)?;
+        guard.appends_since_compact = 0;
         if rev > guard.last_history_rev {
             guard.last_history_rev = rev;
         }
         Ok(())
+    }
+
+    pub fn append_history_delta(
+        &self,
+        rev: u64,
+        delta: &[HistorySample],
+        full_snapshot_for_compact: Option<&[HistorySample]>,
+    ) -> Result<(), String> {
+        let mut guard = self.io_state.lock().unwrap_or_else(|e| e.into_inner());
+        if rev > 0 && rev < guard.last_history_rev {
+            return Ok(());
+        }
+        let jsonl_path = self.history_jsonl_path();
+        let needs_compact = !jsonl_path.exists()
+            || guard.appends_since_compact + delta.len() >= HISTORY_COMPACT_EVERY;
+        if needs_compact {
+            if let Some(full) = full_snapshot_for_compact {
+                Self::write_history_jsonl_atomic(&jsonl_path, full)?;
+                let legacy = self.history_path();
+                if legacy.exists() {
+                    let _ = fs::remove_file(legacy);
+                }
+                guard.appends_since_compact = 0;
+                if rev > guard.last_history_rev {
+                    guard.last_history_rev = rev;
+                }
+                return Ok(());
+            }
+        }
+
+        if let Some(parent) = jsonl_path.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&jsonl_path)
+            .map_err(|e| e.to_string())?;
+        let mut chunk = String::with_capacity(delta.len() * 88);
+        for sample in delta {
+            if let Ok(line) = serde_json::to_string(sample) {
+                chunk.push_str(&line);
+                chunk.push('\n');
+            }
+        }
+        file.write_all(chunk.as_bytes()).map_err(|e| e.to_string())?;
+        guard.appends_since_compact += delta.len();
+        if rev > guard.last_history_rev {
+            guard.last_history_rev = rev;
+        }
+        Ok(())
+    }
+
+    pub async fn append_history_delta_async(
+        &self,
+        rev: u64,
+        delta: Vec<HistorySample>,
+        full_snapshot_for_compact: Option<Vec<HistorySample>>,
+    ) -> Result<(), String> {
+        let storage = self.clone();
+        tokio::task::spawn_blocking(move || {
+            storage.append_history_delta(rev, &delta, full_snapshot_for_compact.as_deref())
+        })
+        .await
+        .map_err(|e| format!("Storage task failed: {}", e))?
     }
 
     pub async fn save_history_async(
@@ -395,8 +598,9 @@ impl AppStorage {
         history: &mut Vec<HistorySample>,
         providers: &[ProviderSnapshot],
     ) -> bool {
-        if Self::record_snapshot_history(history, providers) {
-            let _ = self.save_history(0, history);
+        let delta = Self::record_snapshot_history(history, providers);
+        if !delta.is_empty() {
+            let _ = self.append_history_delta(0, &delta, Some(history));
             true
         } else {
             false
@@ -408,12 +612,12 @@ impl AppStorage {
         if rev > 0 && rev < guard.last_history_rev {
             return Ok(());
         }
-        Self::write_json_atomic(
-            &self.history_path(),
-            &Vec::<HistorySample>::new(),
-            false,
-            false,
-        )?;
+        Self::write_history_jsonl_atomic(&self.history_jsonl_path(), &[])?;
+        let legacy = self.history_path();
+        if legacy.exists() {
+            let _ = fs::remove_file(legacy);
+        }
+        guard.appends_since_compact = 0;
         if rev > guard.last_history_rev {
             guard.last_history_rev = rev;
         }
@@ -497,29 +701,49 @@ fn enforce_per_bucket_cap(history: &mut Vec<HistorySample>, max_per_bucket: usiz
     });
 }
 
-pub fn compute_burn_rates(history: &[HistorySample]) -> Vec<BurnRateStats> {
-    let mut by_bucket: HashMap<&str, Vec<(DateTime<Utc>, f64)>> = HashMap::new();
-    for sample in history {
+fn ensure_ts_ms(sample: &mut HistorySample) {
+    if sample.ts_ms == 0 {
         if let Ok(dt) = DateTime::parse_from_rfc3339(&sample.timestamp) {
+            sample.ts_ms = dt.with_timezone(&Utc).timestamp_millis();
+        }
+    }
+}
+
+fn sample_ts_ms(sample: &HistorySample) -> i64 {
+    if sample.ts_ms > 0 {
+        sample.ts_ms
+    } else {
+        DateTime::parse_from_rfc3339(&sample.timestamp)
+            .map(|dt| dt.with_timezone(&Utc).timestamp_millis())
+            .unwrap_or(0)
+    }
+}
+
+pub fn compute_burn_rates(history: &[HistorySample]) -> Vec<BurnRateStats> {
+    let mut by_bucket: HashMap<&str, Vec<(i64, f64)>> = HashMap::new();
+    for sample in history {
+        let ts = sample_ts_ms(sample);
+        if ts > 0 {
             by_bucket
                 .entry(sample.bucket_id.as_str())
                 .or_default()
-                .push((dt.with_timezone(&Utc), sample.remaining_fraction));
+                .push((ts, sample.remaining_fraction));
         }
     }
 
-    let now = Utc::now();
-    let window_start = now - Duration::hours(3);
+    let now_ms = Utc::now().timestamp_millis();
+    let window_start_ms = now_ms - 3 * 3_600_000;
+    let recent_24h_ms = now_ms - 24 * 3_600_000;
 
     let mut stats = Vec::new();
     for (bucket_id, mut points) in by_bucket {
-        points.sort_by_key(|(dt, _)| *dt);
+        points.sort_unstable_by_key(|(ts, _)| *ts);
         let sample_count = points.len();
 
-        let recent_24h: Vec<(DateTime<Utc>, f64)> = points
+        let recent_24h: Vec<(i64, f64)> = points
             .iter()
             .copied()
-            .filter(|(dt, _)| *dt >= now - Duration::hours(24))
+            .filter(|(ts, _)| *ts >= recent_24h_ms)
             .collect();
         let source = if recent_24h.len() >= 2 {
             &recent_24h
@@ -528,10 +752,10 @@ pub fn compute_burn_rates(history: &[HistorySample]) -> Vec<BurnRateStats> {
         };
         let sparkline = downsample_points(source, 24);
 
-        let recent_window: Vec<(DateTime<Utc>, f64)> = points
+        let recent_window: Vec<(i64, f64)> = points
             .iter()
             .copied()
-            .filter(|(dt, _)| *dt >= window_start)
+            .filter(|(ts, _)| *ts >= window_start_ms)
             .collect();
 
         let mut total_drop_pct = 0.0_f64;
@@ -539,7 +763,7 @@ pub fn compute_burn_rates(history: &[HistorySample]) -> Vec<BurnRateStats> {
         for pair in recent_window.windows(2) {
             let (t0, f0) = pair[0];
             let (t1, f1) = pair[1];
-            let dt_hours = (t1 - t0).num_milliseconds() as f64 / 3_600_000.0;
+            let dt_hours = (t1 - t0) as f64 / 3_600_000.0;
             if dt_hours <= 0.0 {
                 continue;
             }
@@ -578,7 +802,7 @@ pub fn compute_burn_rates(history: &[HistorySample]) -> Vec<BurnRateStats> {
     stats
 }
 
-fn downsample_points(points: &[(DateTime<Utc>, f64)], max_len: usize) -> Vec<f64> {
+fn downsample_points(points: &[(i64, f64)], max_len: usize) -> Vec<f64> {
     if points.is_empty() {
         return Vec::new();
     }
@@ -604,16 +828,19 @@ mod tests {
         let samples = vec![
             HistorySample {
                 timestamp: (now - Duration::hours(2)).to_rfc3339(),
+                ts_ms: (now - Duration::hours(2)).timestamp_millis(),
                 bucket_id: "gemini-5h".to_string(),
                 remaining_fraction: 0.40,
             },
             HistorySample {
                 timestamp: (now - Duration::hours(1)).to_rfc3339(),
+                ts_ms: (now - Duration::hours(1)).timestamp_millis(),
                 bucket_id: "gemini-5h".to_string(),
                 remaining_fraction: 1.00,
             },
             HistorySample {
                 timestamp: now.to_rfc3339(),
+                ts_ms: now.timestamp_millis(),
                 bucket_id: "gemini-5h".to_string(),
                 remaining_fraction: 0.90,
             },
@@ -731,12 +958,15 @@ mod tests {
 
     #[test]
     fn per_bucket_cap_never_evicts_other_buckets() {
-        let now = Utc::now().to_rfc3339();
+        let now_dt = Utc::now();
+        let now = now_dt.to_rfc3339();
+        let now_ms = now_dt.timestamp_millis();
         let mut history = Vec::new();
         // Bucket A has 20 samples; Bucket B has 3 samples
         for i in 0..20 {
             history.push(HistorySample {
                 timestamp: now.clone(),
+                ts_ms: now_ms + i as i64,
                 bucket_id: "bucket-a".to_string(),
                 remaining_fraction: (i as f64) / 20.0,
             });
@@ -744,6 +974,7 @@ mod tests {
         for i in 0..3 {
             history.push(HistorySample {
                 timestamp: now.clone(),
+                ts_ms: now_ms + i as i64,
                 bucket_id: "bucket-b".to_string(),
                 remaining_fraction: (i as f64) / 3.0,
             });
@@ -765,8 +996,10 @@ mod tests {
             uuid::Uuid::new_v4()
         ));
         let storage = AppStorage::new(tmp_dir.clone());
+        let now_dt = Utc::now();
         let sample = vec![HistorySample {
-            timestamp: Utc::now().to_rfc3339(),
+            timestamp: now_dt.to_rfc3339(),
+            ts_ms: now_dt.timestamp_millis(),
             bucket_id: "gemini-5h".to_string(),
             remaining_fraction: 0.75,
         }];

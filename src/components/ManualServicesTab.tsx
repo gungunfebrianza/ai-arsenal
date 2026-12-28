@@ -17,10 +17,12 @@ import {
   Gem,
   Globe,
   GripVertical,
+  KeyRound,
   Layers,
   LayoutGrid,
   List,
   Plus,
+  RefreshCw,
   RotateCcw,
   Sparkles,
   Terminal,
@@ -32,10 +34,12 @@ import {
 } from "lucide-react";
 import { openExternalUrl } from "../api";
 import type {
+  ManualApiProvider,
   ManualDisplayMode,
   ManualService,
   ManualServiceInput,
   ManualUnit,
+  ResetCadence,
 } from "../types";
 import { formatUnitValue } from "../utils/format";
 import { ArsenalSlidebar } from "./ArsenalSlidebar";
@@ -64,7 +68,9 @@ interface ManualServicesTabProps {
   onUpsert: (input: ManualServiceInput) => Promise<void>;
   onUpdateValue: (id: string, value: number) => Promise<void>;
   onReorder: (orderedIds: string[]) => Promise<void>;
-  onDelete: (svc: ManualService, index: number) => Promise<void>;
+  onDelete: (service: ManualService, index: number) => Promise<void>;
+  onSetApiKey: (serviceId: string, apiKey: string) => Promise<void>;
+  onSyncService: (serviceId: string) => Promise<void>;
 }
 
 type PresetCategory = "all" | "video" | "balances" | "coding";
@@ -88,6 +94,8 @@ interface ServicePreset {
   dashboardUrl: string;
   staleCheckinDays: number | null;
   autoRenewPrompt: boolean;
+  resetCadence?: ResetCadence | null;
+  apiProvider?: ManualApiProvider | null;
 }
 
 function isoDateOffsetDays(days: number): string {
@@ -236,6 +244,7 @@ const PRESETS: ServicePreset[] = [
     dashboardUrl: "https://platform.deepseek.com/usage",
     staleCheckinDays: 7,
     autoRenewPrompt: false,
+    apiProvider: "deepseek",
   },
   {
     label: "Gemini API $",
@@ -273,6 +282,7 @@ const PRESETS: ServicePreset[] = [
     dashboardUrl: "https://cursor.com/settings",
     staleCheckinDays: null,
     autoRenewPrompt: true,
+    resetCadence: "monthly",
   },
   {
     label: "OpenRouter $",
@@ -291,6 +301,7 @@ const PRESETS: ServicePreset[] = [
     dashboardUrl: "https://openrouter.ai/credits",
     staleCheckinDays: 7,
     autoRenewPrompt: false,
+    apiProvider: "openrouter",
   },
   {
     label: "Midjourney",
@@ -310,6 +321,7 @@ const PRESETS: ServicePreset[] = [
     dashboardUrl: "https://www.midjourney.com/account",
     staleCheckinDays: null,
     autoRenewPrompt: true,
+    resetCadence: "monthly",
   },
   {
     label: "Perplexity Pro",
@@ -328,6 +340,7 @@ const PRESETS: ServicePreset[] = [
     dashboardUrl: "https://www.perplexity.ai/settings/account",
     staleCheckinDays: null,
     autoRenewPrompt: false,
+    resetCadence: "daily",
   },
 ];
 
@@ -377,6 +390,21 @@ function renderServiceIcon(key: string, size = 14) {
   return <Comp size={size} />;
 }
 
+function isoToLocalDatetimeInput(iso: string | null | undefined): string {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function localDatetimeInputToIso(val: string): string | null {
+  if (!val.trim()) return null;
+  const d = new Date(val);
+  if (Number.isNaN(d.getTime())) return null;
+  return d.toISOString();
+}
+
 const DEFAULT_FORM: ManualServiceInput = {
   id: null,
   name: "",
@@ -394,49 +422,56 @@ const DEFAULT_FORM: ManualServiceInput = {
   dashboardUrl: null,
   staleCheckinDays: null,
   autoRenewPrompt: true,
+  resetCadence: null,
+  nextResetAt: null,
+  autoResetEnabled: false,
+  apiProvider: null,
   notes: "",
   alertBelowPct: 20,
 };
 
-const ManualServiceCard: React.FC<{
+interface ManualServiceCardProps {
   svc: ManualService;
-  idx: number;
+  index: number;
   canReorder: boolean;
   activeValue: number;
   compactView: boolean;
   pulseKey: number;
   highlighted: boolean;
   nowMs: number;
-  isDraggingCard: boolean;
+  syncing: boolean;
+  isDragging: boolean;
   isDropTarget: boolean;
-  isArmed: boolean;
-  draggingActive: boolean;
+  isArmedDrag: boolean;
   onArmDrag: (id: string | null) => void;
-  onDragStartCard: (id: string) => void;
-  onDragOverCard: (id: string) => void;
-  onDragLeaveCard: (id: string) => void;
-  onDropCard: (sourceId: string, targetId: string) => void;
+  onDragStartCard: (e: React.DragEvent, id: string) => void;
+  onDragOverCard: (e: React.DragEvent, id: string) => void;
+  onDragLeaveCard: (e: React.DragEvent, id: string) => void;
+  onDropCard: (e: React.DragEvent, id: string) => void;
   onDragEndCard: () => void;
   onMove: (index: number, dir: -1 | 1) => void;
   onReset: (svc: ManualService) => void;
   onEdit: (svc: ManualService) => void;
   onDelete: (svc: ManualService, index: number) => void;
-  onSlideChange: (id: string, next: number) => void;
-  onSlideCommit: (id: string, finalVal: number) => void;
-}> = React.memo(
+  onSync: (id: string) => void;
+  onSlideChange: (id: string, val: number) => void;
+  onSlideCommit: (id: string, val: number) => void;
+}
+
+const ManualServiceCard: React.FC<ManualServiceCardProps> = React.memo(
   ({
     svc,
-    idx,
+    index,
     canReorder,
     activeValue,
     compactView,
     pulseKey,
     highlighted,
     nowMs,
-    isDraggingCard,
+    syncing,
+    isDragging,
     isDropTarget,
-    isArmed,
-    draggingActive,
+    isArmedDrag,
     onArmDrag,
     onDragStartCard,
     onDragOverCard,
@@ -447,6 +482,7 @@ const ManualServiceCard: React.FC<{
     onReset,
     onEdit,
     onDelete,
+    onSync,
     onSlideChange,
     onSlideCommit,
   }) => {
@@ -458,18 +494,10 @@ const ManualServiceCard: React.FC<{
       }
     }, [highlighted]);
 
-    const handleChange = useCallback(
-      (next: number) => onSlideChange(svc.id, next),
-      [onSlideChange, svc.id],
-    );
-    const handleCommit = useCallback(
-      (finalVal: number) => onSlideCommit(svc.id, finalVal),
-      [onSlideCommit, svc.id],
-    );
-
+    const effectiveResetAt = svc.resetAt ?? svc.nextResetAt ?? null;
     const resetInfo = useMemo(() => {
-      if (!svc.resetAt) return null;
-      const ts = Date.parse(svc.resetAt);
+      if (!effectiveResetAt) return null;
+      const ts = Date.parse(effectiveResetAt);
       if (Number.isNaN(ts)) return null;
       const secsLeft = Math.floor((ts - nowMs) / 1000);
       const leadSecs = Math.max(24, svc.reminderLeadHours || 24) * 3_600;
@@ -478,7 +506,7 @@ const ManualServiceCard: React.FC<{
         expiringSoon: secsLeft > 0 && secsLeft <= leadSecs && svc.remindBeforeReset,
         secsLeft,
       };
-    }, [svc.resetAt, svc.remindBeforeReset, svc.reminderLeadHours, nowMs]);
+    }, [effectiveResetAt, svc.remindBeforeReset, svc.reminderLeadHours, nowMs]);
 
     const isStale = useMemo(() => {
       if (!svc.staleCheckinDays || svc.staleCheckinDays <= 0) return false;
@@ -492,30 +520,13 @@ const ManualServiceCard: React.FC<{
     return (
       <article
         ref={cardRef}
-        className={`manual-card ${compactView ? "is-compact-card" : ""} ${resetInfo?.expiringSoon ? "is-expiring-soon" : ""} ${highlighted ? "is-highlighted" : ""} ${isDraggingCard ? "is-card-dragging" : ""} ${isDropTarget ? "is-drop-target" : ""}`}
+        className={`manual-card ${compactView ? "is-compact-card" : ""} ${resetInfo?.expiringSoon ? "is-expiring-soon" : ""} ${highlighted ? "is-highlighted" : ""} ${isDragging ? "is-card-dragging" : ""} ${isDropTarget ? "is-drop-target" : ""}`}
         style={{ "--card-accent": svc.accentColor } as React.CSSProperties}
-        draggable={canReorder && isArmed}
-        onDragStart={(e) => {
-          if (!isArmed) {
-            e.preventDefault();
-            return;
-          }
-          onDragStartCard(svc.id);
-          e.dataTransfer.effectAllowed = "move";
-          e.dataTransfer.setData("text/plain", svc.id);
-        }}
-        onDragOver={(e) => {
-          if (!draggingActive || isDraggingCard) return;
-          e.preventDefault();
-          e.dataTransfer.dropEffect = "move";
-          onDragOverCard(svc.id);
-        }}
-        onDragLeave={() => onDragLeaveCard(svc.id)}
-        onDrop={(e) => {
-          e.preventDefault();
-          const src = e.dataTransfer.getData("text/plain");
-          onDropCard(src, svc.id);
-        }}
+        draggable={canReorder && isArmedDrag}
+        onDragStart={(e) => onDragStartCard(e, svc.id)}
+        onDragOver={(e) => onDragOverCard(e, svc.id)}
+        onDragLeave={(e) => onDragLeaveCard(e, svc.id)}
+        onDrop={(e) => onDropCard(e, svc.id)}
         onDragEnd={onDragEndCard}
       >
         <div className="manual-card-head">
@@ -528,16 +539,16 @@ const ManualServiceCard: React.FC<{
                 aria-label={`Reorder ${svc.name}`}
                 onMouseEnter={() => onArmDrag(svc.id)}
                 onMouseLeave={() => {
-                  if (!draggingActive) onArmDrag(null);
+                  if (!isDragging) onArmDrag(null);
                 }}
                 onPointerDown={() => onArmDrag(svc.id)}
                 onKeyDown={(e) => {
                   if (e.key === "ArrowUp") {
                     e.preventDefault();
-                    onMove(idx, -1);
+                    onMove(index, -1);
                   } else if (e.key === "ArrowDown") {
                     e.preventDefault();
-                    onMove(idx, 1);
+                    onMove(index, 1);
                   }
                 }}
               >
@@ -550,7 +561,7 @@ const ManualServiceCard: React.FC<{
             <div className="manual-titles">
               <div className="manual-name-row">
                 <h3>{svc.name}</h3>
-                {svc.resetAt && resetInfo ? (
+                {effectiveResetAt && resetInfo ? (
                   <span
                     className={`manual-countdown-tag ${resetInfo.expiringSoon ? "is-urgent" : resetInfo.expired ? "is-expired" : ""}`}
                     title={
@@ -567,13 +578,21 @@ const ManualServiceCard: React.FC<{
                     {resetInfo.expired ? (
                       <span>Renew</span>
                     ) : (
-                      <CountdownText isoTime={svc.resetAt} compact />
+                      <CountdownText isoTime={effectiveResetAt} compact />
                     )}
                   </span>
                 ) : (
                   svc.resetLabel && (
                     <span className="manual-reset-tag">{svc.resetLabel}</span>
                   )
+                )}
+                {svc.apiProvider && svc.hasApiKey && (
+                  <span
+                    className="manual-live-tag"
+                    title={`Live balance sync enabled (${svc.apiProvider})`}
+                  >
+                    API
+                  </span>
                 )}
                 {isStale && (
                   <span
@@ -610,6 +629,18 @@ const ManualServiceCard: React.FC<{
           </div>
 
           <div className="manual-action-capsule">
+            {svc.apiProvider && svc.hasApiKey && (
+              <button
+                type="button"
+                className="icon-ghost-btn"
+                onClick={() => onSync(svc.id)}
+                disabled={syncing}
+                title={`Sync live balance from ${svc.apiProvider}`}
+                aria-label={`Sync ${svc.name} balance`}
+              >
+                <RefreshCw size={12} className={syncing ? "spin" : ""} />
+              </button>
+            )}
             {svc.dashboardUrl && (
               <button
                 type="button"
@@ -631,6 +662,7 @@ const ManualServiceCard: React.FC<{
                     ? "Refill to 100%"
                     : "Reset usage to 0"
               }
+              aria-label={`Reset ${svc.name}`}
             >
               <RotateCcw size={12} />
             </button>
@@ -639,14 +671,16 @@ const ManualServiceCard: React.FC<{
               className="icon-ghost-btn"
               onClick={() => onEdit(svc)}
               title="Edit service & reminders"
+              aria-label={`Edit ${svc.name}`}
             >
               <Edit3 size={12} />
             </button>
             <button
               type="button"
               className="icon-ghost-btn is-danger"
-              onClick={() => onDelete(svc, idx)}
-              title="Delete service"
+              onClick={() => onDelete(svc, index)}
+              title="Delete service (Undo available)"
+              aria-label={`Delete ${svc.name}`}
             >
               <Trash2 size={12} />
             </button>
@@ -679,18 +713,29 @@ const ManualServiceCard: React.FC<{
         )}
 
         <ArsenalSlidebar
+          itemId={svc.id}
           value={activeValue}
           max={svc.maxValue}
           unit={svc.unit}
           displayMode={svc.displayMode}
           accentColor={svc.accentColor}
+          alertThresholdPct={svc.alertBelowPct}
           compact={compactView}
           pulseKey={pulseKey}
-          onChange={handleChange}
-          onCommit={handleCommit}
+          onChangeById={onSlideChange}
+          onCommitById={onSlideCommit}
         />
 
-        {!compactView && svc.notes && <p className="manual-note">{svc.notes}</p>}
+        {svc.lastSyncError && (
+          <p className="manual-sync-error" role="alert">
+            <AlertTriangle size={11} />
+            <span>{svc.lastSyncError}</span>
+          </p>
+        )}
+
+        {!compactView && svc.notes && (
+          <p className="manual-note">{svc.notes}</p>
+        )}
       </article>
     );
   },
@@ -704,6 +749,8 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
   onUpdateValue,
   onReorder,
   onDelete,
+  onSetApiKey,
+  onSyncService,
 }) => {
   const nowMs = useMinuteClockMs();
   const [draftValues, setDraftValues] = useState<Record<string, number>>({});
@@ -715,10 +762,32 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [form, setForm] = useState<ManualServiceInput>(DEFAULT_FORM);
   const [editingSpentThisMonth, setEditingSpentThisMonth] = useState(0);
+  const initialFormSnapshotRef = useRef<string>("");
+  const [confirmDiscard, setConfirmDiscard] = useState(false);
+  const [apiKeyDraft, setApiKeyDraft] = useState("");
+  const [savingApiKey, setSavingApiKey] = useState(false);
+  const [syncingId, setSyncingId] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [draggingId, setDraggingId] = useState<string | null>(null);
   const [dragOverId, setDragOverId] = useState<string | null>(null);
   const [armedDragId, setArmedDragId] = useState<string | null>(null);
+
+  const isFormDirty = useMemo(() => {
+    if (!drawerOpen) return false;
+    return (
+      JSON.stringify(form) !== initialFormSnapshotRef.current ||
+      apiKeyDraft.trim().length > 0
+    );
+  }, [drawerOpen, form, apiKeyDraft]);
+
+  const requestCloseDrawer = useCallback(() => {
+    if (isFormDirty && !confirmDiscard) {
+      setConfirmDiscard(true);
+      return;
+    }
+    setConfirmDiscard(false);
+    setDrawerOpen(false);
+  }, [isFormDirty, confirmDiscard]);
 
   useEffect(() => {
     if (!focusedServiceId) return;
@@ -738,52 +807,65 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
     };
   }, [armedDragId]);
 
+  // Smart Escape inside Drawer: blur focused input/select first before closing drawer
   useEffect(() => {
     if (!drawerOpen) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        setDrawerOpen(false);
+      if (e.key !== "Escape") return;
+      e.preventDefault();
+      e.stopPropagation();
+      const activeEl = document.activeElement as HTMLElement | null;
+      const tag = activeEl?.tagName;
+      if (tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA") {
+        activeEl?.blur();
+        return;
       }
+      requestCloseDrawer();
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-  }, [drawerOpen]);
+  }, [drawerOpen, requestCloseDrawer]);
 
-  const openCreate = (preset?: ServicePreset) => {
+  const openCreate = useCallback((preset?: ServicePreset) => {
     setEditingSpentThisMonth(0);
-    if (preset) {
-      setForm({
-        id: null,
-        name: preset.name,
-        subtitle: preset.subtitle,
-        iconKey: preset.iconKey,
-        accentColor: preset.accentColor,
-        unit: preset.unit,
-        displayMode: preset.displayMode,
-        currentValue: preset.currentValue,
-        maxValue: preset.maxValue,
-        resetLabel: preset.resetLabel,
-        resetAt: preset.defaultResetDays
-          ? isoDateOffsetDays(preset.defaultResetDays)
-          : null,
-        remindBeforeReset: preset.remindBeforeReset,
-        reminderLeadHours: preset.reminderLeadHours,
-        dashboardUrl: preset.dashboardUrl,
-        staleCheckinDays: preset.staleCheckinDays,
-        autoRenewPrompt: preset.autoRenewPrompt,
-        notes: "",
-        alertBelowPct: 20,
-      });
-    } else {
-      setForm({ ...DEFAULT_FORM });
-    }
+    const nextForm: ManualServiceInput = preset
+      ? {
+          id: null,
+          name: preset.name,
+          subtitle: preset.subtitle,
+          iconKey: preset.iconKey,
+          accentColor: preset.accentColor,
+          unit: preset.unit,
+          displayMode: preset.displayMode,
+          currentValue: preset.currentValue,
+          maxValue: preset.maxValue,
+          resetLabel: preset.resetLabel,
+          resetAt: preset.defaultResetDays
+            ? isoDateOffsetDays(preset.defaultResetDays)
+            : null,
+          remindBeforeReset: preset.remindBeforeReset,
+          reminderLeadHours: preset.reminderLeadHours,
+          dashboardUrl: preset.dashboardUrl,
+          staleCheckinDays: preset.staleCheckinDays,
+          autoRenewPrompt: preset.autoRenewPrompt,
+          resetCadence: preset.resetCadence ?? null,
+          nextResetAt: null,
+          autoResetEnabled: false,
+          apiProvider: preset.apiProvider ?? null,
+          notes: "",
+          alertBelowPct: 20,
+        }
+      : { ...DEFAULT_FORM };
+    initialFormSnapshotRef.current = JSON.stringify(nextForm);
+    setForm(nextForm);
+    setApiKeyDraft("");
+    setConfirmDiscard(false);
     setDrawerOpen(true);
-  };
+  }, []);
 
   const openEdit = useCallback((svc: ManualService) => {
     setEditingSpentThisMonth(svc.spentThisMonth ?? 0);
-    setForm({
+    const nextForm: ManualServiceInput = {
       id: svc.id,
       name: svc.name,
       subtitle: svc.subtitle,
@@ -801,11 +883,24 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
       staleCheckinDays: svc.staleCheckinDays ?? null,
       autoRenewPrompt: svc.autoRenewPrompt ?? true,
       resetSpentThisMonth: false,
+      resetCadence: svc.resetCadence ?? null,
+      nextResetAt: svc.nextResetAt ?? null,
+      autoResetEnabled: Boolean(svc.autoResetEnabled),
+      apiProvider: svc.apiProvider ?? null,
       notes: svc.notes,
       alertBelowPct: svc.alertBelowPct,
-    });
+    };
+    initialFormSnapshotRef.current = JSON.stringify(nextForm);
+    setForm(nextForm);
+    setApiKeyDraft("");
+    setConfirmDiscard(false);
     setDrawerOpen(true);
   }, []);
+
+  const editingService = useMemo(
+    () => (form.id ? services.find((s) => s.id === form.id) ?? null : null),
+    [form.id, services],
+  );
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -825,9 +920,51 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
           ? form.dashboardUrl.trim()
           : null,
       });
+      if (form.id && form.apiProvider && apiKeyDraft.trim()) {
+        await onSetApiKey(form.id, apiKeyDraft.trim());
+      }
+      setConfirmDiscard(false);
       setDrawerOpen(false);
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleSaveApiKeyOnly = async () => {
+    if (!form.id) return;
+    setSavingApiKey(true);
+    try {
+      // Persist newly selected apiProvider first so immediate post-store sync succeeds
+      if (form.apiProvider !== (editingService?.apiProvider ?? null)) {
+        await onUpsert({
+          ...form,
+          maxValue: Math.max(1, form.maxValue),
+          currentValue: Math.max(
+            0,
+            Math.min(Math.max(1, form.maxValue), form.currentValue),
+          ),
+          resetLabel: form.resetLabel?.trim() ? form.resetLabel.trim() : null,
+          resetAt: form.resetAt?.trim() ? form.resetAt.trim() : null,
+          dashboardUrl: form.dashboardUrl?.trim()
+            ? form.dashboardUrl.trim()
+            : null,
+        });
+      }
+      await onSetApiKey(form.id, apiKeyDraft.trim());
+      setApiKeyDraft("");
+    } finally {
+      setSavingApiKey(false);
+    }
+  };
+
+  const handleClearApiKey = async () => {
+    if (!form.id) return;
+    setSavingApiKey(true);
+    try {
+      await onSetApiKey(form.id, "");
+      setApiKeyDraft("");
+    } finally {
+      setSavingApiKey(false);
     }
   };
 
@@ -859,6 +996,10 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
       dashboardUrl: preset.dashboardUrl,
       staleCheckinDays: preset.staleCheckinDays,
       autoRenewPrompt: preset.autoRenewPrompt,
+      resetCadence: preset.resetCadence ?? null,
+      nextResetAt: null,
+      autoResetEnabled: false,
+      apiProvider: preset.apiProvider ?? null,
       notes: "",
       alertBelowPct: 20,
     });
@@ -907,6 +1048,10 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
           dashboardUrl: svc.dashboardUrl ?? null,
           staleCheckinDays: svc.staleCheckinDays ?? null,
           autoRenewPrompt: svc.autoRenewPrompt ?? true,
+          resetCadence: svc.resetCadence ?? null,
+          nextResetAt: svc.nextResetAt ?? null,
+          autoResetEnabled: Boolean(svc.autoResetEnabled),
+          apiProvider: svc.apiProvider ?? null,
           notes: svc.notes,
           alertBelowPct: svc.alertBelowPct,
         });
@@ -915,6 +1060,18 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
       }
     },
     [handleSlideCommit, onUpsert],
+  );
+
+  const handleSync = useCallback(
+    async (id: string) => {
+      setSyncingId(id);
+      try {
+        await onSyncService(id);
+      } finally {
+        setSyncingId((cur) => (cur === id ? null : cur));
+      }
+    },
+    [onSyncService],
   );
 
   const handleMove = useCallback(
@@ -931,29 +1088,59 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
 
   const handleDropReorder = useCallback(
     async (sourceId: string, targetId: string) => {
-      const resolvedSrc = draggingId || sourceId;
       setDraggingId(null);
       setDragOverId(null);
-      setArmedDragId(null);
-      if (!resolvedSrc || resolvedSrc === targetId) return;
+      if (sourceId === targetId) return;
       const ids = services.map((s) => s.id);
-      const fromIdx = ids.indexOf(resolvedSrc);
+      const fromIdx = ids.indexOf(sourceId);
       const toIdx = ids.indexOf(targetId);
       if (fromIdx < 0 || toIdx < 0) return;
       const [moved] = ids.splice(fromIdx, 1);
       ids.splice(toIdx, 0, moved);
       await onReorder(ids);
     },
-    [draggingId, onReorder, services],
+    [onReorder, services],
   );
 
-  const handleDragOverCard = useCallback((id: string) => {
-    setDragOverId((prev) => (prev === id ? prev : id));
-  }, []);
+  const handleDragStartCard = useCallback(
+    (e: React.DragEvent, id: string) => {
+      if (armedDragId !== id) {
+        e.preventDefault();
+        return;
+      }
+      setDraggingId(id);
+      e.dataTransfer.effectAllowed = "move";
+      e.dataTransfer.setData("text/plain", id);
+    },
+    [armedDragId],
+  );
 
-  const handleDragLeaveCard = useCallback((id: string) => {
+  const handleDragOverCard = useCallback(
+    (e: React.DragEvent, id: string) => {
+      if (!draggingId || draggingId === id) return;
+      e.preventDefault();
+      e.dataTransfer.dropEffect = "move";
+      setDragOverId((prev) => (prev === id ? prev : id));
+    },
+    [draggingId],
+  );
+
+  // Fix drag-over flicker: ignore dragleave when pointer moves into a child element
+  const handleDragLeaveCard = useCallback((e: React.DragEvent, id: string) => {
+    const related = e.relatedTarget as Node | null;
+    if (related && e.currentTarget.contains(related)) return;
     setDragOverId((prev) => (prev === id ? null : prev));
   }, []);
+
+  const handleDropCard = useCallback(
+    (e: React.DragEvent, id: string) => {
+      e.preventDefault();
+      const src = draggingId || e.dataTransfer.getData("text/plain");
+      if (src) handleDropReorder(src, id);
+      setArmedDragId(null);
+    },
+    [draggingId, handleDropReorder],
+  );
 
   const handleDragEndCard = useCallback(() => {
     setDraggingId(null);
@@ -988,8 +1175,9 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
         draftValues[s.id] !== undefined ? draftValues[s.id] : s.currentValue;
       const ratio = Math.max(0, Math.min(1, val / Math.max(1, s.maxValue)));
       const remRatio = s.displayMode === "remaining" ? ratio : 1 - ratio;
-      const threshold = (s.alertBelowPct ?? 20) / 100;
-      if (remRatio <= threshold) lowCount += 1;
+      if (s.alertBelowPct !== null && s.alertBelowPct > 0) {
+        if (remRatio * 100 <= s.alertBelowPct) lowCount += 1;
+      }
       if (s.unit === "usd") {
         usdCount += 1;
         usdSpentMonth += s.spentThisMonth ?? 0;
@@ -1109,7 +1297,8 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
           </div>
           <p className="manual-empty-copy">
             One tap adds Google Flow, Higgsfield AI, Claude, OpenAI, DeepSeek,
-            or Gemini with expiry alerts, check-in nudges, and billing links.
+            or Gemini with expiry alerts, check-in nudges, auto-refills, and live
+            OpenRouter/DeepSeek API key sync.
           </p>
 
           <div className="preset-cat-row">
@@ -1267,27 +1456,28 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
           <ManualServiceCard
             key={svc.id}
             svc={svc}
-            idx={realIdx}
+            index={realIdx}
             canReorder={vaultFilter === "all" && services.length > 1}
             activeValue={activeValue}
             compactView={compactView}
             pulseKey={pulseKeys[svc.id] ?? 0}
             highlighted={focusedServiceId === svc.id}
             nowMs={nowMs}
-            isDraggingCard={isDraggingCard}
+            syncing={syncingId === svc.id}
+            isDragging={isDraggingCard}
             isDropTarget={isDropTarget}
-            isArmed={armedDragId === svc.id}
-            draggingActive={draggingId !== null}
+            isArmedDrag={armedDragId === svc.id}
             onArmDrag={setArmedDragId}
-            onDragStartCard={setDraggingId}
+            onDragStartCard={handleDragStartCard}
             onDragOverCard={handleDragOverCard}
             onDragLeaveCard={handleDragLeaveCard}
-            onDropCard={handleDropReorder}
+            onDropCard={handleDropCard}
             onDragEndCard={handleDragEndCard}
             onMove={handleMove}
             onReset={handleResetService}
             onEdit={openEdit}
             onDelete={onDelete}
+            onSync={handleSync}
             onSlideChange={handleSlideChange}
             onSlideCommit={handleSlideCommit}
           />
@@ -1295,7 +1485,7 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
       })}
 
       {drawerOpen && (
-        <div className="drawer-backdrop" onClick={() => setDrawerOpen(false)}>
+        <div className="drawer-backdrop" onClick={requestCloseDrawer}>
           <form
             className="drawer-sheet"
             onClick={(e) => e.stopPropagation()}
@@ -1306,11 +1496,37 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
               <button
                 type="button"
                 className="icon-ghost-btn"
-                onClick={() => setDrawerOpen(false)}
+                onClick={requestCloseDrawer}
+                aria-label="Close drawer"
               >
                 <X size={15} />
               </button>
             </div>
+
+            {confirmDiscard && (
+              <div className="drawer-discard-bar" role="alert">
+                <span>Discard unsaved changes?</span>
+                <div className="drawer-discard-actions">
+                  <button
+                    type="button"
+                    className="ghost-btn is-xs"
+                    onClick={() => setConfirmDiscard(false)}
+                  >
+                    Keep editing
+                  </button>
+                  <button
+                    type="button"
+                    className="danger-btn is-xs"
+                    onClick={() => {
+                      setConfirmDiscard(false);
+                      setDrawerOpen(false);
+                    }}
+                  >
+                    Discard
+                  </button>
+                </div>
+              </div>
+            )}
 
             {!form.id && (
               <div className="drawer-presets">
@@ -1561,9 +1777,130 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
                 unit={form.unit}
                 displayMode={form.displayMode}
                 accentColor={form.accentColor}
+                alertThresholdPct={form.alertBelowPct}
                 compact
                 onChange={(v) => setForm({ ...form, currentValue: v })}
               />
+            </div>
+
+            {/* Structured Auto-Reset Schedule */}
+            <div className="drawer-subpanel">
+              <div className="drawer-subpanel-head">
+                <CalendarClock size={12} />
+                <span>Reset Schedule &amp; Horizon</span>
+              </div>
+              <div className="form-grid">
+                <label className="field">
+                  <span>Cadence</span>
+                  <select
+                    value={form.resetCadence ?? ""}
+                    onChange={(e) =>
+                      setForm({
+                        ...form,
+                        resetCadence: (e.target.value || null) as ResetCadence | null,
+                      })
+                    }
+                  >
+                    <option value="">None (Manual)</option>
+                    <option value="daily">Daily</option>
+                    <option value="weekly">Weekly</option>
+                    <option value="monthly">Monthly</option>
+                  </select>
+                </label>
+
+                <label className="field">
+                  <span>Next Reset Date/Time</span>
+                  <input
+                    type="datetime-local"
+                    value={isoToLocalDatetimeInput(form.nextResetAt)}
+                    onChange={(e) =>
+                      setForm({
+                        ...form,
+                        nextResetAt: localDatetimeInputToIso(e.target.value),
+                      })
+                    }
+                  />
+                </label>
+              </div>
+              {form.nextResetAt && (
+                <label className="inline-check-row">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(form.autoResetEnabled)}
+                    onChange={(e) =>
+                      setForm({ ...form, autoResetEnabled: e.target.checked })
+                    }
+                  />
+                  <span>Auto-refill balance when reset passes</span>
+                </label>
+              )}
+            </div>
+
+            {/* Optional Live API Balance Sync */}
+            <div className="drawer-subpanel">
+              <div className="drawer-subpanel-head">
+                <KeyRound size={12} />
+                <span>Live API Balance Sync (OS Keychain)</span>
+              </div>
+              <label className="field">
+                <span>Provider API</span>
+                <select
+                  value={form.apiProvider ?? ""}
+                  onChange={(e) =>
+                    setForm({
+                      ...form,
+                      apiProvider: (e.target.value || null) as ManualApiProvider | null,
+                    })
+                  }
+                >
+                  <option value="">Manual Only</option>
+                  <option value="openrouter">OpenRouter Credits API (USD)</option>
+                  <option value="deepseek">DeepSeek Balance API (USD)</option>
+                </select>
+              </label>
+
+              {form.apiProvider && form.id && (
+                <div className="api-key-box">
+                  <div className="path-input-row">
+                    <input
+                      type="password"
+                      className="settings-input"
+                      placeholder={
+                        editingService?.hasApiKey
+                          ? "API key stored in OS Keychain (enter to replace)"
+                          : `Paste read-only ${form.apiProvider} API key...`
+                      }
+                      value={apiKeyDraft}
+                      onChange={(e) => setApiKeyDraft(e.target.value)}
+                    />
+                    <button
+                      type="button"
+                      className="mini-save-btn"
+                      disabled={savingApiKey || !apiKeyDraft.trim()}
+                      onClick={handleSaveApiKeyOnly}
+                    >
+                      {savingApiKey ? "..." : "Store"}
+                    </button>
+                    {editingService?.hasApiKey && (
+                      <button
+                        type="button"
+                        className="mini-save-btn is-danger-text"
+                        disabled={savingApiKey}
+                        onClick={handleClearApiKey}
+                        title="Remove API key from OS Keychain"
+                      >
+                        Clear
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+              {form.apiProvider && !form.id && (
+                <span className="drawer-hint">
+                  Save this service first, then open Edit to store your API key
+                  securely in OS Keychain / DPAPI.
+                </span>
+              )}
             </div>
 
             <div className="picker-row">
@@ -1693,7 +2030,7 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
               <button
                 type="button"
                 className="ghost-btn"
-                onClick={() => setDrawerOpen(false)}
+                onClick={requestCloseDrawer}
               >
                 Cancel
               </button>

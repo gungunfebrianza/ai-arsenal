@@ -1,13 +1,19 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  ArrowDown,
+  ArrowUp,
+  BatteryCharging,
   Bell,
+  BellOff,
   BellRing,
   CheckCircle2,
   Copy,
   Download,
+  FolderOpen,
   KeyRound,
   Keyboard,
   Link2,
+  Moon,
   Palette,
   Power,
   RefreshCw,
@@ -22,26 +28,38 @@ import {
 import type {
   AppSettings,
   CliDiagnostic,
+  MenuBarDisplayMode,
   NotificationSoundStyle,
+  PathValidationResult,
+  ProviderSnapshot,
   ThemeMode,
+  WindowHeightPreset,
 } from "../types";
 import { setBlurHideSuppressed } from "../api";
 import { isMacOS } from "../utils/platform";
 import { ArsenalSlidebar } from "./ArsenalSlidebar";
+import { CountdownText, useMinuteClockMs } from "./ClockText";
+import { DualRangeBar } from "./DualRangeBar";
 
-type SettingsSection = "general" | "alerts" | "providers";
+export type SettingsSection = "general" | "alerts" | "providers";
 
 interface SettingsTabProps {
   settings: AppSettings;
+  providers: ProviderSnapshot[];
   autostartEnabled: boolean;
   claudeBridgeInstalled: boolean;
   cliDiagnostics: CliDiagnostic[];
   rescanning: boolean;
+  initialSection?: SettingsSection;
+  onSectionChange?: (section: SettingsSection) => void;
   onUpdateSettings: (next: AppSettings) => Promise<void>;
   onPreviewTheme?: (theme: ThemeMode | null) => void;
+  onSnoozeAlerts: (hours: number | null) => Promise<void>;
   onToggleAutostart: (enabled: boolean) => Promise<void>;
   onToggleClaudeBridge: (enabled: boolean) => Promise<void>;
   onRescanClis: () => Promise<void>;
+  onValidateCliPath: (path: string) => Promise<PathValidationResult>;
+  onBrowseCliPath: () => Promise<string | null>;
   onPlayTestSound: (options?: {
     style?: NotificationSoundStyle;
     volume?: number;
@@ -50,8 +68,10 @@ interface SettingsTabProps {
   onSendTestAlert: (kind?: "default" | "reset") => Promise<void>;
   onSaveBackupFile: () => Promise<string | null>;
   onCopyBackupJson: () => Promise<string | null>;
+  onBrowseBackupJson: () => Promise<string | null>;
   onImportBackup: (jsonText: string) => Promise<boolean>;
   onNotify: (msg: string) => void;
+  onError: (msg: string) => void;
   onClearHistory: () => Promise<void>;
   onQuit: () => Promise<void>;
 }
@@ -86,26 +106,76 @@ const SOUND_STYLES: { id: NotificationSoundStyle; label: string }[] = [
   { id: "system", label: "System" },
 ];
 
+const MENU_BAR_MODES: { id: MenuBarDisplayMode; label: string }[] = [
+  { id: "icon_only", label: "Icon Only" },
+  { id: "lowest_pct", label: "Icon + %" },
+  { id: "multi_summary", label: "Multi (A/C/L)" },
+];
+
+const WINDOW_HEIGHTS: { id: WindowHeightPreset; label: string }[] = [
+  { id: "compact", label: "Compact" },
+  { id: "standard", label: "Standard" },
+  { id: "tall", label: "Tall" },
+];
+
+const PROVIDER_CATALOG = [
+  { id: "antigravity", label: "Antigravity" },
+  { id: "codex", label: "OpenAI Codex" },
+  { id: "claude", label: "Claude Code" },
+];
+
 const MIN_UNUSED_OPTIONS = [1, 5, 10, 25];
 const VIZ_BARS = [0, 1, 2, 3, 4, 5, 6];
+const HOURS_24 = Array.from({ length: 24 }, (_, h) => h);
+
+function formatHourOption(h: number): string {
+  return `${String(h).padStart(2, "0")}:00`;
+}
+
+function formatKeyEventToShortcut(e: KeyboardEvent): string | null {
+  const mods: string[] = [];
+  if (e.ctrlKey) mods.push("Ctrl");
+  if (e.altKey) mods.push("Alt");
+  if (e.shiftKey) mods.push("Shift");
+  if (e.metaKey) mods.push("Super");
+  if (mods.length === 0) return null;
+
+  const ignoreKeys = new Set(["Control", "Alt", "Shift", "Meta"]);
+  if (ignoreKeys.has(e.key)) return null;
+
+  let keyName = e.key;
+  if (keyName === " ") keyName = "Space";
+  else if (keyName.length === 1) keyName = keyName.toUpperCase();
+  else if (keyName.startsWith("Arrow")) keyName = keyName.replace("Arrow", "");
+
+  return [...mods, keyName].join("+");
+}
 
 export const SettingsTab: React.FC<SettingsTabProps> = ({
   settings,
+  providers,
   autostartEnabled,
   claudeBridgeInstalled,
   cliDiagnostics,
   rescanning,
+  initialSection = "general",
+  onSectionChange,
   onUpdateSettings,
   onPreviewTheme,
+  onSnoozeAlerts,
   onToggleAutostart,
   onToggleClaudeBridge,
   onRescanClis,
+  onValidateCliPath,
+  onBrowseCliPath,
   onPlayTestSound,
   onSendTestAlert,
   onSaveBackupFile,
   onCopyBackupJson,
+  onBrowseBackupJson,
   onImportBackup,
   onNotify,
+  onError,
   onClearHistory,
   onQuit,
 }) => {
@@ -114,8 +184,9 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
   const isMac = isMacOS();
   const shortcuts = isMac ? MAC_SHORTCUTS : WINDOWS_SHORTCUTS;
 
-  const [section, setSection] = useState<SettingsSection>("general");
+  const [section, setSection] = useState<SettingsSection>(initialSection);
   const [soundPlaying, setSoundPlaying] = useState(false);
+  const [recordingHotkey, setRecordingHotkey] = useState(false);
   const [agyPathDraft, setAgyPathDraft] = useState(
     settings.agyPathOverride ?? "",
   );
@@ -128,11 +199,24 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
   const [openrouterKeyDraft, setOpenrouterKeyDraft] = useState(
     settings.openrouterApiKey ?? "",
   );
+  const [agyValidation, setAgyValidation] =
+    useState<PathValidationResult | null>(null);
+  const [codexValidation, setCodexValidation] =
+    useState<PathValidationResult | null>(null);
   const [warnDraft, setWarnDraft] = useState(settings.warnThresholdPct);
   const [critDraft, setCritDraft] = useState(settings.criticalThresholdPct);
   const [volumeDraft, setVolumeDraft] = useState(
     settings.notificationSoundVolume ?? 75,
   );
+
+  useEffect(() => {
+    setSection(initialSection);
+  }, [initialSection]);
+
+  const switchSection = (next: SettingsSection) => {
+    setSection(next);
+    onSectionChange?.(next);
+  };
 
   useEffect(() => {
     setWarnDraft(settings.warnThresholdPct);
@@ -155,6 +239,47 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
     settings.openrouterApiKey,
   ]);
 
+  // Live path validation with light debounce
+  useEffect(() => {
+    const trimmed = agyPathDraft.trim();
+    if (!trimmed) {
+      setAgyValidation(null);
+      return;
+    }
+    let cancelled = false;
+    const t = window.setTimeout(() => {
+      onValidateCliPath(trimmed)
+        .then((res) => {
+          if (!cancelled) setAgyValidation(res);
+        })
+        .catch(() => {});
+    }, 260);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(t);
+    };
+  }, [agyPathDraft, onValidateCliPath]);
+
+  useEffect(() => {
+    const trimmed = codexPathDraft.trim();
+    if (!trimmed) {
+      setCodexValidation(null);
+      return;
+    }
+    let cancelled = false;
+    const t = window.setTimeout(() => {
+      onValidateCliPath(trimmed)
+        .then((res) => {
+          if (!cancelled) setCodexValidation(res);
+        })
+        .catch(() => {});
+    }, 260);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(t);
+    };
+  }, [codexPathDraft, onValidateCliPath]);
+
   useEffect(() => {
     return () => {
       if (vizTimerRef.current !== null) {
@@ -163,11 +288,34 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
     };
   }, []);
 
-  const flash = (msg: string) => onNotify(msg);
+  const flash = useCallback((msg: string) => onNotify(msg), [onNotify]);
 
-  const patch = async (partial: Partial<AppSettings>) => {
-    await onUpdateSettings({ ...settings, ...partial });
-  };
+  const patch = useCallback(
+    async (partial: Partial<AppSettings>) => {
+      await onUpdateSettings({ ...settings, ...partial });
+    },
+    [onUpdateSettings, settings],
+  );
+
+  // Interactive Global Hotkey Recorder
+  useEffect(() => {
+    if (!recordingHotkey) return;
+    const onKey = async (e: KeyboardEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.key === "Escape") {
+        setRecordingHotkey(false);
+        return;
+      }
+      const combo = formatKeyEventToShortcut(e);
+      if (!combo) return;
+      setRecordingHotkey(false);
+      await patch({ globalShortcut: combo });
+      flash(`Hotkey set to ${combo}`);
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [recordingHotkey, patch, flash]);
 
   const triggerSoundPreview = async (options?: {
     style?: NotificationSoundStyle;
@@ -185,8 +333,131 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
     await onPlayTestSound(options);
   };
 
+  // Dynamic tray metric options derived from live providers + sensible fallbacks
+  const trayMetricOptions = useMemo(() => {
+    const opts: { value: string; label: string }[] = [
+      { value: "lowest_all", label: "Lowest Across All Live Providers (Auto)" },
+    ];
+    const seen = new Set<string>(["lowest_all"]);
+    const addOpt = (value: string, label: string) => {
+      if (!seen.has(value)) {
+        seen.add(value);
+        opts.push({ value, label });
+      }
+    };
+    for (const p of providers) {
+      addOpt(`lowest_${p.id}`, `${p.name} — Lowest Bucket`);
+      for (const g of p.groups) {
+        for (const b of g.buckets) {
+          addOpt(b.id, `${p.name} — ${g.name} (${b.window})`);
+        }
+      }
+    }
+    // Keep fallback options if providers haven't loaded yet or a bucket is hidden
+    addOpt("lowest_antigravity", "Antigravity — Lowest Bucket");
+    addOpt("gemini-5h", "Antigravity — Gemini 5-Hour");
+    addOpt("gemini-weekly", "Antigravity — Gemini Weekly");
+    addOpt("lowest_codex", "OpenAI Codex — Lowest Bucket");
+    addOpt("codex-5h", "OpenAI Codex — 5-Hour Limit");
+    addOpt("codex-weekly", "OpenAI Codex — Weekly Limit");
+    addOpt("lowest_claude", "Claude Code — Lowest Bucket");
+    addOpt("claude-5h", "Claude Code — 5-Hour Limit");
+    addOpt("claude-weekly", "Claude Code — Weekly Limit");
+    return opts;
+  }, [providers]);
+
+  const orderedProviders = useMemo(() => {
+    const order = settings.providerOrder?.length
+      ? settings.providerOrder
+      : PROVIDER_CATALOG.map((p) => p.id);
+    return [...PROVIDER_CATALOG].sort((a, b) => {
+      const ia = order.indexOf(a.id);
+      const ib = order.indexOf(b.id);
+      return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
+    });
+  }, [settings.providerOrder]);
+
+  const toggleProviderVisible = async (id: string) => {
+    const hidden = new Set(settings.hiddenProviders ?? []);
+    if (hidden.has(id)) {
+      hidden.delete(id);
+    } else {
+      // Keep at least 1 live provider enabled
+      if (PROVIDER_CATALOG.length - hidden.size <= 1) {
+        onError("Keep at least one live provider enabled.");
+        return;
+      }
+      hidden.add(id);
+    }
+    await patch({ hiddenProviders: Array.from(hidden) });
+  };
+
+  const moveProvider = async (index: number, dir: -1 | 1) => {
+    const ids = orderedProviders.map((p) => p.id);
+    const nextIdx = index + dir;
+    if (nextIdx < 0 || nextIdx >= ids.length) return;
+    const [moved] = ids.splice(index, 1);
+    ids.splice(nextIdx, 0, moved);
+    await patch({ providerOrder: ids });
+  };
+
+  const nowMs = useMinuteClockMs();
+  const isSnoozedNow = useMemo(() => {
+    if (!settings.snoozeUntil) return false;
+    const ts = Date.parse(settings.snoozeUntil);
+    return !Number.isNaN(ts) && ts > nowMs;
+  }, [settings.snoozeUntil, nowMs]);
+
+  const saveAgyPath = async () => {
+    const trimmed = agyPathDraft.trim();
+    if (trimmed) {
+      try {
+        const fresh = await onValidateCliPath(trimmed);
+        setAgyValidation(fresh);
+        if (!fresh.executable) {
+          onError("Selected agy path does not exist or is not executable.");
+          return;
+        }
+      } catch (err) {
+        onError(
+          err instanceof Error ? err.message : "Unable to validate agy path.",
+        );
+        return;
+      }
+    }
+    await patch({ agyPathOverride: trimmed || null });
+    flash("Antigravity path saved");
+  };
+
+  const saveCodexPath = async () => {
+    const trimmed = codexPathDraft.trim();
+    if (trimmed) {
+      try {
+        const fresh = await onValidateCliPath(trimmed);
+        setCodexValidation(fresh);
+        if (!fresh.executable) {
+          onError("Selected codex path does not exist or is not executable.");
+          return;
+        }
+      } catch (err) {
+        onError(
+          err instanceof Error ? err.message : "Unable to validate codex path.",
+        );
+        return;
+      }
+    }
+    await patch({ codexPathOverride: trimmed || null });
+    flash("Codex path saved");
+  };
+
+  const agyDirty = agyPathDraft.trim() !== (settings.agyPathOverride ?? "");
+  const codexDirty =
+    codexPathDraft.trim() !== (settings.codexPathOverride ?? "");
   const detectedCount = cliDiagnostics.filter((d) => d.found).length;
   const subIdx = section === "general" ? 0 : section === "alerts" ? 1 : 2;
+  const isCustomHotkey =
+    Boolean(settings.globalShortcut) &&
+    !shortcuts.some((s) => s.value === settings.globalShortcut);
 
   return (
     <div className="tab-stack">
@@ -202,7 +473,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
           role="tab"
           aria-selected={section === "general"}
           className={`settings-subtab ${section === "general" ? "is-active" : ""}`}
-          onClick={() => setSection("general")}
+          onClick={() => switchSection("general")}
         >
           <Sliders size={11} />
           <span>General</span>
@@ -212,7 +483,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
           role="tab"
           aria-selected={section === "alerts"}
           className={`settings-subtab ${section === "alerts" ? "is-active" : ""}`}
-          onClick={() => setSection("alerts")}
+          onClick={() => switchSection("alerts")}
         >
           <Bell size={11} />
           <span>Alerts &amp; Sound</span>
@@ -222,7 +493,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
           role="tab"
           aria-selected={section === "providers"}
           className={`settings-subtab ${section === "providers" ? "is-active" : ""}`}
-          onClick={() => setSection("providers")}
+          onClick={() => switchSection("providers")}
         >
           <Terminal size={11} />
           <span>CLIs &amp; Data</span>
@@ -239,7 +510,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
           <section className="settings-card">
             <div className="settings-card-head">
               <Palette size={13} />
-              <h3>Appearance</h3>
+              <h3>Appearance &amp; Window</h3>
             </div>
 
             <div className="setting-row is-stacked">
@@ -280,7 +551,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
               <div className="setting-row">
                 <div>
                   <strong>Windows 11 DWM Acrylic</strong>
-                  <span>Native translucent backdrop on Glass &amp; Cyber themes</span>
+                  <span>Native translucent backdrop on Glass &amp; Cyber themes (Win11)</span>
                 </div>
                 <button
                   type="button"
@@ -295,6 +566,27 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                 </button>
               </div>
             )}
+
+            <div className="setting-row is-stacked">
+              <div className="setting-label-row">
+                <strong>Flyout Height</strong>
+                <span className="mono-accent is-emerald">
+                  {settings.windowHeightPreset ?? "standard"}
+                </span>
+              </div>
+              <div className="segmented-pills is-three">
+                {WINDOW_HEIGHTS.map((h) => (
+                  <button
+                    key={h.id}
+                    type="button"
+                    className={`seg-pill ${(settings.windowHeightPreset ?? "standard") === h.id ? "is-active" : ""}`}
+                    onClick={() => patch({ windowHeightPreset: h.id })}
+                  >
+                    {h.label}
+                  </button>
+                ))}
+              </div>
+            </div>
           </section>
 
           <section className="settings-card">
@@ -346,6 +638,53 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
               </button>
             </div>
 
+            <div className="setting-row">
+              <div>
+                <strong>
+                  <BatteryCharging
+                    size={11}
+                    style={{ verticalAlign: "-1px", marginRight: 5 }}
+                  />
+                  Smart Battery Polling
+                </strong>
+                <span>
+                  Slow background polling 2× when hidden &amp; all quotas are
+                  healthy
+                </span>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={Boolean(settings.smartPollingEnabled)}
+                className={`toggle-switch ${settings.smartPollingEnabled ? "is-on" : ""}`}
+                onClick={() =>
+                  patch({ smartPollingEnabled: !settings.smartPollingEnabled })
+                }
+              >
+                <span className="toggle-knob" />
+              </button>
+            </div>
+
+            {isMac && (
+              <div className="setting-row is-stacked">
+                <div className="setting-label-row">
+                  <strong>Menu Bar Readout Style</strong>
+                </div>
+                <div className="segmented-pills is-three">
+                  {MENU_BAR_MODES.map((m) => (
+                    <button
+                      key={m.id}
+                      type="button"
+                      className={`seg-pill ${(settings.menuBarDisplayMode ?? "lowest_pct") === m.id ? "is-active" : ""}`}
+                      onClick={() => patch({ menuBarDisplayMode: m.id })}
+                    >
+                      {m.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
             <div className="setting-row is-stacked">
               <div className="setting-label-row">
                 <strong>
@@ -357,37 +696,11 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                 value={settings.trayMetric}
                 onChange={(e) => patch({ trayMetric: e.target.value })}
               >
-                <option value="lowest_all">
-                  Lowest Across All Live Providers (Auto)
-                </option>
-                <option value="lowest_antigravity">
-                  Antigravity — Lowest Bucket
-                </option>
-                <option value="gemini-5h">Antigravity — Gemini 5-Hour</option>
-                <option value="gemini-weekly">
-                  Antigravity — Gemini Weekly
-                </option>
-                <option value="3p-5h">Antigravity — Partner 5-Hour</option>
-                <option value="lowest_codex">
-                  OpenAI Codex — Lowest Bucket
-                </option>
-                <option value="codex-5h">OpenAI Codex — 5-Hour Limit</option>
-                <option value="codex-weekly">
-                  OpenAI Codex — Weekly Limit
-                </option>
-                <option value="lowest_claude">
-                  Claude Code — Lowest Bucket
-                </option>
-                <option value="claude-5h">Claude Code — 5-Hour Limit</option>
-                <option value="claude-weekly">
-                  Claude Code — Weekly Limit
-                </option>
-                <option value="deepseek-balance">
-                  DeepSeek API — Live Balance
-                </option>
-                <option value="openrouter-balance">
-                  OpenRouter — Live Balance
-                </option>
+                {trayMetricOptions.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
               </select>
             </div>
 
@@ -424,6 +737,17 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                   />
                   Global Toggle Hotkey
                 </strong>
+                <button
+                  type="button"
+                  className={`hotkey-record-btn ${recordingHotkey ? "is-recording" : ""}`}
+                  onClick={() => setRecordingHotkey((v) => !v)}
+                >
+                  {recordingHotkey
+                    ? "Press keys… (Esc cancel)"
+                    : isCustomHotkey
+                      ? `Custom: ${settings.globalShortcut}`
+                      : "Record Custom"}
+                </button>
               </div>
               <div className="segmented-pills is-four">
                 {shortcuts.map((opt) => (
@@ -432,6 +756,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                     type="button"
                     className={`seg-pill ${(settings.globalShortcut ?? null) === opt.value ? "is-active" : ""}`}
                     onClick={async () => {
+                      setRecordingHotkey(false);
                       await patch({ globalShortcut: opt.value });
                       flash(
                         opt.value
@@ -444,23 +769,6 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                   </button>
                 ))}
               </div>
-            </div>
-          </section>
-
-          <section className="settings-card">
-            <div className="danger-actions">
-              <button
-                type="button"
-                className="secondary-btn"
-                onClick={() => setSection("providers")}
-              >
-                <Download size={13} />
-                <span>Backups &amp; CLIs</span>
-              </button>
-              <button type="button" className="danger-btn" onClick={onQuit}>
-                <Power size={13} />
-                <span>Quit App</span>
-              </button>
             </div>
           </section>
         </>
@@ -509,255 +817,350 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
 
           {!settings.notificationsEnabled && (
             <div className="notif-paused-hint">
-              Desktop notifications are off. Alert badges and scheduled reset
-              reminders are paused until re-enabled.
+              Desktop notifications are off. Settings below are preserved but
+              paused until re-enabled.
             </div>
           )}
 
-          <div className="setting-row">
-            <div>
-              <strong>Notification Sound</strong>
-              <span>Play audible tone with alerts (works when hidden)</span>
+          <div
+            className={`alerts-body ${!settings.notificationsEnabled ? "is-alerts-muted" : ""}`}
+          >
+            {/* Quick Snooze Bar */}
+            <div className="snooze-row">
+              <div className="snooze-label">
+                <BellOff size={12} />
+                <span>
+                  {isSnoozedNow ? (
+                    <>
+                      Alerts snoozed (resumes in{" "}
+                      <CountdownText
+                        isoTime={settings.snoozeUntil}
+                        compact
+                      />
+                      )
+                    </>
+                  ) : (
+                    "Temporarily silence alerts"
+                  )}
+                </span>
+              </div>
+              {isSnoozedNow ? (
+                <button
+                  type="button"
+                  className="head-inline-btn is-active-snooze"
+                  onClick={async () => {
+                    await onSnoozeAlerts(null);
+                    flash("Alerts resumed");
+                  }}
+                >
+                  Resume
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="head-inline-btn"
+                  disabled={!settings.notificationsEnabled}
+                  onClick={async () => {
+                    await onSnoozeAlerts(2);
+                    flash("Alerts snoozed for 2 hours");
+                  }}
+                >
+                  Snooze 2h
+                </button>
+              )}
             </div>
-            <button
-              type="button"
-              role="switch"
-              aria-checked={settings.notificationSoundEnabled}
-              className={`toggle-switch ${settings.notificationSoundEnabled ? "is-on" : ""}`}
-              onClick={async () => {
-                const nextOn = !settings.notificationSoundEnabled;
-                await patch({ notificationSoundEnabled: nextOn });
-                if (nextOn) {
-                  await triggerSoundPreview({
-                    style: settings.notificationSoundStyle,
-                    volume: volumeDraft,
-                    cue: "test",
-                  });
-                }
-              }}
-            >
-              <span className="toggle-knob" />
-            </button>
-          </div>
 
-          {settings.notificationSoundEnabled && (
-            <>
+            <div className="setting-row">
+              <div>
+                <strong>Notification Sound</strong>
+                <span>Play audible tone with alerts (works when hidden)</span>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                disabled={!settings.notificationsEnabled}
+                aria-checked={settings.notificationSoundEnabled}
+                className={`toggle-switch ${settings.notificationSoundEnabled ? "is-on" : ""}`}
+                onClick={async () => {
+                  const nextOn = !settings.notificationSoundEnabled;
+                  await patch({ notificationSoundEnabled: nextOn });
+                  if (nextOn) {
+                    await triggerSoundPreview({
+                      style: settings.notificationSoundStyle,
+                      volume: volumeDraft,
+                      cue: "test",
+                    });
+                  }
+                }}
+              >
+                <span className="toggle-knob" />
+              </button>
+            </div>
+
+            {settings.notificationSoundEnabled && (
+              <>
+                <div className="setting-row is-stacked">
+                  <div className="setting-label-row">
+                    <strong>Sound Style</strong>
+                    <span className="mono-accent is-emerald">
+                      {settings.notificationSoundStyle}
+                    </span>
+                  </div>
+                  <div className="segmented-pills is-four">
+                    {SOUND_STYLES.map((st) => (
+                      <button
+                        key={st.id}
+                        type="button"
+                        disabled={!settings.notificationsEnabled}
+                        className={`seg-pill ${settings.notificationSoundStyle === st.id ? "is-active" : ""}`}
+                        onClick={async () => {
+                          await patch({ notificationSoundStyle: st.id });
+                          await triggerSoundPreview({
+                            style: st.id,
+                            volume: volumeDraft,
+                            cue: "reset",
+                          });
+                        }}
+                      >
+                        {st.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {(isMac || settings.notificationSoundStyle !== "system") && (
+                  <div className="setting-row is-stacked">
+                    <div className="setting-label-row">
+                      <strong>Sound Volume</strong>
+                      <span className="mono-accent is-emerald">
+                        {volumeDraft}%
+                      </span>
+                    </div>
+                    <ArsenalSlidebar
+                      value={volumeDraft}
+                      min={10}
+                      max={100}
+                      unit="percent"
+                      accentColor="var(--emerald)"
+                      compact
+                      hideSteppers
+                      disableHealthColors
+                      disabled={!settings.notificationsEnabled}
+                      onChange={(v) =>
+                        setVolumeDraft(Math.max(10, Math.round(v)))
+                      }
+                      onCommit={async (v) => {
+                        const nextVol = Math.max(10, Math.round(v));
+                        await patch({ notificationSoundVolume: nextVol });
+                        await triggerSoundPreview({
+                          style: settings.notificationSoundStyle,
+                          volume: nextVol,
+                          cue: "test",
+                        });
+                      }}
+                    />
+                  </div>
+                )}
+              </>
+            )}
+
+            <div className="setting-divider" />
+
+            <div className="setting-row">
+              <div>
+                <strong>Unused Quota Reset Reminders</strong>
+                <span>
+                  Notify 1 day before, 12h before, &amp; hourly in the final 12h
+                  while any coding agent still has unused quota
+                </span>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                disabled={!settings.notificationsEnabled}
+                aria-checked={settings.resetRemindersEnabled}
+                className={`toggle-switch ${settings.resetRemindersEnabled ? "is-on" : ""}`}
+                onClick={() =>
+                  patch({
+                    resetRemindersEnabled: !settings.resetRemindersEnabled,
+                  })
+                }
+              >
+                <span className="toggle-knob" />
+              </button>
+            </div>
+
+            {settings.resetRemindersEnabled && (
               <div className="setting-row is-stacked">
                 <div className="setting-label-row">
-                  <strong>Sound Style</strong>
-                  <span className="mono-accent is-emerald">
-                    {settings.notificationSoundStyle}
+                  <strong>Minimum Unused Quota to Remind</strong>
+                  <span className="mono-accent is-amber">
+                    &ge; {settings.resetReminderMinRemainingPct}% left
                   </span>
                 </div>
                 <div className="segmented-pills is-four">
-                  {SOUND_STYLES.map((st) => (
+                  {MIN_UNUSED_OPTIONS.map((pct) => (
                     <button
-                      key={st.id}
+                      key={pct}
                       type="button"
-                      className={`seg-pill ${settings.notificationSoundStyle === st.id ? "is-active" : ""}`}
-                      onClick={async () => {
-                        await patch({ notificationSoundStyle: st.id });
-                        await triggerSoundPreview({
-                          style: st.id,
-                          volume: volumeDraft,
-                          cue: "reset",
-                        });
-                      }}
+                      disabled={!settings.notificationsEnabled}
+                      className={`seg-pill ${settings.resetReminderMinRemainingPct === pct ? "is-active" : ""}`}
+                      onClick={() =>
+                        patch({ resetReminderMinRemainingPct: pct })
+                      }
                     >
-                      {st.label}
+                      {pct}%+
                     </button>
                   ))}
                 </div>
               </div>
+            )}
 
-              {(isMac || settings.notificationSoundStyle !== "system") && (
-                <div className="setting-row is-stacked">
-                  <div className="setting-label-row">
-                    <strong>Sound Volume</strong>
-                    <span className="mono-accent is-emerald">
-                      {volumeDraft}%
-                    </span>
-                  </div>
-                  <ArsenalSlidebar
-                    value={volumeDraft}
-                    min={10}
-                    max={100}
-                    unit="percent"
-                    accentColor="#10b981"
-                    compact
-                    hideSteppers
-                    disableHealthColors
-                    onChange={(v) => setVolumeDraft(Math.max(10, Math.round(v)))}
-                    onCommit={async (v) => {
-                      const nextVol = Math.max(10, Math.round(v));
-                      await patch({ notificationSoundVolume: nextVol });
-                      await triggerSoundPreview({
-                        style: settings.notificationSoundStyle,
-                        volume: nextVol,
-                        cue: "test",
-                      });
-                    }}
+            {/* Quiet Hours */}
+            <div className="setting-row">
+              <div>
+                <strong>
+                  <Moon
+                    size={11}
+                    style={{ verticalAlign: "-1px", marginRight: 5 }}
                   />
-                </div>
-              )}
-            </>
-          )}
-
-          <div className="setting-divider" />
-
-          <div className="setting-row">
-            <div>
-              <strong>Unused Quota &amp; Credit Reset Reminders</strong>
-              <span>
-                Notify 1 day before, 12h before, &amp; hourly in the final 12h
-                for coding agents and AI Credit Vault tools (Flow, Higgsfield, etc.)
-              </span>
-            </div>
-            <button
-              type="button"
-              role="switch"
-              aria-checked={settings.resetRemindersEnabled}
-              className={`toggle-switch ${settings.resetRemindersEnabled ? "is-on" : ""}`}
-              onClick={() =>
-                patch({
-                  resetRemindersEnabled: !settings.resetRemindersEnabled,
-                })
-              }
-            >
-              <span className="toggle-knob" />
-            </button>
-          </div>
-
-          {settings.resetRemindersEnabled && (
-            <div className="setting-row is-stacked">
-              <div className="setting-label-row">
-                <strong>Minimum Unused Quota to Remind</strong>
-                <span className="mono-accent is-amber">
-                  &ge; {settings.resetReminderMinRemainingPct}% left
-                </span>
+                  Quiet Hours (Do Not Disturb)
+                </strong>
+                <span>Silence desktop popups &amp; chimes overnight</span>
               </div>
-              <div className="segmented-pills is-four">
-                {MIN_UNUSED_OPTIONS.map((pct) => (
-                  <button
-                    key={pct}
-                    type="button"
-                    className={`seg-pill ${settings.resetReminderMinRemainingPct === pct ? "is-active" : ""}`}
-                    onClick={() =>
-                      patch({ resetReminderMinRemainingPct: pct })
+              <button
+                type="button"
+                role="switch"
+                disabled={!settings.notificationsEnabled}
+                aria-checked={Boolean(settings.quietHoursEnabled)}
+                className={`toggle-switch ${settings.quietHoursEnabled ? "is-on" : ""}`}
+                onClick={() =>
+                  patch({ quietHoursEnabled: !settings.quietHoursEnabled })
+                }
+              >
+                <span className="toggle-knob" />
+              </button>
+            </div>
+
+            {settings.quietHoursEnabled && (
+              <div className="quiet-hours-grid">
+                <label className="field">
+                  <span>From (Local)</span>
+                  <select
+                    className="settings-select"
+                    disabled={!settings.notificationsEnabled}
+                    value={settings.quietHoursStart ?? 23}
+                    onChange={(e) =>
+                      patch({ quietHoursStart: Number(e.target.value) })
                     }
                   >
-                    {pct}%+
-                  </button>
-                ))}
+                    {HOURS_24.map((h) => (
+                      <option key={h} value={h}>
+                        {formatHourOption(h)}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="field">
+                  <span>Until (Local)</span>
+                  <select
+                    className="settings-select"
+                    disabled={!settings.notificationsEnabled}
+                    value={settings.quietHoursEnd ?? 8}
+                    onChange={(e) =>
+                      patch({ quietHoursEnd: Number(e.target.value) })
+                    }
+                  >
+                    {HOURS_24.map((h) => (
+                      <option key={h} value={h}>
+                        {formatHourOption(h)}
+                      </option>
+                    ))}
+                  </select>
+                </label>
               </div>
+            )}
+
+            <div className="setting-divider" />
+
+            <div className="setting-row is-stacked">
+              <div className="setting-label-row">
+                <strong>Quota Alert Thresholds</strong>
+                <span className="mono-accent is-amber">
+                  Crit {critDraft}% · Warn {warnDraft}%
+                </span>
+              </div>
+              <DualRangeBar
+                criticalPct={critDraft}
+                warnPct={warnDraft}
+                disabled={!settings.notificationsEnabled}
+                onChange={(nextCrit, nextWarn) => {
+                  setCritDraft(nextCrit);
+                  setWarnDraft(nextWarn);
+                }}
+                onCommit={(finalCrit, finalWarn) => {
+                  patch({
+                    criticalThresholdPct: finalCrit,
+                    warnThresholdPct: finalWarn,
+                  });
+                }}
+              />
             </div>
-          )}
 
-          <div className="setting-divider" />
+            <div className="notif-test-grid">
+              <button
+                type="button"
+                className="secondary-btn"
+                onClick={async () => {
+                  await triggerSoundPreview({
+                    style: settings.notificationSoundStyle,
+                    volume: volumeDraft,
+                    cue: "reset",
+                  });
+                  flash("Played sound preview");
+                }}
+                title="Preview the selected notification sound"
+              >
+                <Volume2 size={13} />
+                <span>Test Sound</span>
+              </button>
 
-          <div className="setting-row is-stacked">
-            <div className="setting-label-row">
-              <strong>Warning Alert Threshold</strong>
-              <span className="mono-accent is-amber">
-                {warnDraft}% remaining
-              </span>
+              <button
+                type="button"
+                className="secondary-btn"
+                disabled={!settings.notificationsEnabled}
+                onClick={async () => {
+                  await onSendTestAlert("reset");
+                  flash(
+                    isMac
+                      ? "Reset preview sent (check System Settings → Notifications if hidden)"
+                      : "Reset reminder preview sent",
+                  );
+                }}
+                title="Preview the 12h/hourly unused-quota reset notification"
+              >
+                <BellRing size={13} />
+                <span>Reset Alert</span>
+              </button>
+
+              <button
+                type="button"
+                className="secondary-btn"
+                disabled={!settings.notificationsEnabled}
+                onClick={async () => {
+                  await onSendTestAlert("default");
+                  flash(
+                    isMac
+                      ? "Test alert sent (check System Settings → Notifications if hidden)"
+                      : "Test notification sent",
+                  );
+                }}
+                title="Send a standard test desktop notification"
+              >
+                <ShieldAlert size={13} />
+                <span>Test Alert</span>
+              </button>
             </div>
-            <ArsenalSlidebar
-              value={warnDraft}
-              min={5}
-              max={90}
-              unit="percent"
-              accentColor="#f59e0b"
-              compact
-              hideSteppers
-              disableHealthColors
-              onChange={(v) => {
-                const nextWarn = Math.max(5, Math.round(v));
-                setWarnDraft(nextWarn);
-                if (critDraft > nextWarn) setCritDraft(nextWarn);
-              }}
-              onCommit={(v) => {
-                const nextWarn = Math.max(5, Math.round(v));
-                patch({
-                  warnThresholdPct: nextWarn,
-                  criticalThresholdPct: Math.min(critDraft, nextWarn),
-                });
-              }}
-            />
-          </div>
-
-          <div className="setting-row is-stacked">
-            <div className="setting-label-row">
-              <strong>Critical Alert Threshold</strong>
-              <span className="mono-accent is-red">{critDraft}% remaining</span>
-            </div>
-            <ArsenalSlidebar
-              value={critDraft}
-              min={1}
-              max={Math.max(5, warnDraft)}
-              unit="percent"
-              accentColor="#ef4444"
-              compact
-              hideSteppers
-              disableHealthColors
-              onChange={(v) => setCritDraft(Math.max(1, Math.round(v)))}
-              onCommit={(v) =>
-                patch({ criticalThresholdPct: Math.max(1, Math.round(v)) })
-              }
-            />
-          </div>
-
-          <div className="notif-test-grid">
-            <button
-              type="button"
-              className="secondary-btn"
-              onClick={async () => {
-                await triggerSoundPreview({
-                  style: settings.notificationSoundStyle,
-                  volume: volumeDraft,
-                  cue: "reset",
-                });
-                flash("Played sound preview");
-              }}
-              title="Preview the selected notification sound"
-            >
-              <Volume2 size={13} />
-              <span>Test Sound</span>
-            </button>
-
-            <button
-              type="button"
-              className="secondary-btn"
-              onClick={async () => {
-                await onSendTestAlert("reset");
-                flash(
-                  isMac
-                    ? "Reset preview sent (check System Settings → Notifications if hidden)"
-                    : "Reset reminder preview sent",
-                );
-              }}
-              title="Preview the 12h/hourly unused-quota reset notification"
-            >
-              <BellRing size={13} />
-              <span>Reset Alert</span>
-            </button>
-
-            <button
-              type="button"
-              className="secondary-btn"
-              onClick={async () => {
-                await onSendTestAlert("default");
-                flash(
-                  isMac
-                    ? "Test alert sent (check System Settings → Notifications if hidden)"
-                    : "Test notification sent",
-                );
-              }}
-              title="Send a standard test desktop notification"
-            >
-              <ShieldAlert size={13} />
-              <span>Test Alert</span>
-            </button>
           </div>
         </section>
       )}
@@ -767,7 +1170,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
           <section className="settings-card">
             <div className="settings-card-head">
               <Terminal size={13} />
-              <h3>Live CLI Detection</h3>
+              <h3>Live Providers &amp; Order</h3>
               <button
                 type="button"
                 className="head-inline-btn"
@@ -783,29 +1186,67 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
               </button>
             </div>
 
-            <div className="cli-diag-list">
-              {cliDiagnostics.map((d) => (
-                <div
-                  key={d.id}
-                  className={`cli-diag-row ${d.found ? "is-found" : "is-missing"}`}
-                >
-                  <span className="cli-diag-icon">
-                    {d.found ? (
-                      <CheckCircle2 size={13} />
-                    ) : (
-                      <XCircle size={13} />
-                    )}
-                  </span>
-                  <div className="cli-diag-text">
-                    <strong>{d.label}</strong>
-                    <span title={d.resolvedPath ?? "Not detected"}>
-                      {d.found && d.resolvedPath
-                        ? d.resolvedPath
-                        : "Not detected — install or set custom path below"}
+            <div className="provider-mgr-list">
+              {orderedProviders.map((item, idx) => {
+                const diag = cliDiagnostics.find((d) => d.id === item.id);
+                const isEnabled = !(settings.hiddenProviders ?? []).includes(
+                  item.id,
+                );
+                return (
+                  <div
+                    key={item.id}
+                    className={`cli-diag-row ${diag?.found ? "is-found" : "is-missing"} ${!isEnabled ? "is-hidden-prov" : ""}`}
+                  >
+                    <span className="cli-diag-icon">
+                      {diag?.found ? (
+                        <CheckCircle2 size={13} />
+                      ) : (
+                        <XCircle size={13} />
+                      )}
                     </span>
+                    <div className="cli-diag-text">
+                      <strong>{item.label}</strong>
+                      <span title={diag?.resolvedPath ?? "Not detected"}>
+                        {diag?.found && diag.resolvedPath
+                          ? diag.resolvedPath
+                          : "Not detected — install or set custom path below"}
+                      </span>
+                    </div>
+                    <div className="provider-mgr-controls">
+                      <button
+                        type="button"
+                        className="icon-ghost-btn is-sm"
+                        disabled={idx === 0}
+                        onClick={() => moveProvider(idx, -1)}
+                        title="Move up"
+                        aria-label={`Move ${item.label} up`}
+                      >
+                        <ArrowUp size={11} />
+                      </button>
+                      <button
+                        type="button"
+                        className="icon-ghost-btn is-sm"
+                        disabled={idx === orderedProviders.length - 1}
+                        onClick={() => moveProvider(idx, 1)}
+                        title="Move down"
+                        aria-label={`Move ${item.label} down`}
+                      >
+                        <ArrowDown size={11} />
+                      </button>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={isEnabled}
+                        aria-label={`Show ${item.label}`}
+                        className={`toggle-switch is-compact ${isEnabled ? "is-on" : ""}`}
+                        onClick={() => toggleProviderVisible(item.id)}
+                      >
+                        <span className="toggle-knob" />
+                      </button>
+                    </div>
                   </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
 
             <div className="setting-divider" />
@@ -820,7 +1261,8 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                   Claude Statusline Bridge
                 </strong>
                 <span>
-                  Captures live 5h &amp; 7d quota via ~/.claude/statusline-plugins
+                  Captures live 5h &amp; 7d quota via{" "}
+                  <code className="inline-code">~/.claude/statusline-plugins</code>
                 </span>
               </div>
               <button
@@ -945,17 +1387,27 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
 
           <section className="settings-card">
             <div className="settings-card-head">
-              <Power size={13} />
+              <Download size={13} />
               <h3>Custom Paths &amp; Backups</h3>
             </div>
 
             <div className="setting-row is-stacked">
               <div className="setting-label-row">
                 <strong>
-                  {isMac
-                    ? "Custom `agy` Path (Optional)"
-                    : "Custom `agy.exe` Path (Optional)"}
+                  Custom <code className="inline-code">{isMac ? "agy" : "agy.exe"}</code>{" "}
+                  Path (Optional)
                 </strong>
+                {agyValidation && (
+                  <span
+                    className={`path-status-tag ${agyValidation.executable ? "is-ok" : "is-err"}`}
+                  >
+                    {agyValidation.executable
+                      ? "Executable ✓"
+                      : agyValidation.exists
+                        ? "Not executable"
+                        : "Not found"}
+                  </span>
+                )}
               </div>
               <div className="path-input-row">
                 <input
@@ -968,16 +1420,29 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                   }
                   value={agyPathDraft}
                   onChange={(e) => setAgyPathDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      saveAgyPath();
+                    }
+                  }}
                 />
                 <button
                   type="button"
-                  className="mini-save-btn"
+                  className="mini-action-btn"
+                  title="Browse for executable"
+                  aria-label="Browse for agy executable"
                   onClick={async () => {
-                    await patch({
-                      agyPathOverride: agyPathDraft.trim() || null,
-                    });
-                    flash("Antigravity path saved");
+                    const picked = await onBrowseCliPath();
+                    if (picked) setAgyPathDraft(picked);
                   }}
+                >
+                  <FolderOpen size={12} />
+                </button>
+                <button
+                  type="button"
+                  className={`mini-save-btn ${agyDirty ? "is-dirty" : ""}`}
+                  onClick={saveAgyPath}
                 >
                   Save
                 </button>
@@ -987,10 +1452,23 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
             <div className="setting-row is-stacked">
               <div className="setting-label-row">
                 <strong>
-                  {isMac
-                    ? "Custom `codex` Path (Optional)"
-                    : "Custom `codex.exe` Path (Optional)"}
+                  Custom{" "}
+                  <code className="inline-code">
+                    {isMac ? "codex" : "codex.exe"}
+                  </code>{" "}
+                  Path (Optional)
                 </strong>
+                {codexValidation && (
+                  <span
+                    className={`path-status-tag ${codexValidation.executable ? "is-ok" : "is-err"}`}
+                  >
+                    {codexValidation.executable
+                      ? "Executable ✓"
+                      : codexValidation.exists
+                        ? "Not executable"
+                        : "Not found"}
+                  </span>
+                )}
               </div>
               <div className="path-input-row">
                 <input
@@ -1003,16 +1481,29 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                   }
                   value={codexPathDraft}
                   onChange={(e) => setCodexPathDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      saveCodexPath();
+                    }
+                  }}
                 />
                 <button
                   type="button"
-                  className="mini-save-btn"
+                  className="mini-action-btn"
+                  title="Browse for executable"
+                  aria-label="Browse for codex executable"
                   onClick={async () => {
-                    await patch({
-                      codexPathOverride: codexPathDraft.trim() || null,
-                    });
-                    flash("Codex path saved");
+                    const picked = await onBrowseCliPath();
+                    if (picked) setCodexPathDraft(picked);
                   }}
+                >
+                  <FolderOpen size={12} />
+                </button>
+                <button
+                  type="button"
+                  className={`mini-save-btn ${codexDirty ? "is-dirty" : ""}`}
+                  onClick={saveCodexPath}
                 >
                   Save
                 </button>
@@ -1047,7 +1538,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                     await navigator.clipboard.writeText(json);
                     flash("Backup JSON copied to clipboard");
                   } catch {
-                    flash("Could not access clipboard");
+                    onError("Could not access clipboard");
                   }
                 }}
                 title="Copy backup JSON to clipboard"
@@ -1060,7 +1551,25 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                 type="button"
                 className="secondary-btn"
                 onClick={async () => {
-                  // Prevent Windows focus-loss auto-hide while native file dialog is open
+                  const hasTauri = Boolean(
+                    (window as unknown as { __TAURI_INTERNALS__?: unknown })
+                      .__TAURI_INTERNALS__,
+                  );
+                  if (hasTauri) {
+                    try {
+                      const jsonText = await onBrowseBackupJson();
+                      if (!jsonText) return;
+                      const ok = await onImportBackup(jsonText);
+                      if (ok) flash("Backup restored");
+                    } catch (err) {
+                      onError(
+                        err instanceof Error
+                          ? err.message
+                          : "Failed to open backup file",
+                      );
+                    }
+                    return;
+                  }
                   await setBlurHideSuppressed(true).catch(() => {});
                   const release = () => {
                     window.removeEventListener("focus", release);
@@ -1096,27 +1605,26 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
               />
             </div>
 
-            <div className="danger-actions">
-              <button
-                type="button"
-                className="secondary-btn"
-                onClick={async () => {
-                  await onClearHistory();
-                  flash("Usage history cleared");
-                }}
-              >
-                <Trash2 size={13} />
-                <span>Clear History</span>
-              </button>
-
-              <button type="button" className="danger-btn" onClick={onQuit}>
-                <Power size={13} />
-                <span>Quit App</span>
-              </button>
-            </div>
+            <button
+              type="button"
+              className="secondary-btn is-full"
+              onClick={onClearHistory}
+            >
+              <Trash2 size={13} />
+              <span>Clear Burn-Rate History (Undoable)</span>
+            </button>
           </section>
         </>
       )}
+
+      {/* Consistent footer across all Settings sections */}
+      <footer className="settings-footer-bar">
+        <span className="settings-version">AI Arsenal v0.1.0</span>
+        <button type="button" className="danger-btn is-compact-btn" onClick={onQuit}>
+          <Power size={12} />
+          <span>Quit App</span>
+        </button>
+      </footer>
     </div>
   );
 };

@@ -8,10 +8,12 @@ use crate::models::{AppSettings, ProviderMetric, ProviderSnapshot, QuotaBucket, 
 
 static HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
 
-fn http_client() -> &'static reqwest::Client {
+pub(crate) fn http_client() -> &'static reqwest::Client {
     HTTP_CLIENT.get_or_init(|| {
         reqwest::Client::builder()
             .timeout(Duration::from_secs(10))
+            .pool_idle_timeout(Duration::from_secs(90))
+            .pool_max_idle_per_host(2)
             .user_agent("AI-Arsenal/0.1")
             .build()
             .unwrap_or_else(|_| reqwest::Client::new())

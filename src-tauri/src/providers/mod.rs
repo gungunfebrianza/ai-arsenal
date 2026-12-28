@@ -2,6 +2,7 @@ pub mod antigravity;
 pub mod balances;
 pub mod claude;
 pub mod codex;
+pub mod manual_sync;
 
 use std::collections::HashMap;
 use std::ffi::OsString;

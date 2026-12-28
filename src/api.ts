@@ -4,8 +4,10 @@ import { createDemoPayload, isBrowserDemoMode } from "./demoData";
 import type {
   AppSettings,
   DashboardPayload,
+  ManualService,
   ManualServiceInput,
   NotificationSoundStyle,
+  PathValidationResult,
 } from "./types";
 
 export const EVENT_STATE_UPDATED = "arsenal://state-updated";
@@ -32,6 +34,57 @@ export async function refreshNow(): Promise<DashboardPayload> {
     return structuredClone(s);
   }
   return invoke<DashboardPayload>("refresh_now");
+}
+
+export async function refreshProvider(
+  providerId: string,
+): Promise<DashboardPayload> {
+  if (isBrowserDemoMode()) {
+    const s = getDemoState();
+    s.revision += 1;
+    s.lastPollAt = new Date().toISOString();
+    return structuredClone(s);
+  }
+  return invoke<DashboardPayload>("refresh_provider", { providerId });
+}
+
+export async function validateCliPath(
+  path: string,
+): Promise<PathValidationResult> {
+  if (isBrowserDemoMode()) {
+    const trimmed = path.trim();
+    return {
+      exists: trimmed.length > 0,
+      executable: trimmed.length > 0,
+      resolvedPath: trimmed,
+    };
+  }
+  return invoke<PathValidationResult>("validate_cli_path", { path });
+}
+
+export async function browseCliPath(): Promise<string | null> {
+  if (isBrowserDemoMode()) return null;
+  return invoke<string | null>("browse_cli_path");
+}
+
+export async function browseBackupJson(): Promise<string | null> {
+  if (isBrowserDemoMode()) return null;
+  return invoke<string | null>("browse_backup_json");
+}
+
+export async function snoozeAlerts(
+  hours: number | null,
+): Promise<DashboardPayload> {
+  if (isBrowserDemoMode()) {
+    const s = getDemoState();
+    s.revision += 1;
+    s.settings.snoozeUntil =
+      hours && hours > 0
+        ? new Date(Date.now() + hours * 3_600_000).toISOString()
+        : null;
+    return structuredClone(s);
+  }
+  return invoke<DashboardPayload>("snooze_alerts", { hours });
 }
 
 export async function updateSettings(
@@ -149,6 +202,51 @@ export async function deleteManualService(
   return invoke<DashboardPayload>("delete_manual_service", { id });
 }
 
+export async function restoreManualService(
+  service: ManualService,
+  index: number,
+): Promise<DashboardPayload> {
+  if (isBrowserDemoMode()) {
+    const s = getDemoState();
+    s.revision += 1;
+    if (!s.manualServices.some((m) => m.id === service.id)) {
+      const next = [...s.manualServices];
+      next.splice(Math.min(index, next.length), 0, service);
+      s.manualServices = next;
+    }
+    return structuredClone(s);
+  }
+  return invoke<DashboardPayload>("restore_manual_service", { service, index });
+}
+
+export async function setManualApiKey(
+  serviceId: string,
+  apiKey: string,
+): Promise<DashboardPayload> {
+  if (isBrowserDemoMode()) {
+    const s = getDemoState();
+    s.revision += 1;
+    s.manualServices = s.manualServices.map((m) =>
+      m.id === serviceId
+        ? { ...m, hasApiKey: apiKey.trim().length > 0, lastSyncError: null }
+        : m,
+    );
+    return structuredClone(s);
+  }
+  return invoke<DashboardPayload>("set_manual_api_key", { serviceId, apiKey });
+}
+
+export async function syncManualServiceNow(
+  serviceId: string,
+): Promise<DashboardPayload> {
+  if (isBrowserDemoMode()) {
+    const s = getDemoState();
+    s.revision += 1;
+    return structuredClone(s);
+  }
+  return invoke<DashboardPayload>("sync_manual_service_now", { serviceId });
+}
+
 export async function exportBackupJson(): Promise<string> {
   if (isBrowserDemoMode()) {
     const s = getDemoState();
@@ -190,6 +288,11 @@ export async function setClaudeBridge(
 export async function clearUsageHistory(): Promise<DashboardPayload> {
   if (isBrowserDemoMode()) return structuredClone(getDemoState());
   return invoke<DashboardPayload>("clear_usage_history");
+}
+
+export async function restoreUsageHistory(): Promise<DashboardPayload> {
+  if (isBrowserDemoMode()) return structuredClone(getDemoState());
+  return invoke<DashboardPayload>("restore_usage_history");
 }
 
 export async function playTestSound(options?: {

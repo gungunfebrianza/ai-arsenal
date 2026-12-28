@@ -90,6 +90,18 @@ pub struct ManualService {
     pub spent_this_month: f64,
     #[serde(default)]
     pub spent_month_key: Option<String>,
+    #[serde(default)]
+    pub reset_cadence: Option<String>, // "daily" | "weekly" | "monthly"
+    #[serde(default)]
+    pub next_reset_at: Option<String>,
+    #[serde(default)]
+    pub auto_reset_enabled: bool,
+    #[serde(default)]
+    pub api_provider: Option<String>, // "openrouter" | "deepseek"
+    #[serde(default)]
+    pub has_api_key: bool,
+    #[serde(default)]
+    pub last_sync_error: Option<String>,
     pub notes: String,
     #[serde(default)]
     pub alert_below_pct: Option<u32>,
@@ -123,6 +135,14 @@ pub struct ManualServiceInput {
     pub auto_renew_prompt: bool,
     #[serde(default)]
     pub reset_spent_this_month: bool,
+    #[serde(default)]
+    pub reset_cadence: Option<String>,
+    #[serde(default)]
+    pub next_reset_at: Option<String>,
+    #[serde(default)]
+    pub auto_reset_enabled: bool,
+    #[serde(default)]
+    pub api_provider: Option<String>,
     pub notes: String,
     #[serde(default)]
     pub alert_below_pct: Option<u32>,
@@ -132,6 +152,8 @@ pub struct ManualServiceInput {
 #[serde(rename_all = "camelCase")]
 pub struct HistorySample {
     pub timestamp: String,
+    #[serde(default)]
+    pub ts_ms: i64,
     pub bucket_id: String,
     pub remaining_fraction: f64,
 }
@@ -170,6 +192,37 @@ fn default_reset_reminder_min_pct() -> u32 {
     1
 }
 
+fn default_provider_order() -> Vec<String> {
+    vec![
+        "antigravity".to_string(),
+        "codex".to_string(),
+        "claude".to_string(),
+    ]
+}
+
+fn default_quiet_hours_start() -> u8 {
+    23
+}
+
+fn default_quiet_hours_end() -> u8 {
+    8
+}
+
+fn default_menu_bar_display_mode() -> String {
+    #[cfg(target_os = "macos")]
+    {
+        "lowest_pct".to_string()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        "icon_only".to_string()
+    }
+}
+
+fn default_window_height_preset() -> String {
+    "standard".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ResetReminderState {
@@ -206,9 +259,27 @@ pub struct AppSettings {
     pub reset_reminders_enabled: bool,
     #[serde(default = "default_reset_reminder_min_pct")]
     pub reset_reminder_min_remaining_pct: u32,
+    #[serde(default)]
+    pub quiet_hours_enabled: bool,
+    #[serde(default = "default_quiet_hours_start")]
+    pub quiet_hours_start: u8,
+    #[serde(default = "default_quiet_hours_end")]
+    pub quiet_hours_end: u8,
+    #[serde(default)]
+    pub snooze_until: Option<String>,
     pub warn_threshold_pct: u32,
     pub critical_threshold_pct: u32,
     pub tray_metric: String,
+    #[serde(default = "default_menu_bar_display_mode")]
+    pub menu_bar_display_mode: String, // "icon_only" | "lowest_pct" | "multi_summary"
+    #[serde(default = "default_window_height_preset")]
+    pub window_height_preset: String, // "compact" | "standard" | "tall"
+    #[serde(default = "default_true")]
+    pub smart_polling_enabled: bool,
+    #[serde(default)]
+    pub hidden_providers: Vec<String>,
+    #[serde(default = "default_provider_order")]
+    pub provider_order: Vec<String>,
     pub pin_window: bool,
     #[serde(default = "default_theme")]
     pub theme: String, // "obsidian" | "midnight" | "glass" | "cyber" | "light" | "system"
@@ -235,9 +306,18 @@ impl Default for AppSettings {
             notification_sound_volume: default_sound_volume(),
             reset_reminders_enabled: default_true(),
             reset_reminder_min_remaining_pct: default_reset_reminder_min_pct(),
+            quiet_hours_enabled: false,
+            quiet_hours_start: default_quiet_hours_start(),
+            quiet_hours_end: default_quiet_hours_end(),
+            snooze_until: None,
             warn_threshold_pct: 20,
             critical_threshold_pct: 10,
             tray_metric: "lowest_all".to_string(),
+            menu_bar_display_mode: default_menu_bar_display_mode(),
+            window_height_preset: default_window_height_preset(),
+            smart_polling_enabled: true,
+            hidden_providers: Vec::new(),
+            provider_order: default_provider_order(),
             pin_window: false,
             theme: default_theme(),
             global_shortcut: default_global_shortcut(),
@@ -248,6 +328,21 @@ impl Default for AppSettings {
             windows_acrylic: false,
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CachedSnapshotFile {
+    pub providers: Vec<ProviderSnapshot>,
+    pub last_poll_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PathValidationResult {
+    pub exists: bool,
+    pub executable: bool,
+    pub resolved_path: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

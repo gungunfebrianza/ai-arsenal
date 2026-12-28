@@ -102,10 +102,45 @@ export function formatHoursShort(hours: number): string {
   return h > 0 ? `${d}d ${h}h` : `${d}d`;
 }
 
-export function getHealthColor(remainingRatio: number): string {
-  if (remainingRatio >= 0.5) return "#10b981";
-  if (remainingRatio >= 0.2) return "#f59e0b";
+export function getHealthColor(
+  remainingRatio: number,
+  warnThresholdPct = 50,
+  criticalThresholdPct = 20,
+): string {
+  const pct = remainingRatio * 100;
+  const warn = Math.max(1, Math.min(95, warnThresholdPct));
+  const crit = Math.max(1, Math.min(warn, criticalThresholdPct));
+  if (pct > warn) return "var(--emerald)";
+  if (pct > crit) return "var(--amber)";
+  return "var(--red)";
+}
+
+/**
+ * Returns raw hex health color for SVG/Canvas contexts that prefer concrete values
+ * while still honoring theme-aware thresholds.
+ */
+export function getHealthColorHex(
+  remainingRatio: number,
+  warnThresholdPct = 50,
+  criticalThresholdPct = 20,
+): string {
+  const pct = remainingRatio * 100;
+  const warn = Math.max(1, Math.min(95, warnThresholdPct));
+  const crit = Math.max(1, Math.min(warn, criticalThresholdPct));
+  if (pct > warn) return "#10b981";
+  if (pct > crit) return "#f59e0b";
   return "#ef4444";
+}
+
+export function computeSafePacePctPerHr(
+  remainingFraction: number,
+  hoursUntilReset: number | null,
+): number | null {
+  if (hoursUntilReset === null || !Number.isFinite(hoursUntilReset) || hoursUntilReset <= 0.05) {
+    return null;
+  }
+  const remPct = Math.max(0, Math.min(100, remainingFraction * 100));
+  return remPct / hoursUntilReset;
 }
 
 export function formatUnitValue(value: number, unit: ManualUnit): string {

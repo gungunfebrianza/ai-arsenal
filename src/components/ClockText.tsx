@@ -13,6 +13,9 @@ import {
  * and isolating re-renders strictly to text leaf nodes.
  */
 let currentNow = Date.now();
+// Monotonic coarse timestamp updated at least every 60s (and immediately on window
+// reveal), NEVER floored backwards into the past so relative/compact times never regress.
+let minuteNow = currentNow;
 let timerId: number | null = null;
 // In Tauri desktop mode, start paused until initial visibility is confirmed so
 // `--minimized` login launches produce zero background 1-second timer wakeups.
@@ -26,15 +29,19 @@ function isClockActive(): boolean {
   return nativeWindowVisible && !document.hidden;
 }
 
-function notifyAll() {
+function notifyAll(forceMinuteSync = false) {
   currentNow = Date.now();
+  if (forceMinuteSync || currentNow - minuteNow >= 60_000 || currentNow < minuteNow) {
+    minuteNow = currentNow;
+  }
   listeners.forEach((cb) => cb());
 }
 
 function startTimerIfVisible() {
   if (timerId !== null || !isClockActive() || listeners.size === 0) return;
   currentNow = Date.now();
-  timerId = window.setInterval(notifyAll, 1000);
+  minuteNow = currentNow;
+  timerId = window.setInterval(() => notifyAll(false), 1000);
 }
 
 function stopTimer() {
@@ -49,7 +56,7 @@ export function setNativeWindowVisible(visible: boolean) {
   if (!isClockActive()) {
     stopTimer();
   } else if (listeners.size > 0) {
-    notifyAll();
+    notifyAll(true);
     startTimerIfVisible();
   }
 }
@@ -59,7 +66,7 @@ if (typeof document !== "undefined") {
     if (!isClockActive()) {
       stopTimer();
     } else if (listeners.size > 0) {
-      notifyAll();
+      notifyAll(true);
       startTimerIfVisible();
     }
   });
@@ -81,7 +88,18 @@ function getSnapshot() {
 }
 
 function getMinuteSnapshot() {
-  return Math.floor(currentNow / 60_000) * 60_000;
+  return minuteNow;
+}
+
+/**
+ * Adaptive snapshot: ticks every second only when an event needs second-level
+ * precision, otherwise re-renders once per minute with a monotonic `minuteNow`.
+ */
+function useAdaptiveClockMs(needsSeconds: boolean): number {
+  return useSyncExternalStore(
+    subscribe,
+    needsSeconds ? getSnapshot : getMinuteSnapshot,
+  );
 }
 
 export function useWallClockMs(): number {
@@ -89,8 +107,8 @@ export function useWallClockMs(): number {
 }
 
 /**
- * Coarse 60-second wall-clock hook for layout/timeline/projection consumers so
- * cards, sparklines, and timelines avoid unnecessary 1-second re-renders.
+ * Coarse 60-second monotonic wall-clock hook for layout/timeline/projection consumers
+ * so cards, sparklines, and timelines avoid unnecessary 1-second re-renders.
  */
 export function useMinuteClockMs(): number {
   return useSyncExternalStore(subscribe, getMinuteSnapshot);
@@ -103,15 +121,22 @@ export const CountdownText: React.FC<{
   fallback?: string;
 }> = React.memo(
   ({ isoTime, expired, compact = false, fallback = "Full capacity — idle" }) => {
-    // Compact mode (Bento HUD, Advisor, Horizon) only displays d/h/m — quantizing to
-    // 60s cuts React renders by 60x while Detailed mode keeps live second ticks.
-    const useCoarse = compact || Boolean(expired) || !isoTime;
-    const nowMs = useSyncExternalStore(
-      subscribe,
-      useCoarse ? getMinuteSnapshot : getSnapshot,
-    );
+    const targetTs = isoTime ? Date.parse(isoTime) : Number.NaN;
+    // Compact mode and multi-day countdowns don't display seconds -> use monotonic minute clock
+    const remainingMs = Number.isNaN(targetTs) ? Infinity : targetTs - currentNow;
+    const needsSeconds =
+      !expired &&
+      !compact &&
+      !Number.isNaN(targetTs) &&
+      remainingMs < 86_400_000 &&
+      remainingMs > 0;
+    const nowMs = useAdaptiveClockMs(needsSeconds);
     if (expired) {
-      return <span>{compact ? "Reset" : "Reset passed · awaiting next prompt"}</span>;
+      return (
+        <span>
+          {compact ? "Reset" : "Reset passed · awaiting next prompt"}
+        </span>
+      );
     }
     if (!isoTime) {
       return <span>{fallback}</span>;
@@ -130,11 +155,20 @@ export const RelativeTimeText: React.FC<{
   isoTime: string | null;
   prefix?: string;
 }> = React.memo(({ isoTime, prefix = "" }) => {
-  const nowMs = useSyncExternalStore(subscribe, getSnapshot);
+  const ts = isoTime ? Date.parse(isoTime) : Number.NaN;
+  const ageMs = Number.isNaN(ts) ? Infinity : currentNow - ts;
+  // Tick per-second while < 60s old; once switched to minute clock, read Math.max(nowMs, currentNow)
+  // only via monotonic minuteNow (which is synchronized when crossing 60s) so it never jumps back.
+  const needsSeconds = !Number.isNaN(ts) && ageMs >= -5_000 && ageMs < 65_000;
+  const nowMs = useAdaptiveClockMs(needsSeconds);
+  const displayNow =
+    !needsSeconds && ageMs >= 65_000 && nowMs < ts + 60_000
+      ? ts + 60_000
+      : nowMs;
   return (
     <>
       {prefix}
-      {formatRelativeTime(isoTime, nowMs)}
+      {formatRelativeTime(isoTime, displayNow)}
     </>
   );
 });

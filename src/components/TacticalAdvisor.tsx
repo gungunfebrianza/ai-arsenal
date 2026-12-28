@@ -1,20 +1,30 @@
 import React, { useMemo } from "react";
-import { ArrowRight, Flame, ShieldCheck, WifiOff, Zap } from "lucide-react";
+import {
+  ArrowRight,
+  Copy,
+  Flame,
+  ShieldCheck,
+  WifiOff,
+  Zap,
+} from "lucide-react";
 import type {
   BurnRateStats,
   ExpiringQuotaInfo,
   ProviderSnapshot,
 } from "../types";
-import { formatHoursShort } from "../utils/format";
+import { computeSafePacePctPerHr, formatHoursShort } from "../utils/format";
 import { CountdownText, useMinuteClockMs } from "./ClockText";
 
 interface TacticalAdvisorProps {
   providers: ProviderSnapshot[];
   burnRates: BurnRateStats[];
   expiringQuotas: ExpiringQuotaInfo[];
+  warnThresholdPct: number;
+  resetMinRemainingPct: number;
   activeFilterId: string;
   onFocusProvider: (providerId: string) => void;
   onJumpToManual?: () => void;
+  onCopyStatus?: (summary: string) => void;
 }
 
 interface Advice {
@@ -24,6 +34,7 @@ interface Advice {
   detail: string;
   countdownIso?: string;
   targetProviderId: string | null;
+  targetIsManual?: boolean;
 }
 
 function shortName(id: string, fallback: string): string {
@@ -38,59 +49,132 @@ export const TacticalAdvisor: React.FC<TacticalAdvisorProps> = React.memo(
     providers,
     burnRates,
     expiringQuotas,
+    warnThresholdPct,
+    resetMinRemainingPct,
     activeFilterId,
     onFocusProvider,
     onJumpToManual,
+    onCopyStatus,
   }) => {
     const nowMs = useMinuteClockMs();
 
+    const scopedProviders = useMemo(() => {
+      if (activeFilterId === "all") return providers;
+      const matched = providers.filter((p) => p.id === activeFilterId);
+      return matched.length > 0 ? matched : providers;
+    }, [providers, activeFilterId]);
+
     const advice = useMemo<Advice | null>(() => {
-      // Priority 1: Unused weekly/long-window or Vault credits expiring inside lead window
-      // Evaluated even when live CLI providers are offline so Flow/Higgsfield alerts stay visible
+      const burnMap = new Map(burnRates.map((b) => [b.bucketId, b]));
+      const minExpPct = Math.max(1, resetMinRemainingPct);
+
+      // Priority 1: Unused weekly/long-window or Vault credits expiring inside lead window.
+      // Evaluated even when live CLI providers are offline so Vault alerts stay visible.
       const liveExpiring = expiringQuotas
         .filter((e) => {
+          if (
+            activeFilterId !== "all" &&
+            !e.providerId.startsWith("manual:") &&
+            e.providerId !== activeFilterId
+          ) {
+            return false;
+          }
           const ts = Date.parse(e.resetTime);
           return (
-            e.remainingPct >= 10 && (Number.isNaN(ts) || ts > nowMs)
+            e.remainingPct >= minExpPct && (Number.isNaN(ts) || ts > nowMs)
           );
         })
         .sort((a, b) => {
-          const hrsA = Math.max(0.5, a.secsUntilReset / 3600);
-          const hrsB = Math.max(0.5, b.secsUntilReset / 3600);
-          return b.remainingPct / hrsB - a.remainingPct / hrsA;
+          const secsA = Math.max(1800, (Date.parse(a.resetTime) - nowMs) / 1000);
+          const secsB = Math.max(1800, (Date.parse(b.resetTime) - nowMs) / 1000);
+          return b.remainingPct / (secsB / 3600) - a.remainingPct / (secsA / 3600);
         });
 
       if (liveExpiring.length > 0) {
         const top = liveExpiring[0];
         const isManual = top.providerId.startsWith("manual:");
+        const bucketTag = top.bucketName.toLowerCase().includes("week")
+          ? "weekly"
+          : top.groupName;
         return {
           tone: "amber",
           badge: "BURN FIRST",
           headline: isManual
             ? `${top.providerName} (${top.bucketName})`
             : `${shortName(top.providerId, top.providerName)} ${top.remainingPct}%`,
-          detail: "Resets in ",
+          detail: isManual ? "Resets in " : `${bucketTag} resets in `,
           countdownIso: top.resetTime,
-          targetProviderId: top.providerId,
+          targetProviderId: isManual ? null : top.providerId,
+          targetIsManual: isManual,
         };
       }
 
-      if (providers.length === 0) return null;
+      if (scopedProviders.length === 0) return null;
 
-      const healthy = providers.filter((p) => p.status === "ok");
+      const healthy = scopedProviders.filter((p) => p.status === "ok");
       if (healthy.length === 0) {
         return {
           tone: "muted",
           badge: "OFFLINE",
-          headline: "No live providers reachable",
-          detail: "Verify CLI logins or paths in Settings",
-          targetProviderId: null,
+          headline:
+            activeFilterId === "all"
+              ? "No live providers reachable"
+              : `${shortName(activeFilterId, activeFilterId)} is offline`,
+          detail: "Verify CLI login or path in Settings",
+          targetProviderId: activeFilterId === "all" ? null : activeFilterId,
         };
       }
 
-      const burnMap = new Map(burnRates.map((b) => [b.bucketId, b]));
+      // Context-aware mode when a single provider is focused
+      if (activeFilterId !== "all" && healthy.length === 1) {
+        const p = healthy[0];
+        const buckets = p.groups.flatMap((g) => g.buckets).filter((b) => !b.expired);
+        if (buckets.length === 0) {
+          return {
+            tone: "emerald",
+            badge: "FOCUSED",
+            headline: shortName(p.id, p.name),
+            detail: p.badge ?? "Active · click to show all",
+            targetProviderId: p.id,
+          };
+        }
+        const tightest = buckets.reduce((a, b) =>
+          a.remainingFraction <= b.remainingFraction ? a : b,
+        );
+        const hrsLeft = tightest.resetTime
+          ? (Date.parse(tightest.resetTime) - nowMs) / 3_600_000
+          : null;
+        const safePace = computeSafePacePctPerHr(
+          tightest.remainingFraction,
+          hrsLeft,
+        );
+        const stats = burnMap.get(tightest.id);
+        const remPct = Math.round(tightest.remainingFraction * 100);
+        if (remPct <= warnThresholdPct) {
+          return {
+            tone: "amber",
+            badge: "LOW RESERVE",
+            headline: `${shortName(p.id, p.name)} ${tightest.window} at ${remPct}%`,
+            detail:
+              stats && stats.estimatedHoursLeft !== null
+                ? `~${formatHoursShort(stats.estimatedHoursLeft)} left at current pace`
+                : "Click to show all agents",
+            targetProviderId: p.id,
+          };
+        }
+        return {
+          tone: "emerald",
+          badge: "SAFE PACE",
+          headline: `${shortName(p.id, p.name)} ${remPct}% min`,
+          detail:
+            safePace !== null
+              ? `Up to ${safePace.toFixed(1)}%/h until ${tightest.window} reset`
+              : "Healthy reserve · click to show all",
+          targetProviderId: p.id,
+        };
+      }
 
-      // Compute each healthy provider's minimum active remaining fraction
+      // Multi-provider mode: compute each healthy provider's minimum active remaining fraction
       const reserves = healthy
         .map((p) => {
           const active = p.groups
@@ -109,6 +193,8 @@ export const TacticalAdvisor: React.FC<TacticalAdvisorProps> = React.memo(
         )
         .sort((a, b) => b.minFrac - a.minFrac);
 
+      const lowFrac = Math.max(0.05, Math.min(0.9, warnThresholdPct / 100));
+
       // Priority 2: Hot burn rate or low quota on one provider while another has headroom
       for (const p of healthy) {
         for (const g of p.groups) {
@@ -120,7 +206,7 @@ export const TacticalAdvisor: React.FC<TacticalAdvisorProps> = React.memo(
               stats.percentPerHour > 0.5 &&
               stats.estimatedHoursLeft !== null &&
               stats.estimatedHoursLeft < 2.2;
-            const isLow = b.remainingFraction < 0.22;
+            const isLow = b.remainingFraction <= lowFrac;
             if ((isHot || isLow) && reserves.length > 0) {
               const alt = reserves.find(
                 (r) => r.provider.id !== p.id && r.minFrac >= 0.45,
@@ -156,7 +242,15 @@ export const TacticalAdvisor: React.FC<TacticalAdvisorProps> = React.memo(
       }
 
       return null;
-    }, [providers, burnRates, expiringQuotas, nowMs]);
+    }, [
+      scopedProviders,
+      burnRates,
+      expiringQuotas,
+      nowMs,
+      activeFilterId,
+      warnThresholdPct,
+      resetMinRemainingPct,
+    ]);
 
     if (!advice) return null;
 
@@ -171,48 +265,79 @@ export const TacticalAdvisor: React.FC<TacticalAdvisorProps> = React.memo(
         <WifiOff size={12} />
       );
 
-    const clickable = advice.targetProviderId !== null;
+    const clickable =
+      advice.targetProviderId !== null ||
+      Boolean(advice.targetIsManual && onJumpToManual);
     const isFocused =
-      clickable && activeFilterId === advice.targetProviderId;
+      advice.targetProviderId !== null &&
+      activeFilterId === advice.targetProviderId;
+
+    const buildStatusLine = () => {
+      const parts = providers
+        .filter((p) => p.status === "ok")
+        .map((p) => {
+          const buckets = p.groups
+            .flatMap((g) => g.buckets)
+            .filter((b) => !b.expired);
+          if (buckets.length === 0) return `${shortName(p.id, p.name)}: OK`;
+          const min = Math.round(
+            buckets.reduce((m, b) => Math.min(m, b.remainingFraction), 1) * 100,
+          );
+          return `${shortName(p.id, p.name)}: ${min}%`;
+        });
+      return `AI Arsenal — ${parts.join(" · ")} (${advice.badge}: ${advice.headline})`;
+    };
 
     return (
-      <button
-        type="button"
-        className={`advisor-pill is-${advice.tone} ${isFocused ? "is-focused" : ""}`}
-        disabled={!clickable}
-        onClick={() => {
-          if (advice.targetProviderId) {
-            if (advice.targetProviderId.startsWith("manual:")) {
-              onJumpToManual?.();
-            } else {
+      <div className={`advisor-row is-${advice.tone} ${isFocused ? "is-focused" : ""}`}>
+        <button
+          type="button"
+          className="advisor-main-btn"
+          disabled={!clickable}
+          onClick={() => {
+            if (advice.targetIsManual && onJumpToManual) {
+              onJumpToManual();
+            } else if (advice.targetProviderId) {
               onFocusProvider(advice.targetProviderId);
             }
+          }}
+          title={
+            clickable
+              ? isFocused
+                ? "Click to show all providers"
+                : `Focus ${advice.headline}`
+              : undefined
           }
-        }}
-        title={
-          clickable
-            ? isFocused
-              ? "Click to show all providers"
-              : `Focus ${advice.headline}`
-            : undefined
-        }
-      >
-        <span className="advisor-badge">
-          {icon}
-          <span>{advice.badge}</span>
-        </span>
-        <span className="advisor-copy">
-          <strong>{advice.headline}</strong>
-          <span className="advisor-sep">·</span>
-          <span className="advisor-detail">
-            {advice.detail}
-            {advice.countdownIso && (
-              <CountdownText isoTime={advice.countdownIso} compact />
-            )}
+        >
+          <span className="advisor-badge">
+            {icon}
+            <span>{advice.badge}</span>
           </span>
-        </span>
-        {clickable && <ArrowRight size={11} className="advisor-arrow" />}
-      </button>
+          <span className="advisor-copy">
+            <strong>{advice.headline}</strong>
+            <span className="advisor-sep">·</span>
+            <span className="advisor-detail">
+              {advice.detail}
+              {advice.countdownIso && (
+                <CountdownText isoTime={advice.countdownIso} compact />
+              )}
+            </span>
+          </span>
+          {clickable && <ArrowRight size={11} className="advisor-arrow" />}
+        </button>
+
+        {onCopyStatus && (
+          <button
+            type="button"
+            className="advisor-copy-btn"
+            onClick={() => onCopyStatus(buildStatusLine())}
+            title="Copy live quota summary"
+            aria-label="Copy live quota summary"
+          >
+            <Copy size={11} />
+          </button>
+        )}
+      </div>
     );
   },
 );

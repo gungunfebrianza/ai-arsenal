@@ -1,14 +1,15 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::future::Future;
-use std::io::{BufRead, BufReader, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Mutex as StdMutex, OnceLock};
-use std::time::{Duration as StdDuration, SystemTime};
+use std::time::{Duration as StdDuration, SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, Duration, Local, NaiveDate, Utc};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::models::{
     AppSettings, CliDiagnostic, DailyActivityPoint, ProviderMetric, ProviderSnapshot, QuotaBucket,
@@ -118,7 +119,7 @@ struct LocalActivityStats {
 /// Deduplicated assistant turn record. Claude Code streams multiple JSONL lines
 /// sharing the same `message.id` (thinking, tool use, final text), so we merge
 /// by `message.id` keeping the highest-token / latest record per turn.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct ParsedTurn {
     ts: DateTime<Utc>,
     tokens: u64,
@@ -126,18 +127,148 @@ struct ParsedTurn {
     model: Option<String>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct CachedJsonlFile {
-    modified: Option<SystemTime>,
+    modified_ms: Option<u64>,
     last_file_len: u64,
     byte_offset: u64,
     turns_by_id: HashMap<String, ParsedTurn>,
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+struct PersistedJsonlCache {
+    version: u32,
+    files: HashMap<String, CachedJsonlFile>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct CachedDirListing {
+    modified: Option<SystemTime>,
+    files: Vec<(PathBuf, Option<SystemTime>, u64)>,
+}
+
+/// Zero-DOM minimal typed envelope for Claude JSONL lines.
+/// Serde skips massive unknown fields (`content`, `toolUseResult`, base64 images)
+/// in-place without allocating a `serde_json::Value` tree.
+#[derive(Deserialize)]
+struct JsonlLineEnvelope<'a> {
+    #[serde(rename = "type", borrow)]
+    kind: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    timestamp: Option<Cow<'a, str>>,
+    message: Option<JsonlMessage<'a>>,
+}
+
+#[derive(Deserialize)]
+struct JsonlMessage<'a> {
+    #[serde(borrow)]
+    id: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    model: Option<Cow<'a, str>>,
+    usage: Option<JsonlUsage>,
+}
+
+#[derive(Deserialize)]
+struct JsonlUsage {
+    #[serde(default)]
+    input_tokens: u64,
+    #[serde(default)]
+    output_tokens: u64,
+    #[serde(default)]
+    cache_read_input_tokens: u64,
+    #[serde(default)]
+    cache_creation_input_tokens: u64,
+}
+
+const JSONL_CACHE_VERSION: u32 = 1;
+const JSONL_READER_BUF_BYTES: usize = 256 * 1024;
+
 static JSONL_CACHE: OnceLock<StdMutex<HashMap<PathBuf, CachedJsonlFile>>> = OnceLock::new();
+static DIR_MTIME_CACHE: OnceLock<StdMutex<HashMap<PathBuf, CachedDirListing>>> = OnceLock::new();
+
+fn system_time_to_ms(ts: Option<SystemTime>) -> Option<u64> {
+    ts.and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64)
+}
+
+fn jsonl_disk_cache_path() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        std::env::var_os("LOCALAPPDATA").map(|base| {
+            PathBuf::from(base)
+                .join("com.aiarsenal.monitor")
+                .join("claude_jsonl_cache.json")
+        })
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        user_home_dir().map(|home| {
+            home.join(".cache")
+                .join("ai-arsenal")
+                .join("claude_jsonl_cache.json")
+        })
+    }
+}
+
+fn load_jsonl_disk_cache() -> HashMap<PathBuf, CachedJsonlFile> {
+    let Some(path) = jsonl_disk_cache_path() else {
+        return HashMap::new();
+    };
+    let Ok(raw) = fs::read(&path) else {
+        return HashMap::new();
+    };
+    let Ok(parsed) = serde_json::from_slice::<PersistedJsonlCache>(&raw) else {
+        return HashMap::new();
+    };
+    if parsed.version != JSONL_CACHE_VERSION {
+        return HashMap::new();
+    }
+    parsed
+        .files
+        .into_iter()
+        .map(|(k, v)| (PathBuf::from(k), v))
+        .collect()
+}
+
+fn save_jsonl_disk_cache(cache: &HashMap<PathBuf, CachedJsonlFile>) {
+    let Some(path) = jsonl_disk_cache_path() else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let payload = PersistedJsonlCache {
+        version: JSONL_CACHE_VERSION,
+        files: cache
+            .iter()
+            .map(|(k, v)| (k.to_string_lossy().into_owned(), v.clone()))
+            .collect(),
+    };
+    let Ok(bytes) = serde_json::to_vec(&payload) else {
+        return;
+    };
+    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+    let write_ok = fs::File::create(&tmp)
+        .and_then(|mut f| f.write_all(&bytes))
+        .is_ok();
+    if write_ok {
+        if fs::rename(&tmp, &path).is_err() {
+            let _ = fs::remove_file(&path);
+            if fs::rename(&tmp, &path).is_err() {
+                let _ = fs::remove_file(&tmp);
+            }
+        }
+    } else {
+        let _ = fs::remove_file(&tmp);
+    }
+}
 
 fn jsonl_cache() -> &'static StdMutex<HashMap<PathBuf, CachedJsonlFile>> {
-    JSONL_CACHE.get_or_init(|| StdMutex::new(HashMap::new()))
+    JSONL_CACHE.get_or_init(|| StdMutex::new(load_jsonl_disk_cache()))
+}
+
+fn dir_mtime_cache() -> &'static StdMutex<HashMap<PathBuf, CachedDirListing>> {
+    DIR_MTIME_CACHE.get_or_init(|| StdMutex::new(HashMap::new()))
 }
 
 fn claude_home() -> Option<PathBuf> {
@@ -249,33 +380,73 @@ fn collect_recent_jsonl_files(
     dir: &Path,
     cutoff_sys: SystemTime,
     out: &mut Vec<(PathBuf, Option<SystemTime>, u64)>,
+    visited_dirs: &mut HashSet<PathBuf>,
+    dir_cache: &mut HashMap<PathBuf, CachedDirListing>,
 ) {
+    visited_dirs.insert(dir.to_path_buf());
+    let dir_mtime = fs::metadata(dir).and_then(|m| m.modified()).ok();
+
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
+
+    // Fast path for leaf project subdirectories whose mtime hasn't changed:
+    // re-stat only the previously known recent .jsonl files instead of scanning all entries.
+    let mut subdirs: Vec<PathBuf> = Vec::new();
+    let mut direct_files: Vec<(PathBuf, Option<SystemTime>, u64)> = Vec::new();
+    let cached_hit = dir_cache
+        .get(dir)
+        .filter(|entry| dir_mtime.is_some() && entry.modified == dir_mtime)
+        .cloned();
+
     for entry in entries.flatten() {
         let Ok(file_type) = entry.file_type() else {
             continue;
         };
         let path = entry.path();
         if file_type.is_dir() {
-            collect_recent_jsonl_files(&path, cutoff_sys, out);
-        } else if file_type.is_file()
+            subdirs.push(path);
+        } else if cached_hit.is_none()
+            && file_type.is_file()
             && path.extension().and_then(|e| e.to_str()) == Some("jsonl")
         {
-            // Only invoke stat() on actual .jsonl files (d_type avoids syscalls on everything else)
             let Ok(meta) = entry.metadata() else {
                 continue;
             };
             let modified = meta.modified().ok();
             if modified.map(|m| m >= cutoff_sys).unwrap_or(false) {
-                out.push((path, modified, meta.len()));
+                direct_files.push((path, modified, meta.len()));
             }
         }
     }
+
+    if let Some(cached) = cached_hit {
+        for (path, _, _) in cached.files {
+            if let Ok(meta) = fs::metadata(&path) {
+                let modified = meta.modified().ok();
+                if modified.map(|m| m >= cutoff_sys).unwrap_or(false) {
+                    direct_files.push((path, modified, meta.len()));
+                }
+            }
+        }
+    }
+
+    dir_cache.insert(
+        dir.to_path_buf(),
+        CachedDirListing {
+            modified: dir_mtime,
+            files: direct_files.clone(),
+        },
+    );
+    out.extend(direct_files);
+
+    for sub in subdirs {
+        collect_recent_jsonl_files(&sub, cutoff_sys, out, visited_dirs, dir_cache);
+    }
 }
 
-/// Parses a single JSONL line and inserts/deduplicates it into `turns_by_id`.
+/// Parses a single JSONL line using zero-DOM typed deserialization and inserts/deduplicates
+/// it into `turns_by_id`.
 /// Returns `true` if the line was complete valid JSON (or safely skippable), `false` if truncated.
 fn ingest_jsonl_line(
     line: &str,
@@ -286,52 +457,38 @@ fn ingest_jsonl_line(
     if trimmed.is_empty() {
         return true;
     }
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+    let Ok(env) = serde_json::from_str::<JsonlLineEnvelope>(trimmed) else {
         return false;
     };
-    if v.get("type").and_then(|t| t.as_str()) != Some("assistant") {
+    if env.kind.as_deref() != Some("assistant") {
         return true;
     }
-    let Some(ts_str) = v.get("timestamp").and_then(|t| t.as_str()) else {
+    let Some(ts_str) = env.timestamp.as_deref() else {
         return true;
     };
     let Ok(ts_parsed) = DateTime::parse_from_rfc3339(ts_str) else {
         return true;
     };
     let ts = ts_parsed.with_timezone(&Utc);
-    let Some(msg) = v.get("message") else {
+    let Some(msg) = env.message else {
         return true;
     };
-    let Some(usage) = msg.get("usage") else {
+    let Some(usage) = msg.usage else {
         return true;
     };
 
-    let inp = usage
-        .get("input_tokens")
-        .and_then(|x| x.as_u64())
-        .unwrap_or(0);
-    let out = usage
-        .get("output_tokens")
-        .and_then(|x| x.as_u64())
-        .unwrap_or(0);
-    let cache_read = usage
-        .get("cache_read_input_tokens")
-        .and_then(|x| x.as_u64())
-        .unwrap_or(0);
-    let cache_create = usage
-        .get("cache_creation_input_tokens")
-        .and_then(|x| x.as_u64())
-        .unwrap_or(0);
-    let total = inp + out + cache_read + cache_create;
-    let model = msg
-        .get("model")
-        .and_then(|m| m.as_str())
-        .map(|s| s.to_string());
+    let total = usage
+        .input_tokens
+        .saturating_add(usage.output_tokens)
+        .saturating_add(usage.cache_read_input_tokens)
+        .saturating_add(usage.cache_creation_input_tokens);
+    let out = usage.output_tokens;
+    let model = msg.model.map(|m| m.into_owned());
 
     // Deduplicate streaming chunks by `message.id` (falling back to offset when absent)
     let dedup_key = msg
-        .get("id")
-        .and_then(|id| id.as_str())
+        .id
+        .as_deref()
         .filter(|s| !s.is_empty())
         .map(|s| s.to_string())
         .unwrap_or_else(|| format!("off:{}", line_offset));
@@ -371,8 +528,8 @@ fn parse_jsonl_from_offset(
         return start_offset;
     }
 
-    let mut reader = BufReader::new(file);
-    let mut line = String::new();
+    let mut reader = BufReader::with_capacity(JSONL_READER_BUF_BYTES, file);
+    let mut line = String::with_capacity(16 * 1024);
     let mut pos = start_offset;
 
     loop {
@@ -390,7 +547,13 @@ fn parse_jsonl_from_offset(
                 } else {
                     // Final line without trailing newline: consume if valid complete JSON,
                     // otherwise hold offset back until writer finishes flushing the line.
-                    if ingest_jsonl_line(&line, line_start, turns_by_id) {
+                    if line.contains("\"assistant\"") && line.contains("\"usage\"") {
+                        if ingest_jsonl_line(&line, line_start, turns_by_id) {
+                            pos += bytes_read as u64;
+                        } else {
+                            break;
+                        }
+                    } else if serde_json::from_str::<serde::de::IgnoredAny>(line.trim()).is_ok() {
                         pos += bytes_read as u64;
                     } else {
                         break;
@@ -447,54 +610,161 @@ fn scan_local_claude_activity() -> LocalActivityStats {
         .unwrap_or(SystemTime::UNIX_EPOCH);
 
     let mut files = Vec::new();
-    collect_recent_jsonl_files(&projects_dir, cutoff_sys, &mut files);
+    let mut visited_dirs = HashSet::new();
+    {
+        let mut dir_cache = dir_mtime_cache().lock().unwrap_or_else(|e| e.into_inner());
+        collect_recent_jsonl_files(
+            &projects_dir,
+            cutoff_sys,
+            &mut files,
+            &mut visited_dirs,
+            &mut dir_cache,
+        );
+        dir_cache.retain(|k, _| visited_dirs.contains(k));
+    }
 
     let active_paths: HashSet<PathBuf> = files.iter().map(|(p, _, _)| p.clone()).collect();
-    let mut cache = jsonl_cache().lock().unwrap_or_else(|e| e.into_inner());
-    cache.retain(|k, _| active_paths.contains(k));
+
+    // Extract files that need reading without holding the global cache mutex during disk I/O
+    struct ParseJob {
+        path: PathBuf,
+        modified_ms: Option<u64>,
+        file_len: u64,
+        entry: CachedJsonlFile,
+        unread_bytes: u64,
+    }
+
+    let (mut jobs, cache_dirty) = {
+        let mut cache = jsonl_cache().lock().unwrap_or_else(|e| e.into_inner());
+        let before_len = cache.len();
+        cache.retain(|k, _| active_paths.contains(k));
+        let mut dirty = cache.len() != before_len;
+        let mut jobs = Vec::new();
+        for (path, modified, file_len) in &files {
+            let modified_ms = system_time_to_ms(*modified);
+            let existing = cache.get(path);
+            let needs_read = match existing {
+                Some(e) => e.modified_ms != modified_ms || *file_len != e.last_file_len,
+                None => true,
+            };
+            if needs_read {
+                let mut entry = cache.remove(path).unwrap_or_default();
+                if *file_len < entry.byte_offset {
+                    entry.byte_offset = 0;
+                    entry.turns_by_id.clear();
+                }
+                let unread_bytes = file_len.saturating_sub(entry.byte_offset);
+                jobs.push(ParseJob {
+                    path: path.clone(),
+                    modified_ms,
+                    file_len: *file_len,
+                    entry,
+                    unread_bytes,
+                });
+                dirty = true;
+            }
+        }
+        (jobs, dirty)
+    };
+
+    if !jobs.is_empty() {
+        let total_unread: u64 = jobs.iter().map(|j| j.unread_bytes).sum();
+        // Sort largest files first so parallel workers finish balanced
+        jobs.sort_by(|a, b| b.unread_bytes.cmp(&a.unread_bytes));
+
+        let parse_one = |job: &mut ParseJob| {
+            let new_offset =
+                parse_jsonl_from_offset(&job.path, job.entry.byte_offset, &mut job.entry.turns_by_id);
+            job.entry.byte_offset = new_offset;
+            job.entry.last_file_len = job.file_len;
+            job.entry.modified_ms = job.modified_ms;
+            job.entry.turns_by_id.retain(|_, t| t.ts >= cutoff_7d);
+        };
+
+        // Parallelize large cold/multi-file scans across up to 4 CPU threads
+        if jobs.len() >= 2 && total_unread >= 2 * 1024 * 1024 {
+            let worker_count = std::thread::available_parallelism()
+                .map(|n| n.get().clamp(2, 4))
+                .unwrap_or(2)
+                .min(jobs.len());
+            let next_idx = std::sync::atomic::AtomicUsize::new(0);
+            let job_slots: Vec<StdMutex<Option<ParseJob>>> =
+                jobs.into_iter().map(|j| StdMutex::new(Some(j))).collect();
+            let slots_ref = &job_slots;
+            let idx_ref = &next_idx;
+
+            std::thread::scope(|s| {
+                for _ in 0..worker_count {
+                    s.spawn(move || loop {
+                        let i = idx_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if i >= slots_ref.len() {
+                            break;
+                        }
+                        if let Ok(mut guard) = slots_ref[i].lock() {
+                            if let Some(ref mut job) = *guard {
+                                parse_one(job);
+                            }
+                        }
+                    });
+                }
+            });
+
+            jobs = job_slots
+                .into_iter()
+                .filter_map(|m| m.into_inner().ok().flatten())
+                .collect();
+        } else {
+            for job in &mut jobs {
+                parse_one(job);
+            }
+        }
+    }
 
     let mut by_day: HashMap<NaiveDate, (u64, u64)> = HashMap::new();
-
-    for (path, modified, file_len) in files {
-        let entry = cache.entry(path.clone()).or_default();
-
-        let needs_read = entry.modified != modified || file_len != entry.last_file_len;
-        if needs_read {
-            if file_len < entry.byte_offset {
-                entry.byte_offset = 0;
-                entry.turns_by_id.clear();
-            }
-            let new_offset =
-                parse_jsonl_from_offset(&path, entry.byte_offset, &mut entry.turns_by_id);
-            entry.byte_offset = new_offset;
-            entry.last_file_len = file_len;
-            entry.modified = modified;
-            entry.turns_by_id.retain(|_, t| t.ts >= cutoff_7d);
+    let cache_snapshot_for_disk = {
+        let mut cache = jsonl_cache().lock().unwrap_or_else(|e| e.into_inner());
+        for job in jobs {
+            cache.insert(job.path, job.entry);
         }
 
-        for turn in entry.turns_by_id.values() {
-            if turn.ts < cutoff_7d {
+        for (path, _, _) in &files {
+            let Some(entry) = cache.get(path) else {
                 continue;
-            }
-            stats.tokens_7d += turn.tokens;
-            stats.turns_7d += 1;
-            if turn.ts >= cutoff_5h {
-                stats.tokens_5h += turn.tokens;
-                stats.turns_5h += 1;
-            }
+            };
+            for turn in entry.turns_by_id.values() {
+                if turn.ts < cutoff_7d {
+                    continue;
+                }
+                stats.tokens_7d += turn.tokens;
+                stats.turns_7d += 1;
+                if turn.ts >= cutoff_5h {
+                    stats.tokens_5h += turn.tokens;
+                    stats.turns_5h += 1;
+                }
 
-            let local_day = turn.ts.with_timezone(&Local).date_naive();
-            let bucket = by_day.entry(local_day).or_insert((0, 0));
-            bucket.0 += turn.tokens;
-            bucket.1 += 1;
+                let local_day = turn.ts.with_timezone(&Local).date_naive();
+                let bucket = by_day.entry(local_day).or_insert((0, 0));
+                bucket.0 += turn.tokens;
+                bucket.1 += 1;
 
-            if stats.last_ts.map(|prev| turn.ts > prev).unwrap_or(true) {
-                stats.last_ts = Some(turn.ts);
-                if turn.model.is_some() {
-                    stats.last_model = turn.model.clone();
+                if stats.last_ts.map(|prev| turn.ts > prev).unwrap_or(true) {
+                    stats.last_ts = Some(turn.ts);
+                    if turn.model.is_some() {
+                        stats.last_model = turn.model.clone();
+                    }
                 }
             }
         }
+
+        if cache_dirty {
+            Some(cache.clone())
+        } else {
+            None
+        }
+    };
+
+    if let Some(snapshot) = cache_snapshot_for_disk {
+        save_jsonl_disk_cache(&snapshot);
     }
 
     stats.daily_activity = build_seven_day_series(&by_day, today_local);
@@ -723,7 +993,7 @@ async fn fetch_claude(_settings: &AppSettings) -> ProviderSnapshot {
         source_label: Some(if has_live_rate_limits {
             "Statusline bridge + incremental logs".to_string()
         } else {
-            "Incremental `~/.claude/projects` logs".to_string()
+            "Incremental ~/.claude/projects logs".to_string()
         }),
         error: None,
         description,
