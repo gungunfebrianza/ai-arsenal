@@ -5,6 +5,10 @@ use chrono::Utc;
 use serde::Deserialize;
 
 use crate::models::{AppSettings, ProviderMetric, ProviderSnapshot, QuotaBucket, QuotaGroup};
+use crate::providers::manual_sync::load_api_key;
+
+pub const LIVE_DEEPSEEK_KEY_ID: &str = "live-deepseek";
+pub const LIVE_OPENROUTER_KEY_ID: &str = "live-openrouter";
 
 static HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
 
@@ -46,25 +50,35 @@ struct OpenRouterCreditsData {
 }
 
 pub async fn fetch_optional_api_balances(settings: &AppSettings) -> Vec<ProviderSnapshot> {
-    let deepseek_key = settings
+    let fallback_ds = settings
         .deepseek_api_key
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let openrouter_key = settings
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+    let fallback_or = settings
         .openrouter_api_key
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty());
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+
+    let (deepseek_key, openrouter_key) = tokio::task::spawn_blocking(move || {
+        let ds = load_api_key(LIVE_DEEPSEEK_KEY_ID).or(fallback_ds);
+        let or = load_api_key(LIVE_OPENROUTER_KEY_ID).or(fallback_or);
+        (ds, or)
+    })
+    .await
+    .unwrap_or((None, None));
 
     let deepseek_fut = async {
-        match deepseek_key {
+        match deepseek_key.as_deref() {
             Some(key) => Some(fetch_deepseek_balance(key).await),
             None => None,
         }
     };
     let openrouter_fut = async {
-        match openrouter_key {
+        match openrouter_key.as_deref() {
             Some(key) => Some(fetch_openrouter_credits(key).await),
             None => None,
         }

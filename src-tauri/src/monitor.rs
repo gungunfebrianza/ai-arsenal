@@ -19,11 +19,15 @@ use crate::models::{
     ExpiringQuotaInfo, HistorySample, ManualService, ProviderSnapshot, QuotaBucket,
     ResetReminderState,
 };
-use crate::providers::balances::fetch_optional_api_balances;
+use crate::providers::balances::{
+    fetch_optional_api_balances, LIVE_DEEPSEEK_KEY_ID, LIVE_OPENROUTER_KEY_ID,
+};
 use crate::providers::claude::{
     is_bridge_installed, telemetry_file_path, upgrade_bridge_plugin_if_outdated, TELEMETRY_FILENAME,
 };
-use crate::providers::manual_sync::{fetch_manual_api_balance, load_api_key};
+use crate::providers::manual_sync::{
+    fetch_manual_api_balance, has_api_key, load_api_key, store_api_key,
+};
 use crate::providers::{build_live_providers, collect_cli_diagnostics};
 use crate::sound::{play_notification_sound, SoundCue};
 use crate::storage::{compute_burn_rates, AppStorage};
@@ -80,6 +84,8 @@ pub struct SharedInner {
     pub last_poll_at: Option<String>,
     pub autostart_enabled_cache: Option<bool>,
     pub claude_bridge_installed_cache: bool,
+    pub has_deepseek_api_key_cache: bool,
+    pub has_openrouter_api_key_cache: bool,
     /// Tracks alert state per bucket_id (or manual service id): 0 = ok, 1 = warn, 2 = critical
     pub alert_levels_sent: HashMap<String, u8>,
     /// Persisted reset-reminder milestones per bucket_id (72h, 48h, 24h, 12h..1h)
@@ -116,7 +122,42 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(storage: AppStorage) -> Self {
-        let settings = storage.load_settings();
+        let mut settings = storage.load_settings();
+        // Auto-migrate any legacy plaintext API keys from settings.json into OS DPAPI / Keychain
+        let mut settings_migrated = false;
+        if let Some(raw_ds) = settings.deepseek_api_key.take() {
+            let trimmed = raw_ds.trim();
+            if !trimmed.is_empty() {
+                if store_api_key(LIVE_DEEPSEEK_KEY_ID, trimmed).is_ok() {
+                    settings_migrated = true;
+                } else {
+                    settings.deepseek_api_key = Some(raw_ds);
+                }
+            } else {
+                settings_migrated = true;
+            }
+        }
+        if let Some(raw_or) = settings.openrouter_api_key.take() {
+            let trimmed = raw_or.trim();
+            if !trimmed.is_empty() {
+                if store_api_key(LIVE_OPENROUTER_KEY_ID, trimmed).is_ok() {
+                    settings_migrated = true;
+                } else {
+                    settings.openrouter_api_key = Some(raw_or);
+                }
+            } else {
+                settings_migrated = true;
+            }
+        }
+        if settings_migrated {
+            let _ = storage.save_settings(&settings);
+        }
+
+        let has_deepseek_api_key_cache =
+            has_api_key(LIVE_DEEPSEEK_KEY_ID) || settings.deepseek_api_key.is_some();
+        let has_openrouter_api_key_cache =
+            has_api_key(LIVE_OPENROUTER_KEY_ID) || settings.openrouter_api_key.is_some();
+
         let manual_services = storage.load_manual_services();
         let history = storage.load_history();
         let cached_burn_rates = compute_burn_rates(&history);
@@ -144,6 +185,8 @@ impl AppState {
                 last_poll_at: initial_poll_at,
                 autostart_enabled_cache: None,
                 claude_bridge_installed_cache,
+                has_deepseek_api_key_cache,
+                has_openrouter_api_key_cache,
                 alert_levels_sent: HashMap::new(),
                 reset_reminders_sent,
                 stale_checkins_sent,
@@ -190,6 +233,9 @@ impl AppState {
             settings: guard.settings.clone(),
             autostart_enabled,
             claude_bridge_installed: guard.claude_bridge_installed_cache,
+            supports_windows_acrylic: crate::is_windows11_or_newer(),
+            has_deepseek_api_key: guard.has_deepseek_api_key_cache,
+            has_openrouter_api_key: guard.has_openrouter_api_key_cache,
             last_poll_at: guard.last_poll_at.clone(),
         }
     }
@@ -285,7 +331,7 @@ pub fn process_manual_service_resets(services: &mut [ManualService], now: DateTi
         if !svc.auto_reset_enabled {
             continue;
         }
-        let Some(ref next_str) = svc.next_reset_at else {
+        let Some(next_str) = svc.next_reset_at.as_deref().or(svc.reset_at.as_deref()) else {
             continue;
         };
         let Ok(next_dt) = DateTime::parse_from_rfc3339(next_str) else {
@@ -300,10 +346,12 @@ pub fn process_manual_service_resets(services: &mut [ManualService], now: DateTi
             };
             svc.updated_at = now_str.clone();
             if let Some(ref cadence) = svc.reset_cadence {
-                let advanced = advance_reset_timestamp(next_utc, cadence, now);
-                svc.next_reset_at = Some(advanced.to_rfc3339());
+                let advanced = advance_reset_timestamp(next_utc, cadence, now).to_rfc3339();
+                svc.next_reset_at = Some(advanced.clone());
+                svc.reset_at = Some(advanced);
             } else {
                 svc.next_reset_at = None;
+                svc.reset_at = None;
             }
             changed = true;
         }
@@ -1160,12 +1208,16 @@ pub fn check_manual_service_alert(
 
 /// Immediately evaluates manual service reset reminders (called after saving a manual
 /// service so reminders inside the lead window fire right away instead of waiting for a poll).
+/// Respects Quiet Hours and active Alert Snooze.
 pub async fn evaluate_manual_reminders_now(app: &AppHandle) {
     let state = app.state::<AppState>();
     let now_utc = Utc::now();
     let (storage_handle, reminders_to_save, alert_opt, settings_snap) = {
         let mut guard = state.inner.lock().await;
-        let settings_copy = guard.settings.clone();
+        let mut settings_copy = guard.settings.clone();
+        if is_alert_silenced(&settings_copy, now_utc) {
+            settings_copy.notifications_enabled = false;
+        }
         let manual_copy = guard.manual_services.clone();
         let (due_resets, state_mutated) = evaluate_all_reset_reminders(
             &[],
@@ -1834,6 +1886,8 @@ pub fn sync_on_flyout_open(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         let state = app.state::<AppState>();
 
+        // Give a freshly resumed WebView2 a brief beat to finish waking its JS loop before emitting
+        tokio::time::sleep(Duration::from_millis(35)).await;
         // Flush any state changes accumulated while the flyout was hidden in the tray
         if state.pending_ui_sync.swap(false, Ordering::AcqRel) {
             let payload = state.build_payload(&app).await;
@@ -2464,5 +2518,22 @@ mod tests {
             .unwrap()
             .with_timezone(&Utc);
         assert!(next_dt > now);
+        assert_eq!(services[0].reset_at, services[0].next_reset_at);
+
+        // Also verify preset-style `reset_at` (with `next_reset_at: None`) auto-refills & syncs
+        let mut preset_services = vec![ManualService {
+            id: "flow-preset".to_string(),
+            reset_at: Some((now - ChronoDuration::minutes(5)).to_rfc3339()),
+            next_reset_at: None,
+            current_value: 100.0,
+            max_value: 1000.0,
+            reset_cadence: Some("monthly".to_string()),
+            auto_reset_enabled: true,
+            ..services[0].clone()
+        }];
+        assert!(process_manual_service_resets(&mut preset_services, now));
+        assert!((preset_services[0].current_value - 1000.0).abs() < 0.001);
+        assert!(preset_services[0].reset_at.is_some());
+        assert_eq!(preset_services[0].reset_at, preset_services[0].next_reset_at);
     }
 }

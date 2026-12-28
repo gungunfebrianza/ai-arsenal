@@ -377,5 +377,11 @@ pub struct DashboardPayload {
     pub settings: AppSettings,
     pub autostart_enabled: bool,
     pub claude_bridge_installed: bool,
+    #[serde(default)]
+    pub supports_windows_acrylic: bool,
+    #[serde(default)]
+    pub has_deepseek_api_key: bool,
+    #[serde(default)]
+    pub has_openrouter_api_key: bool,
     pub last_poll_at: Option<String>,
 }

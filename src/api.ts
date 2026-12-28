@@ -219,6 +219,23 @@ export async function restoreManualService(
   return invoke<DashboardPayload>("restore_manual_service", { service, index });
 }
 
+export async function setLiveApiKey(
+  provider: "deepseek" | "openrouter",
+  apiKey: string,
+): Promise<DashboardPayload> {
+  if (isBrowserDemoMode()) {
+    const s = getDemoState();
+    s.revision += 1;
+    if (provider === "deepseek") {
+      s.hasDeepseekApiKey = apiKey.trim().length > 0;
+    } else {
+      s.hasOpenrouterApiKey = apiKey.trim().length > 0;
+    }
+    return structuredClone(s);
+  }
+  return invoke<DashboardPayload>("set_live_api_key", { provider, apiKey });
+}
+
 export async function setManualApiKey(
   serviceId: string,
   apiKey: string,

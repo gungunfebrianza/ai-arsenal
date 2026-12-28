@@ -41,6 +41,7 @@ import {
   sendTestNotification,
   setAutostart,
   setClaudeBridge,
+  setLiveApiKey,
   setManualApiKey,
   setMiniMode,
   setWindowTheme,
@@ -58,6 +59,7 @@ import type {
   ManualServiceInput,
   NotificationSoundStyle,
   ThemeMode,
+  WindowHeightPreset,
 } from "./types";
 import {
   RelativeTimeText,
@@ -149,6 +151,9 @@ export const App: React.FC = () => {
     settings: DEFAULT_SETTINGS,
     autostartEnabled: false,
     claudeBridgeInstalled: false,
+    supportsWindowsAcrylic: false,
+    hasDeepseekApiKey: false,
+    hasOpenrouterApiKey: false,
     lastPollAt: null,
   });
   const [refreshing, setRefreshing] = useState(false);
@@ -163,6 +168,7 @@ export const App: React.FC = () => {
   const [toast, setToast] = useState<ToastState | null>(null);
   const shellRef = useRef<HTMLDivElement>(null);
   const mainScrollRef = useRef<HTMLElement>(null);
+  const lastHiddenAtRef = useRef<number | null>(null);
   const refreshingRef = useRef(false);
   refreshingRef.current = refreshing;
   const pendingSettingsCountRef = useRef(0);
@@ -246,6 +252,7 @@ export const App: React.FC = () => {
       document.documentElement.dataset.theme = resolved;
       const acrylicOn =
         !isMac &&
+        Boolean(data.supportsWindowsAcrylic) &&
         Boolean(data.settings.windowsAcrylic) &&
         (resolved === "glass" || resolved === "cyber");
       document.documentElement.classList.toggle("is-acrylic", acrylicOn);
@@ -256,7 +263,13 @@ export const App: React.FC = () => {
       mq.addEventListener("change", apply);
       return () => mq.removeEventListener("change", apply);
     }
-  }, [data.settings.theme, data.settings.windowsAcrylic, isMac, previewTheme]);
+  }, [
+    data.settings.theme,
+    data.settings.windowsAcrylic,
+    data.supportsWindowsAcrylic,
+    isMac,
+    previewTheme,
+  ]);
 
   // Re-trigger flyout reveal animation & deterministically pause/resume 1s clock
   // via both DOM visibilitychange and native Tauri window visibility events (macOS WKWebView)
@@ -270,8 +283,22 @@ export const App: React.FC = () => {
     };
 
     const onVis = () => {
-      if (!document.hidden) {
+      if (document.hidden) {
+        lastHiddenAtRef.current = Date.now();
+      } else {
         triggerReveal();
+        // Self-healing resync if returning after WebView2 TrySuspend (>10s hidden)
+        if (
+          lastHiddenAtRef.current !== null &&
+          Date.now() - lastHiddenAtRef.current >= 10_000
+        ) {
+          getDashboardState()
+            .then((payload) => {
+              if (!disposed) applyPayload(payload);
+            })
+            .catch(() => {});
+        }
+        lastHiddenAtRef.current = null;
       }
     };
     document.addEventListener("visibilitychange", onVis);
@@ -285,6 +312,7 @@ export const App: React.FC = () => {
         if (!disposed) {
           setWindowVisible(visible);
           setNativeWindowVisible(visible);
+          if (!visible) lastHiddenAtRef.current = Date.now();
         }
       })
       .catch(() => {});
@@ -293,7 +321,22 @@ export const App: React.FC = () => {
       if (disposed) return;
       setWindowVisible(visible);
       setNativeWindowVisible(visible);
-      if (visible) triggerReveal();
+      if (!visible) {
+        lastHiddenAtRef.current = Date.now();
+      } else {
+        triggerReveal();
+        if (
+          lastHiddenAtRef.current !== null &&
+          Date.now() - lastHiddenAtRef.current >= 10_000
+        ) {
+          getDashboardState()
+            .then((payload) => {
+              if (!disposed) applyPayload(payload);
+            })
+            .catch(() => {});
+        }
+        lastHiddenAtRef.current = null;
+      }
     }).then((fn) => {
       if (disposed) {
         fn();
@@ -482,6 +525,45 @@ export const App: React.FC = () => {
       reportSuccess(`Theme switched to ${theme}`);
     },
     [data.settings, handleUpdateSettings, reportSuccess],
+  );
+
+  const handleSetWindowHeight = useCallback(
+    async (preset: WindowHeightPreset) => {
+      if (miniMode) {
+        setMiniModeState(false);
+      }
+      await handleUpdateSettings({ ...data.settings, windowHeightPreset: preset });
+      reportSuccess(`Flyout height set to ${preset}`);
+    },
+    [data.settings, handleUpdateSettings, miniMode, reportSuccess],
+  );
+
+  const handleToggleSmartPolling = useCallback(async () => {
+    const next = !data.settings.smartPollingEnabled;
+    await handleUpdateSettings({
+      ...data.settings,
+      smartPollingEnabled: next,
+    });
+    reportSuccess(
+      next
+        ? "Smart Battery Polling enabled (2× idle backoff)"
+        : "Smart Battery Polling disabled",
+    );
+  }, [data.settings, handleUpdateSettings, reportSuccess]);
+
+  const handleSetLiveApiKey = useCallback(
+    async (provider: "deepseek" | "openrouter", apiKey: string) => {
+      const ok = await runPayloadAction(() => setLiveApiKey(provider, apiKey));
+      if (ok) {
+        const label = provider === "deepseek" ? "DeepSeek" : "OpenRouter";
+        reportSuccess(
+          apiKey.trim()
+            ? `${label} key stored in secure OS vault`
+            : `${label} API key cleared`,
+        );
+      }
+    },
+    [reportSuccess, runPayloadAction],
   );
 
   const handleToggleNotifications = useCallback(async () => {
@@ -1164,11 +1246,15 @@ export const App: React.FC = () => {
             providers={data.providers}
             autostartEnabled={data.autostartEnabled}
             claudeBridgeInstalled={data.claudeBridgeInstalled}
+            supportsWindowsAcrylic={Boolean(data.supportsWindowsAcrylic)}
+            hasDeepseekApiKey={Boolean(data.hasDeepseekApiKey)}
+            hasOpenrouterApiKey={Boolean(data.hasOpenrouterApiKey)}
             cliDiagnostics={data.cliDiagnostics}
             rescanning={refreshing}
             initialSection={settingsSection}
             onSectionChange={handleSettingsSectionChange}
             onUpdateSettings={handleUpdateSettings}
+            onSetLiveApiKey={handleSetLiveApiKey}
             onPreviewTheme={setPreviewTheme}
             onSnoozeAlerts={handleSnoozeAlerts}
             onToggleAutostart={handleToggleAutostart}
@@ -1237,7 +1323,7 @@ export const App: React.FC = () => {
             setMiniModeState(false);
             setMiniMode(false).catch(() => {});
           }
-          setTab(nextTab);
+          switchTab(nextTab);
         }}
         onFocusProvider={setProviderFilterId}
         onFocusManualService={handleFocusManualService}
@@ -1250,6 +1336,9 @@ export const App: React.FC = () => {
         onPreviewTheme={setPreviewTheme}
         onToggleNotifications={handleToggleNotifications}
         onToggleSound={handleToggleSound}
+        onSnoozeAlerts={handleSnoozeAlerts}
+        onSetWindowHeight={handleSetWindowHeight}
+        onToggleSmartPolling={handleToggleSmartPolling}
       />
     </div>
   );

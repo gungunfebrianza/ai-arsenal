@@ -48,11 +48,18 @@ interface SettingsTabProps {
   providers: ProviderSnapshot[];
   autostartEnabled: boolean;
   claudeBridgeInstalled: boolean;
+  supportsWindowsAcrylic: boolean;
+  hasDeepseekApiKey: boolean;
+  hasOpenrouterApiKey: boolean;
   cliDiagnostics: CliDiagnostic[];
   rescanning: boolean;
   initialSection?: SettingsSection;
   onSectionChange?: (section: SettingsSection) => void;
   onUpdateSettings: (next: AppSettings) => Promise<void>;
+  onSetLiveApiKey: (
+    provider: "deepseek" | "openrouter",
+    apiKey: string,
+  ) => Promise<void>;
   onPreviewTheme?: (theme: ThemeMode | null) => void;
   onSnoozeAlerts: (hours: number | null) => Promise<void>;
   onToggleAutostart: (enabled: boolean) => Promise<void>;
@@ -156,11 +163,15 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
   providers,
   autostartEnabled,
   claudeBridgeInstalled,
+  supportsWindowsAcrylic,
+  hasDeepseekApiKey,
+  hasOpenrouterApiKey,
   cliDiagnostics,
   rescanning,
   initialSection = "general",
   onSectionChange,
   onUpdateSettings,
+  onSetLiveApiKey,
   onPreviewTheme,
   onSnoozeAlerts,
   onToggleAutostart,
@@ -193,12 +204,8 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
   const [codexPathDraft, setCodexPathDraft] = useState(
     settings.codexPathOverride ?? "",
   );
-  const [deepseekKeyDraft, setDeepseekKeyDraft] = useState(
-    settings.deepseekApiKey ?? "",
-  );
-  const [openrouterKeyDraft, setOpenrouterKeyDraft] = useState(
-    settings.openrouterApiKey ?? "",
-  );
+  const [deepseekKeyDraft, setDeepseekKeyDraft] = useState("");
+  const [openrouterKeyDraft, setOpenrouterKeyDraft] = useState("");
   const [agyValidation, setAgyValidation] =
     useState<PathValidationResult | null>(null);
   const [codexValidation, setCodexValidation] =
@@ -230,14 +237,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
   useEffect(() => {
     setAgyPathDraft(settings.agyPathOverride ?? "");
     setCodexPathDraft(settings.codexPathOverride ?? "");
-    setDeepseekKeyDraft(settings.deepseekApiKey ?? "");
-    setOpenrouterKeyDraft(settings.openrouterApiKey ?? "");
-  }, [
-    settings.agyPathOverride,
-    settings.codexPathOverride,
-    settings.deepseekApiKey,
-    settings.openrouterApiKey,
-  ]);
+  }, [settings.agyPathOverride, settings.codexPathOverride]);
 
   // Live path validation with light debounce
   useEffect(() => {
@@ -547,11 +547,11 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
               </div>
             </div>
 
-            {!isMac && (
+            {!isMac && supportsWindowsAcrylic && (
               <div className="setting-row">
                 <div>
                   <strong>Windows 11 DWM Acrylic</strong>
-                  <span>Native translucent backdrop on Glass &amp; Cyber themes (Win11)</span>
+                  <span>Native translucent backdrop on Glass &amp; Cyber themes</span>
                 </div>
                 <button
                   type="button"
@@ -1287,49 +1287,50 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
           <section className="settings-card">
             <div className="settings-card-head">
               <KeyRound size={13} />
-              <h3>Live API Balance Auto-Sync</h3>
+              <h3>Live API Balance Auto-Sync (OS Vault)</h3>
             </div>
 
             <div className="setting-row is-stacked">
               <div className="setting-label-row">
                 <strong>DeepSeek API Key (Optional)</strong>
                 <span className="mono-accent is-emerald">
-                  {settings.deepseekApiKey ? "Connected" : "Off"}
+                  {hasDeepseekApiKey ? "Connected (Encrypted)" : "Off"}
                 </span>
               </div>
               <div className="path-input-row">
                 <input
                   type="password"
                   className="settings-input"
-                  placeholder="sk-... (polls /user/balance live)"
+                  placeholder={
+                    hasDeepseekApiKey
+                      ? "Stored in OS DPAPI / Keychain (paste to replace)"
+                      : "sk-... (polls /user/balance live)"
+                  }
                   value={deepseekKeyDraft}
                   onChange={(e) => setDeepseekKeyDraft(e.target.value)}
                 />
                 <button
                   type="button"
                   className="mini-save-btn"
+                  disabled={!deepseekKeyDraft.trim()}
                   onClick={async () => {
-                    const nextKey = deepseekKeyDraft.trim() || null;
-                    await patch({ deepseekApiKey: nextKey });
-                    flash(
-                      nextKey
-                        ? "DeepSeek live balance sync enabled"
-                        : "DeepSeek API key cleared",
-                    );
+                    const nextKey = deepseekKeyDraft.trim();
+                    if (!nextKey) return;
+                    await onSetLiveApiKey("deepseek", nextKey);
+                    setDeepseekKeyDraft("");
                   }}
                 >
                   Save
                 </button>
-                {settings.deepseekApiKey && (
+                {hasDeepseekApiKey && (
                   <button
                     type="button"
-                    className="mini-save-btn"
+                    className="mini-save-btn is-danger-text"
                     onClick={async () => {
                       setDeepseekKeyDraft("");
-                      await patch({ deepseekApiKey: null });
-                      flash("DeepSeek API key cleared");
+                      await onSetLiveApiKey("deepseek", "");
                     }}
-                    title="Remove saved DeepSeek API key"
+                    title="Remove saved DeepSeek API key from secure vault"
                   >
                     Clear
                   </button>
@@ -1341,42 +1342,43 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
               <div className="setting-label-row">
                 <strong>OpenRouter API Key (Optional)</strong>
                 <span className="mono-accent is-emerald">
-                  {settings.openrouterApiKey ? "Connected" : "Off"}
+                  {hasOpenrouterApiKey ? "Connected (Encrypted)" : "Off"}
                 </span>
               </div>
               <div className="path-input-row">
                 <input
                   type="password"
                   className="settings-input"
-                  placeholder="sk-or-... (polls /api/v1/credits live)"
+                  placeholder={
+                    hasOpenrouterApiKey
+                      ? "Stored in OS DPAPI / Keychain (paste to replace)"
+                      : "sk-or-... (polls /api/v1/credits live)"
+                  }
                   value={openrouterKeyDraft}
                   onChange={(e) => setOpenrouterKeyDraft(e.target.value)}
                 />
                 <button
                   type="button"
                   className="mini-save-btn"
+                  disabled={!openrouterKeyDraft.trim()}
                   onClick={async () => {
-                    const nextKey = openrouterKeyDraft.trim() || null;
-                    await patch({ openrouterApiKey: nextKey });
-                    flash(
-                      nextKey
-                        ? "OpenRouter live balance sync enabled"
-                        : "OpenRouter API key cleared",
-                    );
+                    const nextKey = openrouterKeyDraft.trim();
+                    if (!nextKey) return;
+                    await onSetLiveApiKey("openrouter", nextKey);
+                    setOpenrouterKeyDraft("");
                   }}
                 >
                   Save
                 </button>
-                {settings.openrouterApiKey && (
+                {hasOpenrouterApiKey && (
                   <button
                     type="button"
-                    className="mini-save-btn"
+                    className="mini-save-btn is-danger-text"
                     onClick={async () => {
                       setOpenrouterKeyDraft("");
-                      await patch({ openrouterApiKey: null });
-                      flash("OpenRouter API key cleared");
+                      await onSetLiveApiKey("openrouter", "");
                     }}
-                    title="Remove saved OpenRouter API key"
+                    title="Remove saved OpenRouter API key from secure vault"
                   >
                     Clear
                   </button>

@@ -188,5 +188,8 @@ export interface DashboardPayload {
   settings: AppSettings;
   autostartEnabled: boolean;
   claudeBridgeInstalled: boolean;
+  supportsWindowsAcrylic?: boolean;
+  hasDeepseekApiKey?: boolean;
+  hasOpenrouterApiKey?: boolean;
   lastPollAt: string | null;
 }

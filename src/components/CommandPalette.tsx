@@ -1,13 +1,16 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
+  BatteryCharging,
   Bell,
   BellOff,
+  BellRing,
   ClipboardCopy,
   Command,
   LayoutGrid,
-  Minimize2,
   Maximize2,
+  Minimize2,
+  Moon,
   Palette,
   Pin,
   RefreshCw,
@@ -26,6 +29,7 @@ import type {
   ManualService,
   ProviderSnapshot,
   ThemeMode,
+  WindowHeightPreset,
 } from "../types";
 import { formatUnitValue } from "../utils/format";
 import type { HudDensity } from "./LiveProvidersTab";
@@ -62,6 +66,9 @@ interface CommandPaletteProps {
   onPreviewTheme: (theme: ThemeMode | null) => void;
   onToggleNotifications: () => void;
   onToggleSound: () => void;
+  onSnoozeAlerts: (hours: number | null) => void;
+  onSetWindowHeight: (preset: WindowHeightPreset) => void;
+  onToggleSmartPolling: () => void;
 }
 
 const THEME_LABELS: { id: ThemeMode; label: string }[] = [
@@ -95,6 +102,9 @@ export const CommandPalette: React.FC<CommandPaletteProps> = React.memo(
     onPreviewTheme,
     onToggleNotifications,
     onToggleSound,
+    onSnoozeAlerts,
+    onSetWindowHeight,
+    onToggleSmartPolling,
   }) => {
     const [query, setQuery] = useState("");
     const [activeIdx, setActiveIdx] = useState(0);
@@ -199,6 +209,51 @@ export const CommandPalette: React.FC<CommandPaletteProps> = React.memo(
           run: onToggleSound,
         },
         {
+          id: "toggle-snooze",
+          label:
+            settings.snoozeUntil && Date.parse(settings.snoozeUntil) > Date.now()
+              ? "Resume Snoozed Alerts"
+              : "Snooze Alerts for 2 Hours",
+          group: "Actions",
+          keywords: "dnd quiet silence pause mute 2h snooze",
+          icon:
+            settings.snoozeUntil && Date.parse(settings.snoozeUntil) > Date.now() ? (
+              <BellRing size={13} />
+            ) : (
+              <Moon size={13} />
+            ),
+          run: () =>
+            onSnoozeAlerts(
+              settings.snoozeUntil && Date.parse(settings.snoozeUntil) > Date.now()
+                ? null
+                : 2,
+            ),
+        },
+        {
+          id: "toggle-smart-polling",
+          label: settings.smartPollingEnabled
+            ? "Disable Smart Battery Polling"
+            : "Enable Smart Battery Polling (2x Idle Backoff)",
+          group: "Actions",
+          keywords: "battery eco performance cpu poll idle",
+          icon: <BatteryCharging size={13} />,
+          run: onToggleSmartPolling,
+        },
+        ...(["compact", "standard", "tall"] as WindowHeightPreset[]).map(
+          (preset) => ({
+            id: `height-${preset}`,
+            label: `Flyout Height: ${preset[0].toUpperCase()}${preset.slice(1)}`,
+            group: "Actions" as const,
+            hint:
+              (settings.windowHeightPreset ?? "standard") === preset
+                ? "Active"
+                : undefined,
+            keywords: `window size height preset ${preset}`,
+            icon: <Maximize2 size={13} />,
+            run: () => onSetWindowHeight(preset),
+          }),
+        ),
+        {
           id: "tab-live",
           label: "Go to Live Quota",
           group: "Navigate",
@@ -291,16 +346,22 @@ export const CommandPalette: React.FC<CommandPaletteProps> = React.memo(
       onRefresh,
       onSelectTab,
       onSetTheme,
+      onSetWindowHeight,
+      onSnoozeAlerts,
       onToggleDensity,
       onToggleMiniMode,
       onToggleNotifications,
       onTogglePin,
+      onToggleSmartPolling,
       onToggleSound,
       providers,
       settings.notificationSoundEnabled,
       settings.notificationsEnabled,
       settings.pinWindow,
+      settings.smartPollingEnabled,
+      settings.snoozeUntil,
       settings.theme,
+      settings.windowHeightPreset,
     ]);
 
     const filtered = useMemo(() => {

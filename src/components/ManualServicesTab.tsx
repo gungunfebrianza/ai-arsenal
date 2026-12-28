@@ -142,16 +142,6 @@ function isoPlusOneMonth(iso: string | null): string {
   return next.toISOString();
 }
 
-function toDateInputValue(iso: string | null): string {
-  if (!iso) return "";
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return "";
-  const yyyy = d.getFullYear();
-  const mm = String(d.getMonth() + 1).padStart(2, "0");
-  const dd = String(d.getDate()).padStart(2, "0");
-  return `${yyyy}-${mm}-${dd}`;
-}
-
 const PRESETS: ServicePreset[] = [
   {
     label: "Google Flow",
@@ -1648,12 +1638,12 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
               </label>
             </div>
 
-            {/* Credit Reset / Expiry Reminder Scheduler */}
+            {/* Unified Reset Schedule & Expiry Alerts */}
             <div className="reminder-box">
               <div className="reminder-box-head">
                 <span className="reminder-box-title">
                   <CalendarClock size={12} />
-                  <span>Credit Expiry / Reset Reminder</span>
+                  <span>Reset Schedule &amp; Expiry Alerts</span>
                 </span>
                 <label className="reminder-check">
                   <input
@@ -1671,64 +1661,79 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
               </div>
               <div className="reminder-date-row">
                 <input
-                  type="date"
+                  type="datetime-local"
                   className="reminder-date-input"
-                  value={toDateInputValue(form.resetAt)}
-                  onChange={(e) =>
+                  value={isoToLocalDatetimeInput(form.resetAt ?? form.nextResetAt)}
+                  onChange={(e) => {
+                    const iso = localDatetimeInputToIso(e.target.value);
                     setForm({
                       ...form,
-                      resetAt: e.target.value || null,
-                      remindBeforeReset: e.target.value
-                        ? true
-                        : form.remindBeforeReset,
-                    })
-                  }
+                      resetAt: iso,
+                      nextResetAt: iso,
+                      remindBeforeReset: iso ? true : form.remindBeforeReset,
+                    });
+                  }}
                 />
                 <div className="reminder-quick-pills">
                   <button
                     type="button"
                     className="drawer-preset-chip"
-                    onClick={() =>
+                    onClick={() => {
+                      const iso = isoDateOffsetDays(7);
                       setForm({
                         ...form,
-                        resetAt: isoDateOffsetDays(7),
+                        resetAt: iso,
+                        nextResetAt: iso,
                         remindBeforeReset: true,
-                      })
-                    }
+                      });
+                    }}
                   >
                     +7d
                   </button>
                   <button
                     type="button"
                     className="drawer-preset-chip"
-                    onClick={() =>
+                    onClick={() => {
+                      const iso = isoEndOfMonth();
                       setForm({
                         ...form,
-                        resetAt: isoEndOfMonth(),
+                        resetAt: iso,
+                        nextResetAt: iso,
+                        resetCadence: form.resetCadence ?? "monthly",
                         remindBeforeReset: true,
-                      })
-                    }
+                      });
+                    }}
                   >
                     Month End
                   </button>
                   <button
                     type="button"
                     className="drawer-preset-chip"
-                    onClick={() =>
+                    onClick={() => {
+                      const iso = isoFirstOfNextMonth();
                       setForm({
                         ...form,
-                        resetAt: isoFirstOfNextMonth(),
+                        resetAt: iso,
+                        nextResetAt: iso,
+                        resetCadence: form.resetCadence ?? "monthly",
                         remindBeforeReset: true,
-                      })
-                    }
+                      });
+                    }}
                   >
                     1st Next
                   </button>
-                  {form.resetAt && (
+                  {(form.resetAt || form.nextResetAt) && (
                     <button
                       type="button"
                       className="drawer-preset-chip"
-                      onClick={() => setForm({ ...form, resetAt: null })}
+                      onClick={() =>
+                        setForm({
+                          ...form,
+                          resetAt: null,
+                          nextResetAt: null,
+                          autoResetEnabled: false,
+                        })
+                      }
                     >
                       Clear
                     </button>
@@ -1736,36 +1741,75 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
                 </div>
               </div>
 
-              {form.resetAt && (
-                <div className="reminder-lead-row">
-                  <span>Early warning:</span>
-                  {[
-                    { hrs: 24, label: "24h" },
-                    { hrs: 48, label: "48h" },
-                    { hrs: 72, label: "3 days" },
-                  ].map((opt) => (
-                    <button
-                      key={opt.hrs}
-                      type="button"
-                      className={`preset-cat-pill ${form.reminderLeadHours === opt.hrs ? "is-active" : ""}`}
-                      onClick={() =>
-                        setForm({ ...form, reminderLeadHours: opt.hrs })
-                      }
-                    >
-                      {opt.label}
-                    </button>
-                  ))}
-                  <label className="reminder-check" style={{ marginLeft: "auto" }}>
-                    <input
-                      type="checkbox"
-                      checked={form.autoRenewPrompt}
-                      onChange={(e) =>
-                        setForm({ ...form, autoRenewPrompt: e.target.checked })
-                      }
-                    />
-                    <span>Renew prompt</span>
-                  </label>
-                </div>
+              {(form.resetAt || form.nextResetAt) && (
+                <>
+                  <div className="form-grid">
+                    <label className="field">
+                      <span>Repeat Cadence</span>
+                      <select
+                        value={form.resetCadence ?? ""}
+                        onChange={(e) =>
+                          setForm({
+                            ...form,
+                            resetCadence: (e.target.value ||
+                              null) as ResetCadence | null,
+                          })
+                        }
+                      >
+                        <option value="">One-time / Manual</option>
+                        <option value="daily">Daily</option>
+                        <option value="weekly">Weekly</option>
+                        <option value="monthly">Monthly</option>
+                      </select>
+                    </label>
+                    <div className="field">
+                      <span>Early Warning</span>
+                      <div className="reminder-quick-pills">
+                        {[
+                          { hrs: 24, label: "24h" },
+                          { hrs: 48, label: "48h" },
+                          { hrs: 72, label: "3d" },
+                        ].map((opt) => (
+                          <button
+                            key={opt.hrs}
+                            type="button"
+                            className={`preset-cat-pill ${form.reminderLeadHours === opt.hrs ? "is-active" : ""}`}
+                            onClick={() =>
+                              setForm({ ...form, reminderLeadHours: opt.hrs })
+                            }
+                          >
+                            {opt.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+                  <div className="reminder-lead-row">
+                    <label className="reminder-check">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(form.autoResetEnabled)}
+                        onChange={(e) =>
+                          setForm({
+                            ...form,
+                            autoResetEnabled: e.target.checked,
+                          })
+                        }
+                      />
+                      <span>Auto-refill on reset</span>
+                    </label>
+                    <label className="reminder-check" style={{ marginLeft: "auto" }}>
+                      <input
+                        type="checkbox"
+                        checked={form.autoRenewPrompt}
+                        onChange={(e) =>
+                          setForm({ ...form, autoRenewPrompt: e.target.checked })
+                        }
+                      />
+                      <span>Renew prompt</span>
+                    </label>
+                  </div>
+                </>
               )}
             </div>
 
@@ -1781,59 +1825,6 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
                 compact
                 onChange={(v) => setForm({ ...form, currentValue: v })}
               />
-            </div>
-
-            {/* Structured Auto-Reset Schedule */}
-            <div className="drawer-subpanel">
-              <div className="drawer-subpanel-head">
-                <CalendarClock size={12} />
-                <span>Reset Schedule &amp; Horizon</span>
-              </div>
-              <div className="form-grid">
-                <label className="field">
-                  <span>Cadence</span>
-                  <select
-                    value={form.resetCadence ?? ""}
-                    onChange={(e) =>
-                      setForm({
-                        ...form,
-                        resetCadence: (e.target.value || null) as ResetCadence | null,
-                      })
-                    }
-                  >
-                    <option value="">None (Manual)</option>
-                    <option value="daily">Daily</option>
-                    <option value="weekly">Weekly</option>
-                    <option value="monthly">Monthly</option>
-                  </select>
-                </label>
-
-                <label className="field">
-                  <span>Next Reset Date/Time</span>
-                  <input
-                    type="datetime-local"
-                    value={isoToLocalDatetimeInput(form.nextResetAt)}
-                    onChange={(e) =>
-                      setForm({
-                        ...form,
-                        nextResetAt: localDatetimeInputToIso(e.target.value),
-                      })
-                    }
-                  />
-                </label>
-              </div>
-              {form.nextResetAt && (
-                <label className="inline-check-row">
-                  <input
-                    type="checkbox"
-                    checked={Boolean(form.autoResetEnabled)}
-                    onChange={(e) =>
-                      setForm({ ...form, autoResetEnabled: e.target.checked })
-                    }
-                  />
-                  <span>Auto-refill balance when reset passes</span>
-                </label>
-              )}
             </div>
 
             {/* Optional Live API Balance Sync */}

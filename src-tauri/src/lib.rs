@@ -35,6 +35,7 @@ use crate::monitor::{
     sync_on_flyout_open, update_tray_appearance, AppState, TrayMenuHandles,
     ACTION_TYPE_QUOTA_ALERT, EVENT_STATE_UPDATED, EVENT_VISIBILITY_CHANGED, TRAY_ID,
 };
+use crate::providers::balances::{LIVE_DEEPSEEK_KEY_ID, LIVE_OPENROUTER_KEY_ID};
 use crate::providers::claude::{install_bridge_plugin, remove_bridge_plugin};
 use crate::providers::codex::{shutdown_codex_client, shutdown_codex_client_sync};
 use crate::providers::manual_sync::{delete_api_key, has_api_key, store_api_key};
@@ -99,7 +100,7 @@ fn apply_window_height_preset(window: &WebviewWindow, preset: &str) {
 /// On Windows 10 (e.g. 19045), Win11 DWM Acrylic / rounded-corner attributes are
 /// unavailable or stutter in DWM, so we skip them cleanly for crisp 100Hz rendering.
 #[cfg(target_os = "windows")]
-fn is_windows11_or_newer() -> bool {
+pub(crate) fn is_windows11_or_newer() -> bool {
     use std::sync::OnceLock;
     static IS_WIN11: OnceLock<bool> = OnceLock::new();
     *IS_WIN11.get_or_init(|| {
@@ -127,6 +128,11 @@ fn is_windows11_or_newer() -> bool {
         let status = unsafe { RtlGetVersion(&mut info) };
         status == 0 && (info.dw_major_version > 10 || info.dw_build_number >= 22_000)
     })
+}
+
+#[cfg(not(target_os = "windows"))]
+pub(crate) fn is_windows11_or_newer() -> bool {
+    false
 }
 
 /// Trims the current process's idle working set on Windows after hiding to the tray.
@@ -1027,7 +1033,10 @@ async fn update_settings(
 ) -> Result<DashboardPayload, String> {
     let state = app.state::<AppState>();
     let _write_guard = state.write_lock.lock().await;
-    let cleaned = clean_settings(settings);
+    let mut cleaned = clean_settings(settings);
+    // Keep live API secrets exclusively in OS DPAPI / Keychain, never plaintext settings.json
+    cleaned.deepseek_api_key = None;
+    cleaned.openrouter_api_key = None;
 
     let (prev_shortcut, shortcut_changed, storage) = {
         let guard = state.inner.lock().await;
@@ -1217,7 +1226,10 @@ async fn upsert_manual_service(
             .reset_label
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
-        let reset_at = sanitize_reset_at(input.reset_at);
+        let unified_reset_at = sanitize_reset_at(input.reset_at)
+            .or_else(|| sanitize_reset_at(input.next_reset_at));
+        let reset_at = unified_reset_at.clone();
+        let next_reset_at = unified_reset_at;
         let remind_before_reset = input.remind_before_reset;
         let reminder_lead_hours = sanitize_lead_hours(input.reminder_lead_hours);
         let dashboard_url = sanitize_dashboard_url(input.dashboard_url);
@@ -1227,10 +1239,6 @@ async fn upsert_manual_service(
             .map(|d| d.min(90));
         let auto_renew_prompt = input.auto_renew_prompt;
         let reset_cadence = sanitize_cadence(input.reset_cadence);
-        let next_reset_at = input
-            .next_reset_at
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty() && chrono::DateTime::parse_from_rfc3339(s).is_ok());
         let api_provider = sanitize_api_provider(input.api_provider);
 
         let mut next_services = guard.manual_services.clone();
@@ -1580,6 +1588,35 @@ async fn restore_manual_service(
         &tray_handles,
     );
 
+    Ok(state.build_payload(&app).await)
+}
+
+#[tauri::command]
+async fn set_live_api_key(
+    app: AppHandle,
+    provider: String,
+    api_key: String,
+) -> Result<DashboardPayload, String> {
+    let key_id = match provider.trim() {
+        "deepseek" => LIVE_DEEPSEEK_KEY_ID,
+        "openrouter" => LIVE_OPENROUTER_KEY_ID,
+        other => return Err(format!("Unsupported live balance API provider: {}", other)),
+    };
+    let stored = tokio::task::spawn_blocking(move || store_api_key(key_id, &api_key))
+        .await
+        .map_err(|e| format!("Secure vault task failed: {}", e))??;
+
+    let state = app.state::<AppState>();
+    {
+        let mut guard = state.inner.lock().await;
+        if provider.trim() == "deepseek" {
+            guard.has_deepseek_api_key_cache = stored;
+        } else {
+            guard.has_openrouter_api_key_cache = stored;
+        }
+        guard.revision = guard.revision.wrapping_add(1);
+    }
+    state.poll_trigger.notify_one();
     Ok(state.build_payload(&app).await)
 }
 
@@ -2027,14 +2064,16 @@ fn set_window_theme(app: AppHandle, resolved_theme: String, acrylic: Option<bool
 }
 
 #[tauri::command]
-fn set_mini_mode(app: AppHandle, enabled: bool, height_px: Option<f64>) {
+async fn set_mini_mode(app: AppHandle, enabled: bool, height_px: Option<f64>) {
+    let preset_h = if enabled {
+        height_px.unwrap_or(196.0).clamp(172.0, 310.0)
+    } else {
+        let state = app.state::<AppState>();
+        let guard = state.inner.lock().await;
+        height_for_preset(&guard.settings.window_height_preset)
+    };
     if let Some(window) = app.get_webview_window("main") {
-        let target_h = if enabled {
-            height_px.unwrap_or(196.0).clamp(172.0, 310.0)
-        } else {
-            660.0
-        };
-        let _ = window.set_size(LogicalSize::new(440.0, target_h));
+        let _ = window.set_size(LogicalSize::new(440.0, preset_h));
         let resolved_rect = resolve_tray_rect(&app, None);
         position_flyout_window(&window, resolved_rect);
     }
@@ -2624,6 +2663,7 @@ pub fn run() {
             reorder_manual_services,
             delete_manual_service,
             restore_manual_service,
+            set_live_api_key,
             set_manual_api_key,
             sync_manual_service_now,
             export_backup_json,
