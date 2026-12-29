@@ -11,8 +11,9 @@
 ![React 19](https://img.shields.io/badge/React-19%20%2B%20TS-61DAFB?style=flat-square&logo=react&logoColor=black)
 ![Windows 11](https://img.shields.io/badge/Windows-11%20Acrylic%20%2F%20Win10-0078D6?style=flat-square&logo=windows&logoColor=white)
 ![macOS](https://img.shields.io/badge/macOS-12%2B%20Apple%20Silicon%20%2F%20Intel-000000?style=flat-square&logo=apple&logoColor=white)
+![Linux](https://img.shields.io/badge/Linux-Builds%20from%20Source-FCC624?style=flat-square&logo=linux&logoColor=black)
 ![Themes](https://img.shields.io/badge/Themes-5%20Skins%20%2B%20Cyber-EC4899?style=flat-square)
-![Tests](https://img.shields.io/badge/Tests-75%20Passing-10B981?style=flat-square)
+![Tests](https://img.shields.io/badge/Tests-77%20Passing-10B981?style=flat-square)
 ![Audit](https://img.shields.io/badge/npm%20audit-0%20vulnerabilities-10B981?style=flat-square)
 
 **Never let unused AI credits expire or hit a wall mid-flow again.**
@@ -29,16 +30,16 @@ A razor-sharp native Windows system tray & macOS menu bar cockpit for **Antigrav
 <table>
   <tr>
     <td align="center" width="440">
-      <img src="docs/assets/ai-arsenal-motion.gif" alt="AI Arsenal live motion preview: Bento HUD, Reset Horizon hover, Claude 7-Day Activity inspector, Google Flow Plasma Slidebar drag, Ctrl+K Command Palette to Cyber neon theme morph, acoustic sound studio, and live theme skin switching" width="420" />
+      <img src="docs/assets/ai-arsenal-motion.gif" alt="AI Arsenal live motion preview: Bento HUD, Reset Horizon hover, Claude 7-Day Activity inspector, weekly limit history, Google Flow Plasma Slidebar drag, logging spend by typing flow -100, Ctrl+K Command Palette to Cyber neon theme morph, acoustic sound studio, and live theme skin switching" width="420" />
     </td>
     <td valign="middle">
       <h3>Real Interactive Capture — Zero Mockups, Every Pixel Live</h3>
       <p><strong>1. Live Bento HUD, Fleet Vibe &amp; Unified Reset Horizon</strong><br />
       See Antigravity, Codex, and Claude at a 0.5-second glance with a live <strong>Fleet Readiness Spectrum</strong>, dynamic status badge (<code>LOCKED IN</code> / <code>COOKING</code> / <code>USE CREDITS</code> / <code>LOW FUEL</code>), and a unified logarithmic <code>Now → 5h → 24h → 7d</code> timeline plotting both coding agents and expiring Vault credits.</p>
-      <p><strong>2. Claude Code 7-Day Activity &amp; Sparkline Scrubbing</strong><br />
-      Focus Claude with <code>3</code>, hover daily spark-bars for token/turn peaks, scrub any sparkline for exact historical &amp; forecasted %, and spot crimson early-depletion alerts instantly.</p>
+      <p><strong>2. Claude Code 7-Day Activity &amp; Usage History</strong><br />
+      Focus Claude with <code>3</code>, hover daily spark-bars for token/turn peaks, then expand a limit and scrub its 24h, 3-day or 7-day history to read the exact % and time.</p>
       <p><strong>3. AI Credit Vault — 24-Cell Plasma Slidebar</strong><br />
-      Track <strong>Google Flow</strong>, <strong>Higgsfield AI</strong>, <strong>Claude / OpenAI / DeepSeek / Gemini API</strong> balances with custom SVG brand marks, unit-smart chips (<code>-100</code> / <code>-25</code> / <code>-cr</code> / <code>-$</code>), 72h expiry countdowns, and pulsing crimson <code>&lt;20%</code> alerts.</p>
+      Track <strong>Google Flow</strong>, <strong>Higgsfield AI</strong>, <strong>Claude / OpenAI / DeepSeek / Gemini API</strong> balances with custom SVG brand marks, unit-smart chips (<code>-100</code> / <code>-25</code> / <code>-cr</code> / <code>-$</code>), 72h expiry countdowns, and pulsing crimson <code>&lt;20%</code> alerts. Or type <code>flow -100</code> in the palette to log spend without touching the card.</p>
       <p><strong>4. <code>Ctrl+K</code> Command Palette &amp; Live Cyber Morph</strong><br />
       Hit <code>Ctrl+K</code> anywhere to jump straight to any provider or Vault tool, toggle <strong>Mini HUD</strong> (<code>Ctrl+M</code>), copy a fleet status snapshot, or live-preview all <strong>5 themes</strong> (including electric neon <strong>Cyber</strong>).</p>
     </td>
@@ -92,6 +93,25 @@ A razor-sharp native Windows system tray & macOS menu bar cockpit for **Antigrav
       <strong>Settings Studio · CLI Diagnostics · Live API Sync</strong>
       <br />
       <sub>Auto-detected Windows &amp; macOS CLIs (<code>agy</code>, <code>codex</code>, <code>~/.claude</code>), optional live <strong>DeepSeek</strong> &amp; <strong>OpenRouter</strong> balance API keys, Claude statusline bridge &amp; redacted JSON backups.</sub>
+    </td>
+  </tr>
+</table>
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/assets/screen-usage-history.png" alt="Expanded Claude weekly limit with safe pace, 24-hour range and a 7-day history chart" width="100%" />
+      <br />
+      <strong>7-Day Usage History</strong>
+      <br />
+      <sub>Expand any limit for its safe pace, 24h range and a 24h / 3d / 7d chart. Mute reset reminders for just this cycle.</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/assets/screen-quick-log.png" alt="Typing flow -100 in the command palette previews Google Flow going from 680 to 580 credits" width="100%" />
+      <br />
+      <strong>Quick Logging</strong>
+      <br />
+      <sub>Type <code>flow -100</code> after <code>Ctrl+K</code> and see the new balance before you press Enter.</sub>
     </td>
   </tr>
 </table>
@@ -220,6 +240,7 @@ flowchart LR
 
 ### Prerequisites
 - **Windows 10 / 11** (WebView2 runtime) **or** **macOS 12+** (Apple Silicon or Intel)
+- **Linux** also builds and runs (checked on Ubuntu 24.04, GNOME on X11, ARM64). See [Linux notes](#linux-notes).
 - **Node.js 20+** and **Rust / Cargo**
 - Optional live providers (works with any subset you use):
   - **Antigravity CLI**: `agy login` (verify with `agy usage --json`)
@@ -245,7 +266,19 @@ npx tauri build --no-bundle
 # 3b. Build native macOS .app bundle
 npx tauri build --bundles app
 open "src-tauri/target/release/bundle/macos/AI Arsenal.app"
+
+# 3c. Build a Debian / Ubuntu package
+npx tauri build --bundles deb
+sudo apt install ./src-tauri/target/release/bundle/deb/*.deb
 ```
+
+#### Linux notes
+
+- **Build packages**: `sudo apt install libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev build-essential`
+- **Tray icon**: GNOME needs the AppIndicator extension (Ubuntu includes it). Clicking the icon opens its menu; choose **Open AI Arsenal** there, or press `Ctrl+Shift+A`.
+- **Sound**: Plays through `pw-play`, `paplay` or `aplay`, whichever is installed.
+- **API keys**: Saving API keys for live balances isn't supported on Linux yet. Track those balances by hand in the Vault.
+- **NVIDIA**: The app turns off WebKit's DMA-BUF renderer when it finds the NVIDIA driver, because the window can otherwise be invisible. Set `WEBKIT_DISABLE_DMABUF_RENDERER` yourself to override this.
 
 ### Testing & Regenerating Showcase Assets
 
@@ -253,7 +286,7 @@ open "src-tauri/target/release/bundle/macos/AI Arsenal.app"
 # Frontend unit tests (Vitest — 14 tests)
 npm test
 
-# Rust unit tests (CI-safe — 61 tests)
+# Rust unit tests (CI-safe — 63 tests)
 cd src-tauri && cargo test --lib
 
 # Live provider integration tests (requires local agy/codex/claude)
@@ -300,7 +333,7 @@ ai-arsenal/
         │   ├── claude.rs           # Incremental JSONL dedup + NTFS-safe statusline bridge
         │   └── balances.rs         # Concurrent live DeepSeek & OpenRouter balance APIs
         ├── monitor.rs              # Native OS watcher, 72h/24h/hourly alerts & check-in nudges
-        ├── sound.rs                # Zero-dependency PCM16 synth (winmm / afplay)
+        ├── sound.rs                # Zero-dependency PCM16 synth (winmm / afplay / pw-play)
         ├── storage.rs              # Crash-safe atomic storage + .bak recovery
         ├── tray_icon.rs            # 64×64 high-DPI dynamic RGBA radial tray icon renderer
         └── lib.rs                  # Win11 DWM Acrylic, ShellExecuteW, Mini HUD & IPC commands

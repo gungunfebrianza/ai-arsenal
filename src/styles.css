@@ -33,8 +33,8 @@
     rgba(6, 182, 212, 0.08) 45%,
     transparent 75%
   );
-  --font-sans: "Segoe UI Variable", "Segoe UI", system-ui, -apple-system, sans-serif;
-  --font-mono: "Cascadia Mono", "JetBrains Mono", Consolas, monospace;
+  --font-sans: "Segoe UI Variable", "Segoe UI", "Ubuntu Sans", Ubuntu, Cantarell, system-ui, -apple-system, sans-serif;
+  --font-mono: "Cascadia Mono", "JetBrains Mono", Consolas, "Ubuntu Sans Mono", "Ubuntu Mono", monospace;
 }
 
 :root.is-macos {
@@ -260,6 +260,14 @@ html.is-acrylic:root[data-theme="cyber"] {
     );
   --bg-topbar: rgba(18, 9, 36, 0.46);
   --bg-nav: rgba(12, 7, 26, 0.4);
+}
+
+/* Browsers give form controls their own font unless told otherwise */
+button,
+input,
+select,
+textarea {
+  font-family: inherit;
 }
 
 .app-shell {
@@ -3910,6 +3918,12 @@ html.is-acrylic .top-bar {
   background: var(--bg-input);
   border: 1px solid var(--border-subtle);
   overflow: hidden;
+}
+
+/* The box clips its overflow, so the readout sits inside the chart */
+.analytics-spark-large .sparkline-scrub-badge {
+  top: 2px;
+  bottom: auto;
 }
 
 .analytics-spark-large svg {

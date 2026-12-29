@@ -4,3 +4,7 @@ export function isMacOS(): boolean {
     navigator.platform || navigator.userAgent,
   );
 }
+
+export function isWindows(): boolean {
+  return typeof navigator !== "undefined" && /Windows/i.test(navigator.userAgent);
+}

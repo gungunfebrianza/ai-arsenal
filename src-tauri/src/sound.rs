@@ -507,17 +507,106 @@ mod platform {
 
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
 mod platform {
-    pub fn play_wav_async(_wav: &[u8]) {}
-    pub fn play_system_alias_async(_alias: &str, _volume_pct: u8) {}
-    pub fn stop_sound() {}
-    pub fn cleanup_temp() {}
+    use std::io::Write;
+    use std::path::{Path, PathBuf};
+    use std::process::{Child, Command, Stdio};
+    use std::sync::Mutex;
+
+    static ACTIVE_PLAYER: Mutex<Option<Child>> = Mutex::new(None);
+
+    /// Player commands to try in order: PipeWire, PulseAudio, then plain ALSA.
+    /// ALSA's `aplay` has no volume option and only reads WAV files.
+    pub(super) fn player_commands(path: &Path, volume: f32) -> Vec<(&'static str, Vec<String>)> {
+        let file = path.to_string_lossy().into_owned();
+        let volume = volume.clamp(0.1, 1.0);
+        let mut commands = vec![
+            ("pw-play", vec![format!("--volume={:.2}", volume), file.clone()]),
+            (
+                "paplay",
+                vec![
+                    format!("--volume={}", (volume * 65536.0).round() as u32),
+                    file.clone(),
+                ],
+            ),
+        ];
+        if path.extension().is_some_and(|ext| ext == "wav") {
+            commands.push(("aplay", vec!["-q".to_string(), file]));
+        }
+        commands
+    }
+
+    fn play_file(path: &Path, volume: f32) {
+        for (program, args) in player_commands(path, volume) {
+            // A player that isn't installed fails to spawn, so the next one gets a turn
+            if let Ok(child) = Command::new(program)
+                .args(&args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                *ACTIVE_PLAYER.lock().unwrap_or_else(|e| e.into_inner()) = Some(child);
+                return;
+            }
+        }
+    }
+
+    fn wav_temp_path() -> PathBuf {
+        std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .filter(|dir| dir.is_dir())
+            .unwrap_or_else(std::env::temp_dir)
+            .join(format!("ai-arsenal-audio-{}.wav", std::process::id()))
+    }
+
+    pub fn play_wav_async(wav: &[u8]) {
+        if wav.is_empty() {
+            return;
+        }
+        let path = wav_temp_path();
+        let _ = std::fs::remove_file(&path);
+        // `create_new` refuses to follow a link someone else left at this path
+        let written = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .and_then(|mut file| file.write_all(wav));
+        if written.is_ok() {
+            // The synthesized WAV already has the volume baked in
+            play_file(&path, 1.0);
+        }
+    }
+
+    pub fn play_system_alias_async(alias: &str, volume_pct: u8) {
+        let name = match alias {
+            "SystemExclamation" => "dialog-warning",
+            _ => "complete",
+        };
+        let path = PathBuf::from(format!("/usr/share/sounds/freedesktop/stereo/{}.oga", name));
+        if path.exists() {
+            play_file(&path, f32::from(volume_pct) / 100.0);
+        }
+    }
+
+    pub fn stop_sound() {
+        let mut slot = ACTIVE_PLAYER.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(mut child) = slot.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
+    pub fn cleanup_temp() {
+        stop_sound();
+        let _ = std::fs::remove_file(wav_temp_path());
+    }
 }
 
 /// Stops active playback and cleans up any temporary audio files on app exit.
 pub fn cleanup_sound() {
-    #[cfg(target_os = "macos")]
+    #[cfg(not(target_os = "windows"))]
     platform::cleanup_temp();
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
     platform::stop_sound();
 }
 
@@ -538,6 +627,19 @@ pub fn play_notification_sound(style: &str, cue: SoundCue, volume_pct: u8) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    #[test]
+    fn linux_players_only_offer_aplay_for_wav_files() {
+        let names = |file: &str| -> Vec<&str> {
+            platform::player_commands(std::path::Path::new(file), 0.5)
+                .into_iter()
+                .map(|(program, _)| program)
+                .collect()
+        };
+        assert_eq!(names("/x/a.wav"), ["pw-play", "paplay", "aplay"]);
+        assert_eq!(names("/x/a.oga"), ["pw-play", "paplay"]);
+    }
 
     #[test]
     fn builds_valid_riff_wave_buffer() {

@@ -172,7 +172,7 @@ function buildAnimatedHeroHTML() {
     height: 280px;
     overflow: hidden;
     background: #05070e;
-    font-family: "Segoe UI Variable", -apple-system, BlinkMacSystemFont, "SF Pro Display", system-ui, sans-serif;
+    font-family: "Segoe UI Variable", -apple-system, BlinkMacSystemFont, "SF Pro Display", "Ubuntu Sans", system-ui, sans-serif;
     color: #f8fafc;
     -webkit-font-smoothing: antialiased;
   }
@@ -234,7 +234,7 @@ function buildAnimatedHeroHTML() {
   .emblem-center {
     position: absolute;
     text-align: center;
-    font-family: "Cascadia Mono", "SF Mono", Consolas, monospace;
+    font-family: "Cascadia Mono", "SF Mono", Consolas, "Ubuntu Sans Mono", monospace;
   }
   .emblem-num {
     font-size: 33px;
@@ -272,7 +272,7 @@ function buildAnimatedHeroHTML() {
     border-radius: 99px;
     background: rgba(16, 185, 129, 0.14);
     border: 1px solid rgba(16, 185, 129, 0.38);
-    font-family: "Cascadia Mono", "SF Mono", Consolas, monospace;
+    font-family: "Cascadia Mono", "SF Mono", Consolas, "Ubuntu Sans Mono", monospace;
     font-size: 9px;
     font-weight: 700;
     letter-spacing: 0.1em;
@@ -285,7 +285,7 @@ function buildAnimatedHeroHTML() {
     border-radius: 99px;
     background: rgba(236, 72, 153, 0.18);
     border: 1px solid rgba(236, 72, 153, 0.48);
-    font-family: "Cascadia Mono", "SF Mono", Consolas, monospace;
+    font-family: "Cascadia Mono", "SF Mono", Consolas, "Ubuntu Sans Mono", monospace;
     font-size: 9px;
     font-weight: 800;
     letter-spacing: 0.1em;
@@ -323,7 +323,7 @@ function buildAnimatedHeroHTML() {
     gap: 5px;
     padding: 4px 9px;
     border-radius: 7px;
-    font-family: "Cascadia Mono", "SF Mono", Consolas, monospace;
+    font-family: "Cascadia Mono", "SF Mono", Consolas, "Ubuntu Sans Mono", monospace;
     font-size: 9.5px;
     font-weight: 700;
     border: 1px solid;
@@ -339,7 +339,7 @@ function buildAnimatedHeroHTML() {
   .p-pk i { background: #ec4899; }
 
   .specs {
-    font-family: "Cascadia Mono", "SF Mono", Consolas, monospace;
+    font-family: "Cascadia Mono", "SF Mono", Consolas, "Ubuntu Sans Mono", monospace;
     font-size: 9px;
     font-weight: 600;
     color: #7c8ea8;
@@ -363,7 +363,7 @@ function buildAnimatedHeroHTML() {
   .hud-head {
     display: flex;
     justify-content: space-between;
-    font-family: "Cascadia Mono", "SF Mono", Consolas, monospace;
+    font-family: "Cascadia Mono", "SF Mono", Consolas, "Ubuntu Sans Mono", monospace;
     font-size: 8.5px;
     font-weight: 700;
     letter-spacing: 0.1em;
@@ -374,7 +374,7 @@ function buildAnimatedHeroHTML() {
   .bar-meta {
     display: flex;
     justify-content: space-between;
-    font-family: "Cascadia Mono", "SF Mono", Consolas, monospace;
+    font-family: "Cascadia Mono", "SF Mono", Consolas, "Ubuntu Sans Mono", monospace;
     font-size: 9.5px;
     color: #cbd5e1;
   }
@@ -396,7 +396,7 @@ function buildAnimatedHeroHTML() {
     border-radius: 7px;
     background: linear-gradient(90deg, rgba(245, 158, 11, 0.18), rgba(236, 72, 153, 0.12));
     border: 1px solid rgba(245, 158, 11, 0.42);
-    font-family: "Cascadia Mono", "SF Mono", Consolas, monospace;
+    font-family: "Cascadia Mono", "SF Mono", Consolas, "Ubuntu Sans Mono", monospace;
     font-size: 8.5px;
     font-weight: 700;
     color: #fde68a;
@@ -592,6 +592,22 @@ function encodeGif(framePattern, fps, outPath) {
   );
 }
 
+/** Expands the focused provider's weekly limit and shows its last 7 days. */
+async function openWeeklyHistory(cdp) {
+  const scrollTo = (selector) =>
+    cdp.evalJS(
+      `document.querySelector(${JSON.stringify(selector)}).scrollIntoView({ block: "center" })`,
+    );
+  await scrollTo(".bucket-card:last-child");
+  await sleep(120);
+  await cdp.clickSelector(".bucket-card:last-child .bento-head");
+  await sleep(260);
+  await scrollTo(".bucket-history");
+  await sleep(120);
+  await cdp.clickSelector(".history-chip:last-child");
+  await sleep(260);
+}
+
 async function run() {
   execFileSync(
     process.platform === "win32" ? "cmd.exe" : "npm",
@@ -695,6 +711,21 @@ async function run() {
     await sleep(240);
     await cdp.screenshot(path.join(OUT_DIR, "screen-command-palette.png"));
 
+    // 4b. Quick logging: a typed command shows the resulting balance before saving
+    await navigate(`${BASE_URL}/?demo=1&tab=manual&theme=obsidian`);
+    await cdp.clickSelector(".top-actions .chrome-btn:first-child");
+    await sleep(240);
+    await cdp.typeText("flow -100");
+    await sleep(200);
+    await cdp.screenshot(path.join(OUT_DIR, "screen-quick-log.png"));
+
+    // 4c. Expanded weekly limit with its 7-day history
+    await navigate(`${BASE_URL}/?demo=1&tab=live&theme=midnight`);
+    await cdp.clickSelector(".pulse-strip .pulse-card:nth-child(3)");
+    await sleep(260);
+    await openWeeklyHistory(cdp);
+    await cdp.screenshot(path.join(OUT_DIR, "screen-usage-history.png"));
+
     // 5. Settings Studio — CLIs & Data (Live CLI Detection + DeepSeek/OpenRouter Live API Sync)
     await navigate(`${BASE_URL}/?demo=1&tab=settings&theme=obsidian`);
     await cdp.clickSelector(".settings-subnav button.settings-subtab:nth-of-type(3)");
@@ -796,6 +827,23 @@ async function run() {
       await snap(3);
     }
 
+    // Scene 2b: Expand the weekly limit and scrub its 7-day history
+    await openWeeklyHistory(cdp);
+    await snap(6);
+    const chart = await cdp.evalJS(`(() => {
+      const r = document.querySelector(".bucket-history svg").getBoundingClientRect();
+      return { left: r.left, width: r.width, cy: r.top + r.height / 2 };
+    })()`);
+    for (const ratio of [0.2, 0.45, 0.62, 0.85]) {
+      await cdp.send("Input.dispatchMouseEvent", {
+        type: "mouseMoved",
+        x: chart.left + chart.width * ratio,
+        y: chart.cy,
+      });
+      await sleep(70);
+      await snap(3);
+    }
+
     // Scene 3: Slide into AI Credit Vault -> Google Flow / Higgsfield AI -> LIVE Plasma Slidebar drag!
     await cdp.clickSelector(".nav-tabs button.nav-tab:nth-of-type(2)");
     await sleep(280);
@@ -862,6 +910,19 @@ async function run() {
       await sleep(100);
       await snap(4);
     }
+
+    // Scene 3b: Log spend by typing it
+    await cdp.clickSelector(".top-actions .chrome-btn:first-child");
+    await sleep(220);
+    for (const ch of "flow -100") {
+      await cdp.typeText(ch);
+      await snap(1);
+    }
+    await sleep(120);
+    await snap(7);
+    await cdp.clickSelector(".palette-item.is-active");
+    await sleep(260);
+    await snap(9);
 
     // Scene 4: Open Command Palette (Ctrl+K) -> type "cyber" -> switch to Cyber neon theme!
     await cdp.clickSelector(".top-actions .chrome-btn:first-child");

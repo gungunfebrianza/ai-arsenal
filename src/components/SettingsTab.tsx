@@ -37,7 +37,7 @@ import type {
   WindowHeightPreset,
 } from "../types";
 import { previewBackupJson, setBlurHideSuppressed } from "../api";
-import { isMacOS } from "../utils/platform";
+import { isMacOS, isWindows } from "../utils/platform";
 import { ArsenalSlidebar } from "./ArsenalSlidebar";
 import { CountdownText, useMinuteClockMs } from "./ClockText";
 import { BackupPreviewCard } from "./BackupPreviewCard";
@@ -619,7 +619,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
             <div className="setting-row">
               <div>
                 <strong>
-                  {isMac ? "Start at Login" : "Start with Windows"}
+                  {isWindows() ? "Start with Windows" : "Start at Login"}
                 </strong>
                 <span>
                   {isMac

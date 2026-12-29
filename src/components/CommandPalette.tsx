@@ -331,7 +331,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = React.memo(
           label: `Theme: ${t.label}`,
           group: "Theme",
           hint: settings.theme === t.id ? "Active" : undefined,
-          keywords: `appearance skin color dark light glass cyber ${t.id}`,
+          keywords: `appearance skin color ${t.id}`,
           previewTheme: t.id,
           icon: <Palette size={13} />,
           run: () => onSetTheme(t.id),

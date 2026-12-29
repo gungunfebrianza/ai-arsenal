@@ -475,6 +475,32 @@ fn hide_flyout(app: &AppHandle) {
     }
 }
 
+/// Toggles the flyout, except when this same click or key press already hid it.
+/// Clicking the tray icon takes focus from the flyout, and so does X11 when it
+/// grabs the keyboard for a global shortcut. Without this check the flyout would
+/// hide on blur and then open again straight away.
+fn toggle_flyout_unless_just_hidden(app: &AppHandle, tray_rect: Option<Rect>) {
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let just_hidden = {
+            let state = handle.state::<AppState>();
+            let mut guard = state.inner.lock().await;
+            let hit = guard
+                .last_blur_hide_at
+                .map(|t| t.elapsed() < Duration::from_millis(260))
+                .unwrap_or(false);
+            if hit {
+                guard.last_blur_hide_at = None;
+            }
+            hit
+        };
+        if !just_hidden {
+            let main_handle = handle.clone();
+            let _ = handle.run_on_main_thread(move || toggle_flyout(&main_handle, tray_rect));
+        }
+    });
+}
+
 fn toggle_flyout(app: &AppHandle, tray_rect: Option<Rect>) {
     if let Some(window) = app.get_webview_window("main") {
         let is_visible = window.is_visible().unwrap_or(false);
@@ -500,7 +526,7 @@ fn register_global_shortcut(app: &AppHandle, shortcut_str: Option<&str>) -> Resu
 
     gs.on_shortcut(trimmed, |app_handle, _shortcut, event| {
         if event.state == ShortcutState::Pressed {
-            toggle_flyout(app_handle, None);
+            toggle_flyout_unless_just_hidden(app_handle, None);
         }
     })
     .map_err(|e| format!("Failed to register global shortcut `{}`: {}", trimmed, e))
@@ -2407,8 +2433,27 @@ async fn quit_app(app: AppHandle) {
     app.exit(0);
 }
 
+/// WebKitGTK draws nothing at all, leaving an invisible window, when NVIDIA's
+/// driver refuses its shared GPU buffers. Its other renderer works there.
+#[cfg(target_os = "linux")]
+fn needs_webkit_dmabuf_workaround(nvidia_driver_loaded: bool, user_choice_set: bool) -> bool {
+    nvidia_driver_loaded && !user_choice_set
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Must happen before any thread or web view starts
+    #[cfg(target_os = "linux")]
+    {
+        const DMABUF_VAR: &str = "WEBKIT_DISABLE_DMABUF_RENDERER";
+        if needs_webkit_dmabuf_workaround(
+            std::path::Path::new("/proc/driver/nvidia/version").exists(),
+            std::env::var_os(DMABUF_VAR).is_some(),
+        ) {
+            std::env::set_var(DMABUF_VAR, "1");
+        }
+    }
+
     // Cap Tokio worker pool to 2 threads (instead of 1 per logical core) to reduce
     // background thread stacks & context switching for a lightweight tray utility.
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -2801,28 +2846,7 @@ pub fn run() {
                         ..
                     } = event
                     {
-                        let handle = tray.app_handle().clone();
-                        tauri::async_runtime::spawn(async move {
-                            // Suppress bounce-reopen if clicking the tray icon just blurred & hid the flyout
-                            let recently_blur_hidden = {
-                                let state = handle.state::<AppState>();
-                                let mut guard = state.inner.lock().await;
-                                let hit = guard
-                                    .last_blur_hide_at
-                                    .map(|t| t.elapsed() < Duration::from_millis(260))
-                                    .unwrap_or(false);
-                                if hit {
-                                    guard.last_blur_hide_at = None;
-                                }
-                                hit
-                            };
-                            if !recently_blur_hidden {
-                                let main_handle = handle.clone();
-                                let _ = handle.run_on_main_thread(move || {
-                                    toggle_flyout(&main_handle, Some(rect));
-                                });
-                            }
-                        });
+                        toggle_flyout_unless_just_hidden(tray.app_handle(), Some(rect));
                     }
                 })
                 .build(app)?;
@@ -2968,6 +2992,14 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn webkit_workaround_is_nvidia_only_and_respects_the_user() {
+        assert!(needs_webkit_dmabuf_workaround(true, false));
+        assert!(!needs_webkit_dmabuf_workaround(true, true));
+        assert!(!needs_webkit_dmabuf_workaround(false, false));
+    }
 
     #[test]
     fn backup_preview_lists_every_kind_of_change() {

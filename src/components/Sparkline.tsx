@@ -113,7 +113,8 @@ export const Sparkline: React.FC<SparklineProps> = React.memo(
 
     const handleMouseMove = (e: React.MouseEvent<SVGSVGElement>) => {
       const rect = e.currentTarget.getBoundingClientRect();
-      const relX = e.clientX - rect.left;
+      // The chart may be stretched to its container, so convert to its own units
+      const relX = ((e.clientX - rect.left) * width) / Math.max(1, rect.width);
       if (hasProjection && relX > padX + historyW + 4) {
         setScrubIdx(-1); // Inspect projected point
         return;
