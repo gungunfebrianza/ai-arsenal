@@ -109,6 +109,8 @@ pub struct SharedInner {
     pub has_openrouter_api_key_cache: bool,
     /// Tracks alert state per bucket_id (or manual service id): 0 = ok, 1 = warn, 2 = critical
     pub alert_levels_sent: HashMap<String, u8>,
+    /// The non-zero alert levels last written to disk
+    alert_levels_saved: HashMap<String, u8>,
     /// Persisted reset-reminder milestones per bucket_id (72h, 48h, 24h, 12h..1h)
     pub reset_reminders_sent: HashMap<String, ResetReminderState>,
     /// Last epoch-secs a stale check-in nudge was sent per manual service id
@@ -135,6 +137,8 @@ pub struct AppState {
     provider_locks: HashMap<&'static str, Mutex<()>>,
     /// Serializes history, alert and snapshot commits so they reach disk in order
     commit_lock: Mutex<()>,
+    /// Keeps alert-level saves in order
+    alert_save_lock: Mutex<()>,
     /// Suppresses focus-loss auto-hide while a native OS file picker dialog is open
     pub dialog_open: AtomicBool,
     /// Tracks whether the flyout WebView is currently visible so background polls skip
@@ -191,6 +195,7 @@ impl AppState {
         let cli_diagnostics = collect_cli_diagnostics(&settings);
         let reset_reminders_sent = storage.load_reset_reminder_state();
         let stale_checkins_sent = storage.load_stale_checkins();
+        let alert_levels_sent = storage.load_alert_levels();
         let cached_snap = storage.load_last_snapshot();
         let (initial_providers, initial_poll_at) = match cached_snap {
             Some(c) => (order_and_filter_providers(c.providers, &settings), c.last_poll_at),
@@ -217,7 +222,8 @@ impl AppState {
                 claude_bridge_installed_cache,
                 has_deepseek_api_key_cache,
                 has_openrouter_api_key_cache,
-                alert_levels_sent: HashMap::new(),
+                alert_levels_sent: alert_levels_sent.clone(),
+                alert_levels_saved: alert_levels_sent,
                 reset_reminders_sent,
                 stale_checkins_sent,
                 autostart_menu_item: None,
@@ -234,10 +240,32 @@ impl AppState {
                 .map(|p| (p.id(), Mutex::new(())))
                 .collect(),
             commit_lock: Mutex::new(()),
+            alert_save_lock: Mutex::new(()),
             dialog_open: AtomicBool::new(false),
             window_visible: AtomicBool::new(false),
             pending_ui_sync: AtomicBool::new(false),
             suspend_gen: AtomicU64::new(0),
+        }
+    }
+
+    /// Saves sent low-quota alerts if they changed since the last save.
+    pub async fn persist_alert_levels(&self) {
+        let _save_guard = self.alert_save_lock.lock().await;
+        let (storage, levels) = {
+            let guard = self.inner.lock().await;
+            let levels: HashMap<String, u8> = guard
+                .alert_levels_sent
+                .iter()
+                .filter(|(_, level)| **level > 0)
+                .map(|(id, level)| (id.clone(), *level))
+                .collect();
+            if levels == guard.alert_levels_saved {
+                return;
+            }
+            (guard.storage.clone(), levels)
+        };
+        if storage.save_alert_levels_async(levels.clone()).await.is_ok() {
+            self.inner.lock().await.alert_levels_saved = levels;
         }
     }
 
@@ -612,6 +640,18 @@ fn format_manual_remaining_label(svc: &ManualService, remaining_val: f64) -> Str
     }
 }
 
+fn is_provider_muted(settings: &AppSettings, provider_id: &str) -> bool {
+    settings.muted_providers.iter().any(|id| id == provider_id)
+}
+
+/// Whether reminders are muted for this one reset. The next cycle reminds again.
+fn is_cycle_muted(settings: &AppSettings, bucket_id: &str, reset: DateTime<Utc>) -> bool {
+    settings
+        .muted_reset_cycles
+        .get(bucket_id)
+        .is_some_and(|epoch| (epoch - reset.timestamp()).abs() <= RESET_CYCLE_TOLERANCE_SECS)
+}
+
 /// Collects all live coding-agent buckets AND manual AI credit/balance services
 /// that still have unused quota/credits within 24 hours of reset/expiry.
 pub fn collect_all_expiring_quotas(
@@ -657,6 +697,8 @@ pub fn collect_all_expiring_quotas(
                     reset_time: reset_str.to_string(),
                     secs_until_reset: secs_left,
                     milestone_hour,
+                    muted: is_provider_muted(settings, &provider.id)
+                        || is_cycle_muted(settings, &bucket.id, reset_dt.with_timezone(&Utc)),
                 });
             }
         }
@@ -711,6 +753,11 @@ pub fn collect_all_expiring_quotas(
             reset_time: reset_str.to_string(),
             secs_until_reset: secs_left,
             milestone_hour,
+            muted: is_cycle_muted(
+                settings,
+                &format!("manual:{}", svc.id),
+                reset_dt.with_timezone(&Utc),
+            ),
         });
     }
 
@@ -746,7 +793,7 @@ pub fn evaluate_reset_reminders_for_items(
     }
 
     let mut due = Vec::new();
-    for item in expiring {
+    for item in expiring.into_iter().filter(|item| !item.muted) {
         let Ok(reset_dt) = DateTime::parse_from_rfc3339(&item.reset_time) else {
             continue;
         };
@@ -1244,8 +1291,9 @@ pub fn update_tray_appearance(
     let now_utc = Utc::now();
     let visible_providers = order_and_filter_providers(providers.to_vec(), settings);
     let reset_watch_active = settings.notifications_enabled && settings.reset_reminders_enabled;
-    let expiring =
+    let mut expiring =
         collect_all_expiring_quotas(&visible_providers, manual_services, settings, now_utc);
+    expiring.retain(|item| !item.muted);
     let has_reset_alert = reset_watch_active && !expiring.is_empty();
     let (fraction, is_error, tooltip) = find_tray_metric(
         &visible_providers,
@@ -1500,6 +1548,9 @@ fn merge_provider_snapshot(
     if fresh.metrics.is_empty() {
         fresh.metrics = prev.metrics.clone();
     }
+    if fresh.token_usage.is_none() {
+        fresh.token_usage = prev.token_usage;
+    }
     if fresh.daily_activity.is_empty() {
         fresh.daily_activity = prev.daily_activity.clone();
     }
@@ -1557,6 +1608,39 @@ async fn refresh_provider(app: &AppHandle, provider: &dyn UsageProvider, setting
     commit_provider_snapshot(&mut guard, fresh);
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LevelAlert {
+    Low,
+    Critical,
+    Back,
+}
+
+/// Remaining % from which a limit that had run low counts as available again. Kept high so
+/// a rolling window that slowly recovers doesn't send an alert at every step.
+const QUOTA_BACK_PCT: f64 = 80.0;
+
+/// Next alert level (0 ok, 1 low, 2 critical) and the alert to send, if any.
+/// `remaining_pct` is `None` once the limit's reset has passed.
+fn next_alert_level(
+    previous: u8,
+    remaining_pct: Option<f64>,
+    warn_pct: f64,
+    critical_pct: f64,
+) -> (u8, Option<LevelAlert>) {
+    let Some(pct) = remaining_pct else {
+        return (0, (previous > 0).then_some(LevelAlert::Back));
+    };
+    if pct <= critical_pct && previous < 2 {
+        (2, Some(LevelAlert::Critical))
+    } else if pct <= warn_pct && pct > critical_pct && previous < 1 {
+        (1, Some(LevelAlert::Low))
+    } else if pct > warn_pct + 5.0 && previous > 0 {
+        (0, (pct >= QUOTA_BACK_PCT).then_some(LevelAlert::Back))
+    } else {
+        (previous, None)
+    }
+}
+
 /// Records history, sends alerts and saves state for the providers in `fresh_ids`, whose
 /// snapshots are already in `inner`. `full_poll` also evaluates Vault reminders.
 async fn finish_refresh(app: &AppHandle, fresh_ids: &[String], full_poll: bool) -> DashboardPayload {
@@ -1607,7 +1691,7 @@ async fn finish_refresh(app: &AppHandle, fresh_ids: &[String], full_poll: bool) 
             let crit_pct = guard.settings.critical_threshold_pct as f64;
 
             for provider in &fresh_snapshots {
-                if provider.status != "ok" {
+                if provider.status != "ok" || is_provider_muted(&guard.settings, &provider.id) {
                     continue;
                 }
                 for group in &provider.groups {
@@ -1615,41 +1699,47 @@ async fn finish_refresh(app: &AppHandle, fresh_ids: &[String], full_poll: bool) 
                         if bucket.window == "prepaid" || bucket.unknown {
                             continue;
                         }
-                        if bucket.expired {
-                            guard.alert_levels_sent.insert(bucket.id.clone(), 0);
-                            continue;
-                        }
                         let rem_pct = bucket.remaining_fraction * 100.0;
-                        let prev_level = *guard.alert_levels_sent.get(&bucket.id).unwrap_or(&0);
+                        let previous = *guard.alert_levels_sent.get(&bucket.id).unwrap_or(&0);
+                        let (level, alert) = next_alert_level(
+                            previous,
+                            (!bucket.expired).then_some(rem_pct),
+                            warn_pct,
+                            crit_pct,
+                        );
+                        guard.alert_levels_sent.insert(bucket.id.clone(), level);
 
-                        if rem_pct <= crit_pct && prev_level < 2 {
-                            guard.alert_levels_sent.insert(bucket.id.clone(), 2);
-                            alerts_to_send.push((
-                                format!(
-                                    "Critical: {} — {} ({})",
-                                    provider.name, group.name, bucket.window
-                                ),
+                        let place =
+                            format!("{} — {} ({})", provider.name, group.name, bucket.window);
+                        match alert {
+                            Some(LevelAlert::Critical) => alerts_to_send.push((
+                                format!("Critical: {}", place),
                                 format!(
                                     "Only {:.0}% remaining on {} ({}).",
                                     rem_pct, group.name, bucket.name
                                 ),
                                 SoundCue::LowQuotaCritical,
-                            ));
-                        } else if rem_pct <= warn_pct && rem_pct > crit_pct && prev_level < 1 {
-                            guard.alert_levels_sent.insert(bucket.id.clone(), 1);
-                            alerts_to_send.push((
-                                format!(
-                                    "Low Quota: {} — {} ({})",
-                                    provider.name, group.name, bucket.window
-                                ),
+                            )),
+                            Some(LevelAlert::Low) => alerts_to_send.push((
+                                format!("Low Quota: {}", place),
                                 format!(
                                     "{:.0}% remaining on {} ({}).",
                                     rem_pct, group.name, bucket.name
                                 ),
                                 SoundCue::LowQuotaWarn,
-                            ));
-                        } else if rem_pct > warn_pct + 5.0 && prev_level > 0 {
-                            guard.alert_levels_sent.insert(bucket.id.clone(), 0);
+                            )),
+                            Some(LevelAlert::Back) if guard.settings.quota_back_alerts_enabled => {
+                                alerts_to_send.push((
+                                    format!("Quota Is Back: {}", place),
+                                    if bucket.expired {
+                                        "The limit has reset. You can use it again.".to_string()
+                                    } else {
+                                        format!("{:.0}% available again.", rem_pct)
+                                    },
+                                    SoundCue::ResetReminder,
+                                ))
+                            }
+                            Some(LevelAlert::Back) | None => {}
                         }
                     }
                 }
@@ -1766,6 +1856,7 @@ async fn finish_refresh(app: &AppHandle, fresh_ids: &[String], full_poll: bool) 
         .save_last_snapshot_async(cached_snap_to_save)
         .await;
     drop(commit_guard);
+    state.persist_alert_levels().await;
 
     update_tray_appearance(
         app,
@@ -1894,6 +1985,7 @@ pub async fn sync_manual_service_by_id(
         return Err(err);
     }
 
+    state.persist_alert_levels().await;
     let payload = state.build_payload(app).await;
     if state.window_visible.load(Ordering::Acquire) {
         state.pending_ui_sync.store(false, Ordering::Release);
@@ -2381,6 +2473,64 @@ mod tests {
     use super::*;
 
     #[test]
+    fn low_alerts_fire_once_and_quota_back_only_after_running_low() {
+        use LevelAlert::*;
+        let step = |previous, pct| next_alert_level(previous, pct, 20.0, 10.0);
+        assert_eq!(step(0, Some(60.0)), (0, None));
+        assert_eq!(step(0, Some(18.0)), (1, Some(Low)));
+        assert_eq!(step(1, Some(17.0)), (1, None));
+        assert_eq!(step(1, Some(5.0)), (2, Some(Critical)));
+        assert_eq!(step(2, Some(5.0)), (2, None));
+        assert_eq!(step(2, Some(100.0)), (0, Some(Back)));
+        assert_eq!(step(2, None), (0, Some(Back)), "reset passed");
+        assert_eq!(step(0, Some(100.0)), (0, None), "no second alert");
+        assert_eq!(step(0, None), (0, None), "it never ran low");
+        assert_eq!(step(1, Some(40.0)), (0, None), "partial recovery isn't a reset");
+    }
+
+    #[test]
+    fn muting_covers_one_provider_or_one_reset_cycle() {
+        let now = Utc::now();
+        let reset = now + ChronoDuration::hours(5);
+        let provider = |at: DateTime<Utc>| {
+            make_provider("codex", "Codex", "codex-weekly", "weekly", 0.7, Some(at.to_rfc3339()))
+        };
+        let due = |settings: &AppSettings, at: DateTime<Utc>, now: DateTime<Utc>| {
+            evaluate_reset_reminders(&[provider(at)], settings, now, &mut HashMap::new()).0.len()
+        };
+        let mut settings = AppSettings::default();
+        assert_eq!(due(&settings, reset, now), 1);
+
+        settings.muted_reset_cycles =
+            std::collections::BTreeMap::from([("codex-weekly".to_string(), reset.timestamp())]);
+        assert_eq!(due(&settings, reset, now), 0);
+        let shown = collect_expiring_quotas(&[provider(reset)], &settings, now);
+        assert!(shown[0].muted, "still listed in the app");
+        let week = ChronoDuration::days(7);
+        assert_eq!(due(&settings, reset + week, now + week), 1, "the next cycle reminds again");
+
+        settings.muted_reset_cycles.clear();
+        settings.muted_providers = vec!["codex".to_string()];
+        assert_eq!(due(&settings, reset, now), 0);
+    }
+
+    #[tokio::test]
+    async fn sent_alert_levels_survive_a_restart() {
+        let dir = std::env::temp_dir().join(format!("ai-arsenal-test-{}", uuid::Uuid::new_v4()));
+        let storage = AppStorage::new(dir.clone());
+        let state = AppState::new(storage.clone());
+        state.inner.lock().await.alert_levels_sent =
+            HashMap::from([("codex-5h".to_string(), 2), ("claude-5h".to_string(), 0)]);
+        state.persist_alert_levels().await;
+
+        let restarted = AppState::new(storage);
+        let levels = restarted.inner.lock().await.alert_levels_sent.clone();
+        assert_eq!(levels, HashMap::from([("codex-5h".to_string(), 2)]));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+
+    #[test]
     fn prepaid_balances_show_money_instead_of_a_percentage() {
         let mut deepseek = make_provider("deepseek-api", "DeepSeek", "ds", "prepaid", 0.1, None);
         deepseek.badge = Some("$4.20".to_string());
@@ -2638,6 +2788,7 @@ mod tests {
             metrics: Vec::new(),
             daily_activity: Vec::new(),
             last_ok_at: None,
+            token_usage: None,
             updated_at: Utc::now().to_rfc3339(),
         }
     }

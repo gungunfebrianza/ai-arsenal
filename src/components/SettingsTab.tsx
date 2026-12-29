@@ -1037,6 +1037,28 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
               </div>
             )}
 
+            <div className="setting-row">
+              <div>
+                <strong>Quota Is Back Alerts</strong>
+                <span>Notify when a limit that ran low has reset</span>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-label="Quota is back alerts"
+                disabled={!settings.notificationsEnabled}
+                aria-checked={settings.quotaBackAlertsEnabled}
+                className={`toggle-switch ${settings.quotaBackAlertsEnabled ? "is-on" : ""}`}
+                onClick={() =>
+                  patch({
+                    quotaBackAlertsEnabled: !settings.quotaBackAlertsEnabled,
+                  })
+                }
+              >
+                <span className="toggle-knob" />
+              </button>
+            </div>
+
             {/* Quiet Hours */}
             <div className="setting-row">
               <div>

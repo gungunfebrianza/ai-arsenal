@@ -32,6 +32,7 @@ import type {
   WindowHeightPreset,
 } from "../types";
 import { formatUnitValue } from "../utils/format";
+import { parseQuickLog } from "../utils/quickLog";
 import type { HudDensity } from "./LiveProvidersTab";
 
 export interface PaletteCommand {
@@ -69,6 +70,8 @@ interface CommandPaletteProps {
   onSnoozeAlerts: (hours: number | null) => void;
   onSetWindowHeight: (preset: WindowHeightPreset) => void;
   onToggleSmartPolling: () => void;
+  /** Saves a value typed as e.g. `flow -100`. */
+  onQuickLog: (service: ManualService, nextValue: number) => void;
 }
 
 const THEME_LABELS: { id: ThemeMode; label: string }[] = [
@@ -105,6 +108,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = React.memo(
     onSnoozeAlerts,
     onSetWindowHeight,
     onToggleSmartPolling,
+    onQuickLog,
   }) => {
     const [query, setQuery] = useState("");
     const [activeIdx, setActiveIdx] = useState(0);
@@ -367,11 +371,27 @@ export const CommandPalette: React.FC<CommandPaletteProps> = React.memo(
     const filtered = useMemo(() => {
       const q = query.trim().toLowerCase();
       if (!q) return commands;
+      const log = parseQuickLog(query, manualServices);
+      if (log) {
+        const { service, nextValue, capped } = log;
+        const show = (value: number) =>
+          formatUnitValue(value, service.unit, service.currency);
+        const suffix = service.displayMode === "used" ? " used" : "";
+        const command: PaletteCommand = {
+          id: "quick-log",
+          label: `${service.name}: ${show(service.currentValue)} → ${show(nextValue)}${suffix}`,
+          group: "Vault",
+          hint: capped ? (nextValue === 0 ? "Min" : "Max") : "Enter",
+          icon: <Wallet size={13} style={{ color: service.accentColor }} />,
+          run: () => onQuickLog(service, nextValue),
+        };
+        return [command];
+      }
       return commands.filter((cmd) => {
         const hay = `${cmd.label} ${cmd.group} ${cmd.keywords ?? ""}`.toLowerCase();
         return q.split(/\s+/).every((part) => hay.includes(part));
       });
-    }, [commands, query]);
+    }, [commands, manualServices, onQuickLog, query]);
 
     useEffect(() => {
       setActiveIdx(0);
@@ -440,7 +460,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = React.memo(
               ref={inputRef}
               type="text"
               className="palette-input"
-              placeholder="Jump to Flow, DeepSeek, theme, or action..."
+              placeholder="Search, or log spend: flow -100"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
             />

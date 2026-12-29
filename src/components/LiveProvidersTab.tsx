@@ -4,6 +4,8 @@ import {
   AlertTriangle,
   ArrowRight,
   BarChart3,
+  Bell,
+  BellOff,
   BellRing,
   ChevronDown,
   Clock,
@@ -28,13 +30,17 @@ import {
   OpenAIBrandIcon,
   OpenRouterBrandIcon,
 } from "./BrandIcons";
+import { getBucketHistory } from "../api";
 import type {
   BurnRateStats,
   DailyActivityPoint,
   ExpiringQuotaInfo,
+  HistoryPoint,
   ManualService,
   ProviderSnapshot,
   QuotaBucket,
+  TokenTotals,
+  TokenUsage,
 } from "../types";
 import {
   computeSafePacePctPerHr,
@@ -45,6 +51,7 @@ import {
   formatRelativeTime,
   getHealthColorHex,
   hasReading,
+  isCycleMuted,
 } from "../utils/format";
 import { CountdownText, useMinuteClockMs } from "./ClockText";
 import { ResetHorizon } from "./ResetHorizon";
@@ -71,6 +78,10 @@ interface LiveProvidersTabProps {
   onFilterChange: (id: string) => void;
   onRefreshProvider: (providerId: string) => void;
   onHideProvider: (providerId: string) => void;
+  mutedProviders: string[];
+  mutedResetCycles: Record<string, number>;
+  onToggleMuteProvider: (id: string) => void;
+  onToggleMuteCycle: (bucketId: string, resetIso: string) => void;
   onToggleClaudeBridge: (enabled: boolean) => Promise<void>;
   onJumpToManual: () => void;
   onJumpToCliSettings: () => void;
@@ -258,6 +269,118 @@ const DailyActivityBars: React.FC<{
   );
 });
 
+/** Providers that can send alerts; prepaid balances never do. */
+const LIVE_PROVIDER_IDS = new Set(["antigravity", "codex", "claude"]);
+
+const HISTORY_RANGES = [
+  { hours: 24, label: "24h" },
+  { hours: 72, label: "3d" },
+  { hours: 168, label: "7d" },
+];
+
+const BucketHistory: React.FC<{
+  bucketId: string;
+  color: string;
+  /** Reloads the chart when new samples arrive. */
+  refreshKey: number;
+}> = ({ bucketId, color, refreshKey }) => {
+  const [hours, setHours] = useState(24);
+  const [points, setPoints] = useState<HistoryPoint[] | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    getBucketHistory(bucketId, hours)
+      .then((next) => !cancelled && setPoints(next))
+      .catch(() => !cancelled && setPoints([]));
+    return () => {
+      cancelled = true;
+    };
+  }, [bucketId, hours, refreshKey]);
+
+  return (
+    <div className="bucket-history">
+      <div className="bucket-history-head">
+        <span>
+          {points && points.length >= 2
+            ? `Since ${new Date(points[0].ts).toLocaleString([], {
+                weekday: "short",
+                hour: "2-digit",
+                minute: "2-digit",
+              })}`
+            : "History"}
+        </span>
+        <div role="group" aria-label="History period">
+          {HISTORY_RANGES.map((range) => (
+            <button
+              key={range.hours}
+              type="button"
+              className={`history-chip ${hours === range.hours ? "is-active" : ""}`}
+              aria-pressed={hours === range.hours}
+              onClick={() => setHours(range.hours)}
+            >
+              {range.label}
+            </button>
+          ))}
+        </div>
+      </div>
+      <div className="analytics-spark-large">
+        {points && points.length < 2 ? (
+          <span className="bucket-history-empty">
+            Not enough readings in this period yet
+          </span>
+        ) : (
+          <Sparkline
+            points={points?.map((p) => p.remainingFraction) ?? []}
+            times={points?.map((p) => p.ts)}
+            color={color}
+            width={360}
+            height={56}
+          />
+        )}
+      </div>
+    </div>
+  );
+};
+
+const TokenBreakdown: React.FC<{ usage: TokenUsage }> = ({ usage }) => {
+  const rows: Array<[string, TokenTotals]> = [
+    ["5h", usage.fiveHour],
+    ["7d", usage.sevenDay],
+  ];
+  if (rows.every(([, t]) => t.input + t.output + t.cacheWrite + t.cacheRead === 0)) {
+    return null;
+  }
+  return (
+    <table className="token-breakdown">
+      <thead>
+        <tr>
+          <th scope="col">Tokens</th>
+          <th scope="col">Input</th>
+          <th scope="col">Output</th>
+          <th scope="col">Cache write</th>
+          <th
+            scope="col"
+            title="Context re-read on every turn. Not included in the totals."
+          >
+            Cache read
+          </th>
+        </tr>
+      </thead>
+      <tbody>
+        {rows.map(([label, t]) => (
+          <tr key={label}>
+            <th scope="row">{label}</th>
+            <td>{formatCompactTokens(t.input)}</td>
+            <td>{formatCompactTokens(t.output)}</td>
+            <td>{formatCompactTokens(t.cacheWrite)}</td>
+            <td className="is-muted">{formatCompactTokens(t.cacheRead)}</td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  );
+};
+
 const BucketCard: React.FC<{
   bucket: QuotaBucket;
   stats?: BurnRateStats;
@@ -266,6 +389,9 @@ const BucketCard: React.FC<{
   criticalThresholdPct: number;
   bento?: boolean;
   fullWidthBento?: boolean;
+  /** Reset reminders are off for this cycle. */
+  cycleMuted: boolean;
+  onToggleMuteCycle: (bucketId: string, resetIso: string) => void;
 }> = React.memo(
   ({
     bucket,
@@ -275,6 +401,8 @@ const BucketCard: React.FC<{
     criticalThresholdPct,
     bento = false,
     fullWidthBento = false,
+    cycleMuted,
+    onToggleMuteCycle,
   }) => {
     const nowMs = useMinuteClockMs();
     const [expanded, setExpanded] = useState(false);
@@ -377,17 +505,11 @@ const BucketCard: React.FC<{
             <strong>{stats?.sampleCount ?? 1}</strong>
           </div>
         </div>
-        <div className="analytics-spark-large">
-          <Sparkline
-            points={sparkPoints}
-            times={sparkTimes}
-            color={sparkColor}
-            width={360}
-            height={38}
-            burnRatePctPerHr={burnRate}
-            hoursUntilReset={hoursUntilReset}
-          />
-        </div>
+        <BucketHistory
+          bucketId={bucket.id}
+          color={sparkColor}
+          refreshKey={stats?.sampleCount ?? 0}
+        />
         <div className="analytics-reset-foot">
           <span>
             {bucket.resetTime
@@ -401,6 +523,21 @@ const BucketCard: React.FC<{
               </span>
             )}
         </div>
+        {bucket.resetTime && !bucket.expired && bucket.window !== "5h" && (
+          <button
+            type="button"
+            className="mute-cycle-btn"
+            aria-pressed={cycleMuted}
+            onClick={() => onToggleMuteCycle(bucket.id, bucket.resetTime!)}
+          >
+            {cycleMuted ? <BellRing size={11} /> : <BellOff size={11} />}
+            <span>
+              {cycleMuted
+                ? "Turn reset reminders back on"
+                : "Mute reset reminders for this cycle"}
+            </span>
+          </button>
+        )}
       </div>
     );
 
@@ -730,6 +867,10 @@ export const LiveProvidersTab: React.FC<LiveProvidersTabProps> = ({
   onFilterChange,
   onRefreshProvider,
   onHideProvider,
+  mutedProviders,
+  mutedResetCycles,
+  onToggleMuteProvider,
+  onToggleMuteCycle,
   onToggleClaudeBridge,
   onJumpToManual,
   onJumpToCliSettings,
@@ -752,7 +893,9 @@ export const LiveProvidersTab: React.FC<LiveProvidersTabProps> = ({
   const expiringMap = useMemo(
     () =>
       new Map(
-        (resetWatchActive ? expiringQuotas : []).map((e) => [e.bucketId, e]),
+        (resetWatchActive ? expiringQuotas : [])
+          .filter((e) => !e.muted)
+          .map((e) => [e.bucketId, e]),
       ),
     [expiringQuotas, resetWatchActive],
   );
@@ -785,7 +928,11 @@ export const LiveProvidersTab: React.FC<LiveProvidersTabProps> = ({
     };
   }, [manualServices]);
 
-  const activeExpiring = resetWatchActive ? expiringQuotas : EMPTY_EXPIRING;
+  const activeExpiring = useMemo(
+    () =>
+      resetWatchActive ? expiringQuotas.filter((e) => !e.muted) : EMPTY_EXPIRING,
+    [expiringQuotas, resetWatchActive],
+  );
   const isBento = density === "bento";
 
   const toggleFocus = useCallback(
@@ -994,6 +1141,7 @@ export const LiveProvidersTab: React.FC<LiveProvidersTabProps> = ({
         // A failing provider keeps showing its last good reading, clearly marked as old
         const isStale = !isOk && Boolean(provider.lastOkAt);
         const hasData = isOk || isStale;
+        const isMuted = mutedProviders.includes(provider.id);
         const isCardRefreshing =
           refreshing || refreshingProviderId === provider.id;
         return (
@@ -1026,6 +1174,21 @@ export const LiveProvidersTab: React.FC<LiveProvidersTabProps> = ({
                   )}
                 </div>
               </div>
+              {LIVE_PROVIDER_IDS.has(provider.id) && (
+                <button
+                  type="button"
+                  className={`mini-action-btn is-mute ${isMuted ? "is-muted" : ""}`}
+                  aria-pressed={isMuted}
+                  onClick={() => onToggleMuteProvider(provider.id)}
+                  title={
+                    isMuted
+                      ? `Turn ${provider.name} alerts back on`
+                      : `Mute all ${provider.name} alerts`
+                  }
+                >
+                  {isMuted ? <BellOff size={12} /> : <Bell size={12} />}
+                </button>
+              )}
               <button
                 type="button"
                 className="mini-action-btn"
@@ -1109,6 +1272,10 @@ export const LiveProvidersTab: React.FC<LiveProvidersTabProps> = ({
               </div>
             )}
 
+            {hasData && provider.tokenUsage && !isBento && (
+              <TokenBreakdown usage={provider.tokenUsage} />
+            )}
+
             {hasData && provider.dailyActivity.length > 0 && (
               <DailyActivityBars
                 points={provider.dailyActivity}
@@ -1149,6 +1316,12 @@ export const LiveProvidersTab: React.FC<LiveProvidersTabProps> = ({
                           criticalThresholdPct={criticalThresholdPct}
                           bento={isBento}
                           fullWidthBento={isBento && !useTwoCol}
+                          cycleMuted={isCycleMuted(
+                            mutedResetCycles,
+                            bucket.id,
+                            bucket.resetTime,
+                          )}
+                          onToggleMuteCycle={onToggleMuteCycle}
                         />
                       ))}
                     </div>

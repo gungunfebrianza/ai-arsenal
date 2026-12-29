@@ -3,6 +3,7 @@ import { createPortal } from "react-dom";
 import {
   AlertTriangle,
   Bell,
+  BellOff,
   BellRing,
   Bot,
   CalendarClock,
@@ -42,7 +43,7 @@ import type {
   ManualUnit,
   ResetCadence,
 } from "../types";
-import { formatUnitValue } from "../utils/format";
+import { formatUnitValue, isCycleMuted } from "../utils/format";
 import { ArsenalSlidebar } from "./ArsenalSlidebar";
 import {
   ClaudeBrandIcon,
@@ -69,6 +70,8 @@ interface ManualServicesTabProps {
   onUpsert: (input: ManualServiceInput) => Promise<void>;
   onUpdateValue: (id: string, value: number) => Promise<void>;
   onRenew: (id: string) => Promise<void>;
+  mutedResetCycles: Record<string, number>;
+  onToggleMuteCycle: (bucketId: string, resetIso: string) => void;
   onReorder: (orderedIds: string[]) => Promise<void>;
   onDelete: (service: ManualService, index: number) => Promise<void>;
   onSetApiKey: (serviceId: string, apiKey: string) => Promise<void>;
@@ -410,6 +413,9 @@ const DEFAULT_FORM: ManualServiceInput = {
 
 interface ManualServiceCardProps {
   svc: ManualService;
+  /** Reminders are off for the current reset. */
+  cycleMuted: boolean;
+  onToggleMuteCycle: (bucketId: string, resetIso: string) => void;
   index: number;
   canReorder: boolean;
   activeValue: number;
@@ -439,6 +445,8 @@ interface ManualServiceCardProps {
 const ManualServiceCard: React.FC<ManualServiceCardProps> = React.memo(
   ({
     svc,
+    cycleMuted,
+    onToggleMuteCycle,
     index,
     canReorder,
     activeValue,
@@ -540,15 +548,25 @@ const ManualServiceCard: React.FC<ManualServiceCardProps> = React.memo(
               <div className="manual-name-row">
                 <h3>{svc.name}</h3>
                 {effectiveResetAt && resetInfo ? (
-                  <span
-                    className={`manual-countdown-tag ${resetInfo.expiringSoon ? "is-urgent" : resetInfo.expired ? "is-expired" : ""}`}
+                  <button
+                    type="button"
+                    className={`manual-countdown-tag ${resetInfo.expiringSoon && !cycleMuted ? "is-urgent" : resetInfo.expired ? "is-expired" : ""}`}
+                    disabled={!svc.remindBeforeReset || resetInfo.expired}
+                    aria-pressed={cycleMuted}
+                    onClick={() =>
+                      onToggleMuteCycle(`manual:${svc.id}`, effectiveResetAt)
+                    }
                     title={
-                      svc.remindBeforeReset
-                        ? `${svc.reminderLeadHours || 24}h / 12h / hourly reset reminder armed`
+                      cycleMuted
+                        ? "Reminders muted until this reset — click to turn back on"
+                        : svc.remindBeforeReset
+                        ? `${svc.reminderLeadHours || 24}h / 12h / hourly reset reminder armed — click to mute for this reset`
                         : "Scheduled reset date (reminders muted)"
                     }
                   >
-                    {resetInfo.expiringSoon ? (
+                    {cycleMuted ? (
+                      <BellOff size={9} />
+                    ) : resetInfo.expiringSoon ? (
                       <BellRing size={9} />
                     ) : (
                       <Clock size={9} />
@@ -558,7 +576,7 @@ const ManualServiceCard: React.FC<ManualServiceCardProps> = React.memo(
                     ) : (
                       <CountdownText isoTime={effectiveResetAt} compact />
                     )}
-                  </span>
+                  </button>
                 ) : (
                   svc.resetLabel && (
                     <span className="manual-reset-tag">{svc.resetLabel}</span>
@@ -727,6 +745,8 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
   onUpsert,
   onUpdateValue,
   onRenew,
+  mutedResetCycles,
+  onToggleMuteCycle,
   onReorder,
   onDelete,
   onSetApiKey,
@@ -1398,6 +1418,12 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
           <ManualServiceCard
             key={svc.id}
             svc={svc}
+            cycleMuted={isCycleMuted(
+              mutedResetCycles,
+              `manual:${svc.id}`,
+              svc.resetAt ?? svc.nextResetAt,
+            )}
+            onToggleMuteCycle={onToggleMuteCycle}
             index={realIdx}
             canReorder={vaultFilter === "all" && services.length > 1}
             activeValue={activeValue}

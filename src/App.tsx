@@ -80,8 +80,10 @@ import {
 } from "./components/SettingsTab";
 import {
   buildFleetStatusReport,
+  formatUnitValue,
   getHealthColor,
   hasReading,
+  isCycleMuted,
 } from "./utils/format";
 import { isMacOS } from "./utils/platform";
 
@@ -114,6 +116,9 @@ const DEFAULT_SETTINGS: AppSettings = {
   menuBarDisplayMode: "lowest_pct",
   windowHeightPreset: "standard",
   smartPollingEnabled: true,
+  quotaBackAlertsEnabled: true,
+  mutedProviders: [],
+  mutedResetCycles: {},
   hiddenProviders: [],
   providerOrder: ["antigravity", "codex", "claude"],
   pinWindow: false,
@@ -785,6 +790,47 @@ export const App: React.FC = () => {
     [runPayloadAction],
   );
 
+  const handleQuickLog = useCallback(
+    async (service: ManualService, nextValue: number) => {
+      try {
+        applyPayload(await updateManualServiceValue(service.id, nextValue));
+        reportSuccess(
+          `${service.name} is now ${formatUnitValue(nextValue, service.unit, service.currency)}${
+            service.displayMode === "used" ? " used" : ""
+          }`,
+        );
+      } catch (err) {
+        reportError(err);
+      }
+    },
+    [applyPayload, reportError, reportSuccess],
+  );
+
+  const handleToggleMuteProvider = useCallback(
+    async (id: string) => {
+      const { settings } = data;
+      const muted = settings.mutedProviders.includes(id);
+      await handleUpdateSettings({
+        ...settings,
+        mutedProviders: muted
+          ? settings.mutedProviders.filter((p) => p !== id)
+          : [...settings.mutedProviders, id],
+      });
+    },
+    [data, handleUpdateSettings],
+  );
+
+  const handleToggleMuteCycle = useCallback(
+    async (bucketId: string, resetIso: string) => {
+      const { settings } = data;
+      const next = { ...settings.mutedResetCycles };
+      if (isCycleMuted(next, bucketId, resetIso)) delete next[bucketId];
+      else next[bucketId] = Math.floor(Date.parse(resetIso) / 1000);
+      await handleUpdateSettings({ ...settings, mutedResetCycles: next });
+    },
+    [data, handleUpdateSettings],
+  );
+
   const handleReorderManual = useCallback(
     async (orderedIds: string[]) => {
       // Optimistic reorder for zero-latency drag & drop
@@ -980,7 +1026,7 @@ export const App: React.FC = () => {
     const hasExpiring =
       data.settings.notificationsEnabled &&
       data.settings.resetRemindersEnabled &&
-      data.expiringQuotas.length > 0;
+      data.expiringQuotas.some((e) => !e.muted);
     if (activeFracs.length === 0) {
       return {
         ratio: isHealthy ? 1 : 0,
@@ -1017,7 +1063,7 @@ export const App: React.FC = () => {
       tone: "is-cyan",
     };
   }, [
-    data.expiringQuotas.length,
+    data.expiringQuotas,
     data.providers,
     data.settings.notificationsEnabled,
     data.settings.resetRemindersEnabled,
@@ -1264,6 +1310,10 @@ export const App: React.FC = () => {
             onFilterChange={setProviderFilterId}
             onRefreshProvider={handleRefreshProvider}
             onHideProvider={handleHideProvider}
+            mutedProviders={data.settings.mutedProviders}
+            mutedResetCycles={data.settings.mutedResetCycles}
+            onToggleMuteProvider={handleToggleMuteProvider}
+            onToggleMuteCycle={handleToggleMuteCycle}
             onToggleClaudeBridge={handleToggleClaudeBridge}
             onJumpToManual={() => {
               if (miniMode) {
@@ -1285,6 +1335,8 @@ export const App: React.FC = () => {
             onUpsert={handleUpsertManual}
             onUpdateValue={handleUpdateManualVal}
             onRenew={handleRenewManual}
+            mutedResetCycles={data.settings.mutedResetCycles}
+            onToggleMuteCycle={handleToggleMuteCycle}
             onReorder={handleReorderManual}
             onDelete={handleDeleteManual}
             onSetApiKey={handleSetManualApiKey}
@@ -1391,6 +1443,7 @@ export const App: React.FC = () => {
         onSnoozeAlerts={handleSnoozeAlerts}
         onSetWindowHeight={handleSetWindowHeight}
         onToggleSmartPolling={handleToggleSmartPolling}
+        onQuickLog={handleQuickLog}
       />
     </div>
   );

@@ -262,3 +262,14 @@ export function sparklineOffsets(count: number, times?: number[]): number[] {
   if (!(span > 0)) return even;
   return times.map((ts) => Math.max(0, Math.min(1, (ts - start) / span)));
 }
+
+/** Whether reminders are muted for this one reset (same half-hour tolerance as the backend). */
+export function isCycleMuted(
+  cycles: Record<string, number>,
+  bucketId: string,
+  resetIso?: string | null,
+): boolean {
+  const epoch = cycles[bucketId];
+  if (epoch === undefined || !resetIso) return false;
+  return Math.abs(Date.parse(resetIso) / 1000 - epoch) <= 1800;
+}

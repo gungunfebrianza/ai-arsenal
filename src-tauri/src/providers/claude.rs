@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::models::{
     AppSettings, CliDiagnostic, DailyActivityPoint, ProviderMetric, ProviderSnapshot, QuotaBucket,
-    QuotaGroup,
+    QuotaGroup, TokenTotals, TokenUsage,
 };
 use crate::providers::{format_display_path, user_home_dir, UsageProvider};
 
@@ -121,9 +121,9 @@ struct ClaudeRateWindow {
 
 #[derive(Debug, Default)]
 struct LocalActivityStats {
-    tokens_5h: u64,
+    tokens_5h: TokenTotals,
     turns_5h: u64,
-    tokens_7d: u64,
+    tokens_7d: TokenTotals,
     turns_7d: u64,
     last_model: Option<String>,
     last_ts: Option<DateTime<Utc>>,
@@ -136,8 +136,7 @@ struct LocalActivityStats {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ParsedTurn {
     ts: DateTime<Utc>,
-    tokens: u64,
-    output_tokens: u64,
+    tokens: TokenTotals,
     model: Option<String>,
 }
 
@@ -194,7 +193,7 @@ struct JsonlUsage {
     cache_creation_input_tokens: u64,
 }
 
-const JSONL_CACHE_VERSION: u32 = 1;
+const JSONL_CACHE_VERSION: u32 = 2;
 const JSONL_READER_BUF_BYTES: usize = 256 * 1024;
 
 static JSONL_CACHE: OnceLock<StdMutex<HashMap<PathBuf, CachedJsonlFile>>> = OnceLock::new();
@@ -548,12 +547,12 @@ fn ingest_jsonl_line(
         return true;
     };
 
-    let total = usage
-        .input_tokens
-        .saturating_add(usage.output_tokens)
-        .saturating_add(usage.cache_read_input_tokens)
-        .saturating_add(usage.cache_creation_input_tokens);
-    let out = usage.output_tokens;
+    let tokens = TokenTotals {
+        input: usage.input_tokens,
+        output: usage.output_tokens,
+        cache_write: usage.cache_creation_input_tokens,
+        cache_read: usage.cache_read_input_tokens,
+    };
     let model = msg.model.map(|m| m.into_owned());
 
     // Deduplicate streaming chunks by `message.id` (falling back to offset when absent)
@@ -566,8 +565,7 @@ fn ingest_jsonl_line(
 
     let incoming = ParsedTurn {
         ts,
-        tokens: total,
-        output_tokens: out,
+        tokens,
         model,
     };
 
@@ -575,9 +573,12 @@ fn ingest_jsonl_line(
         .entry(dedup_key)
         .and_modify(|existing| {
             // Prefer the chunk with more output tokens (final streaming frame), or higher total/latest ts
-            if incoming.output_tokens > existing.output_tokens
-                || (incoming.output_tokens == existing.output_tokens
-                    && (incoming.tokens > existing.tokens || incoming.ts > existing.ts))
+            let size = |t: &TokenTotals| {
+                (t.output, t.without_cache_reads().saturating_add(t.cache_read))
+            };
+            let (new, old) = (size(&incoming.tokens), size(&existing.tokens));
+            if new.0 > old.0
+                || (new.0 == old.0 && (new.1 > old.1 || incoming.ts > existing.ts))
             {
                 *existing = incoming.clone();
             }
@@ -806,16 +807,16 @@ fn scan_local_claude_activity() -> LocalActivityStats {
                 if turn.ts < cutoff_7d {
                     continue;
                 }
-                stats.tokens_7d += turn.tokens;
+                stats.tokens_7d.add(&turn.tokens);
                 stats.turns_7d += 1;
                 if turn.ts >= cutoff_5h {
-                    stats.tokens_5h += turn.tokens;
+                    stats.tokens_5h.add(&turn.tokens);
                     stats.turns_5h += 1;
                 }
 
                 let local_day = turn.ts.with_timezone(&Local).date_naive();
                 let bucket = by_day.entry(local_day).or_insert((0, 0));
-                bucket.0 += turn.tokens;
+                bucket.0 += turn.tokens.without_cache_reads();
                 bucket.1 += 1;
 
                 if stats.last_ts.map(|prev| turn.ts > prev).unwrap_or(true) {
@@ -949,6 +950,7 @@ async fn fetch_claude(_settings: &AppSettings) -> ProviderSnapshot {
             metrics: Vec::new(),
             daily_activity: Vec::new(),
             last_ok_at: None,
+            token_usage: None,
             updated_at: now,
         };
     };
@@ -970,6 +972,7 @@ async fn fetch_claude(_settings: &AppSettings) -> ProviderSnapshot {
             metrics: Vec::new(),
             daily_activity: Vec::new(),
             last_ok_at: None,
+            token_usage: None,
             updated_at: now,
         };
     }
@@ -1065,7 +1068,7 @@ async fn fetch_claude(_settings: &AppSettings) -> ProviderSnapshot {
         label: "5h Tokens".to_string(),
         value: format!(
             "{} ({} turns)",
-            format_tokens(activity.tokens_5h),
+            format_tokens(activity.tokens_5h.without_cache_reads()),
             activity.turns_5h
         ),
     });
@@ -1073,7 +1076,7 @@ async fn fetch_claude(_settings: &AppSettings) -> ProviderSnapshot {
         label: "7d Tokens".to_string(),
         value: format!(
             "{} ({} turns)",
-            format_tokens(activity.tokens_7d),
+            format_tokens(activity.tokens_7d.without_cache_reads()),
             activity.turns_7d
         ),
     });
@@ -1129,6 +1132,10 @@ async fn fetch_claude(_settings: &AppSettings) -> ProviderSnapshot {
         metrics,
         daily_activity: activity.daily_activity,
         last_ok_at: None,
+        token_usage: Some(TokenUsage {
+            five_hour: activity.tokens_5h,
+            seven_day: activity.tokens_7d,
+        }),
         updated_at: now,
     }
 }
@@ -1166,6 +1173,15 @@ mod tests {
     #[test]
     fn bridge_keeps_known_limits_when_a_new_session_has_none() {
         let python = if cfg!(windows) { "python" } else { "python3" };
+        // Windows may only have a store placeholder that exits with an error
+        let available = std::process::Command::new(python)
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !available {
+            eprintln!("skipped: {} is not available", python);
+            return;
+        }
         let home = std::env::temp_dir().join(format!("ai-arsenal-bridge-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(home.join(".claude")).unwrap();
         fs::write(home.join("bridge.py"), BRIDGE_PLUGIN_SOURCE).unwrap();
@@ -1186,12 +1202,9 @@ assert second["rate_limits_at"] == first["rate_limits_at"]
             .current_dir(&home)
             .env("HOME", &home)
             .env("USERPROFILE", &home)
-            .output();
+            .output()
+            .unwrap();
         let _ = fs::remove_dir_all(&home);
-        let Ok(output) = output else {
-            eprintln!("skipped: {} is not available", python);
-            return;
-        };
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     }
 
@@ -1256,8 +1269,10 @@ assert second["rate_limits_at"] == first["rate_limits_at"]
         ingest_jsonl_line(&turn2, 400, &mut map);
 
         assert_eq!(map.len(), 2, "Streaming chunks with same message.id must deduplicate");
-        assert_eq!(map.get("msg_123").unwrap().tokens, 685);
-        assert_eq!(map.get("msg_456").unwrap().tokens, 70);
+        let merged = map["msg_123"].tokens;
+        assert_eq!((merged.input, merged.output, merged.cache_read), (100, 85, 500));
+        assert_eq!(merged.without_cache_reads(), 185, "cache reads stay out of the total");
+        assert_eq!(map["msg_456"].tokens.without_cache_reads(), 70);
     }
 
     #[test]

@@ -12,7 +12,7 @@
 ![Windows 11](https://img.shields.io/badge/Windows-11%20Acrylic%20%2F%20Win10-0078D6?style=flat-square&logo=windows&logoColor=white)
 ![macOS](https://img.shields.io/badge/macOS-12%2B%20Apple%20Silicon%20%2F%20Intel-000000?style=flat-square&logo=apple&logoColor=white)
 ![Themes](https://img.shields.io/badge/Themes-5%20Skins%20%2B%20Cyber-EC4899?style=flat-square)
-![Tests](https://img.shields.io/badge/Tests-39%20Passing-10B981?style=flat-square)
+![Tests](https://img.shields.io/badge/Tests-75%20Passing-10B981?style=flat-square)
 ![Audit](https://img.shields.io/badge/npm%20audit-0%20vulnerabilities-10B981?style=flat-square)
 
 **Never let unused AI credits expire or hit a wall mid-flow again.**
@@ -120,7 +120,10 @@ A razor-sharp native Windows system tray & macOS menu bar cockpit for **Antigrav
 
 - **Zero-Scroll Bento / Detailed HUD + Compact Mini HUD (`Ctrl+M`)**: Flip between paired Bento cards, full 20-segment Detailed cards, or a sleek **`440×196` Mini HUD** cockpit strip pinned in the corner of your screen.
 - **Tactical Agent Advisor**: Live routing bar that surfaces expiring Vault/weekly credits (**`BURN FIRST`**), hot burn rates (**`SWITCH TO`**), or strongest healthy reserve (**`OPTIMAL`**).
-- **Interactive Sparklines**: Hover directly across any sparkline to scrub exact historical `%` and dashed depletion forecasts.
+- **Interactive Sparklines & 7-Day History**: Hover any sparkline to read the exact `%` and time. Expand a card for its **24h / 3d / 7d** history.
+- **Last Good Reading**: When a provider can't be reached, its last numbers stay on screen, dimmed and dated, instead of disappearing.
+- **Token Breakdown**: The Detailed view splits Claude tokens into input, output, cache write and cache read. Headline totals leave out cache reads.
+- **Focused Alerts**: Get a **Quota Is Back** alert when a limit that ran low resets. Mute a whole provider, or only the current reset cycle.
 - **1-Click Fleet Status Snapshot (`Ctrl+Shift+C`)**: Copies a crisp formatted summary of every live agent and Vault pool to your clipboard.
 
 ### 2. AI Credit Vault & Expiry Reminders
@@ -131,7 +134,8 @@ Track every paid AI subscription, video credit pack, and prepaid API wallet in o
 - **Built for Speed**:
   - **Unit-Smart Chips + Log Spend**: Exact `-100` / `-25` / `-cr` or `-$5` / `-$1` / `-$` chips — no awkward percentage math.
   - **1-Click Billing Deep-Links (`↗`)**: Every preset ships with its official billing/credits URL (launched safely via Win32 `ShellExecuteW` on Windows / `open` on macOS).
-  - **Smart Auto-Renew Prompt**: When a monthly cycle ends, an inline banner offers 1-click **"Renew +1 mo"** refill & rollover.
+  - **Smart Auto-Renew Prompt**: When a cycle ends, an inline banner offers a 1-click refill & rollover that follows the card's daily, weekly or monthly cadence.
+  - **Quick Logging**: Type `flow -100` (spent), `deepseek +20` (topped up) or `openai =12.50` (set) in the `Ctrl+K` palette.
   - **5.5-Second Undo Delete**: Accidentally delete a card? Hit **Undo** to restore it back into its exact original slot.
 
 ### 3. Native Windows 11 & macOS Craft
@@ -149,7 +153,7 @@ Track every paid AI subscription, video credit pack, and prepaid API wallet in o
 | **Zero Idle Wakeups** | Native **ReadDirectoryChangesW** / **FSEvents** watcher; CSS animations pause via `.is-window-hidden` and clock ticks drop to `0` while hidden in the tray |
 | **60× Lighter Bento Renders** | `useSyncExternalStore` quantizes compact Bento countdowns & timelines to 60s, while memoized `ManualServiceCard` isolates 60fps slider drags to a single card |
 | **Security Hardened** | Direct Win32 `ShellExecuteW` URL launching (zero `cmd.exe` injection risk); backup exports automatically redact local DeepSeek/OpenRouter API keys while imports preserve them |
-| **Crash-Safe Storage** | Unique temp staging + `sync_all()` + atomic rename with Defender lock retries, rolling `.bak` snapshots, corrupt-file quarantine, and persisted reminder/check-in state |
+| **Crash-Safe Storage** | Unique temp staging + `sync_all()` + atomic rename with Defender lock retries, rolling `.bak` snapshots, corrupt-file quarantine, row-by-row Vault recovery, backup import preview with Undo, and persisted alert/reminder/check-in state |
 
 ---
 
@@ -207,6 +211,7 @@ flowchart LR
 | Close drawer, palette, or hide to tray | `Esc` |
 | Free-precision slidebar drag (bypass 25% snaps) | Hold `Shift` while dragging |
 | Fine-tune slidebar via scroll wheel / keys | Focus rail (or hold `Shift`/`Alt`) + scroll · `←`/`→` · `Home`/`End` |
+| Log spend from anywhere in the app | `Ctrl + K`, then e.g. `flow -100` |
 | Type exact balance or quick-deduct spend | Click numeric readout to edit · click `-$` / `-cr` to log spend |
 
 ---
@@ -219,7 +224,7 @@ flowchart LR
 - Optional live providers (works with any subset you use):
   - **Antigravity CLI**: `agy login` (verify with `agy usage --json`)
   - **OpenAI Codex CLI**: `codex login`
-  - **Claude Code**: Run Claude Code locally; optionally enable the 1-click statusline bridge in **Settings → CLIs & Data**
+  - **Claude Code**: Run Claude Code locally; optionally enable the 1-click statusline bridge in **Settings → CLIs & Data** (needs Claude Code's `statusline-toolkit` plugin)
   - **DeepSeek / OpenRouter Live Balance**: Paste an optional read-only API key in **Settings → CLIs & Data**
 
 ### Run & Build
@@ -245,10 +250,10 @@ open "src-tauri/target/release/bundle/macos/AI Arsenal.app"
 ### Testing & Regenerating Showcase Assets
 
 ```bash
-# Frontend unit tests (Vitest — 6 tests)
+# Frontend unit tests (Vitest — 14 tests)
 npm test
 
-# Rust unit tests (CI-safe — 33 tests)
+# Rust unit tests (CI-safe — 61 tests)
 cd src-tauri && cargo test --lib
 
 # Live provider integration tests (requires local agy/codex/claude)
@@ -282,6 +287,7 @@ ai-arsenal/
 │   │   ├── Sparkline.tsx           # Interactive hover-scrubbing SVG sparkline + forecast
 │   │   └── TacticalAdvisor.tsx     # Live optimal routing & BURN FIRST credit advisor
 │   ├── utils/format.ts             # Formatters + Fleet Status report + Vitest suite
+│   ├── utils/quickLog.ts           # Parser for `flow -100` style palette commands
 │   ├── api.ts                      # Typed Tauri IPC bridge (+ browser demo preview)
 │   └── styles.css                  # Obsidian, Cyber, Midnight, Frosted Glass & Light skins
 └── src-tauri/                      # Rust native backend (Tauri v2)

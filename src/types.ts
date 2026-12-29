@@ -58,6 +58,7 @@ export interface ProviderSnapshot {
   updatedAt: string;
   /** When the shown reading was fetched; older than `updatedAt` while the provider fails. */
   lastOkAt?: string | null;
+  tokenUsage?: TokenUsage | null;
 }
 
 export type ManualUnit = "percent" | "credits" | "usd" | "requests";
@@ -145,6 +146,7 @@ export interface ExpiringQuotaInfo {
   resetTime: string;
   secsUntilReset: number;
   milestoneHour: number;
+  muted?: boolean;
 }
 
 export interface AppSettings {
@@ -165,6 +167,11 @@ export interface AppSettings {
   menuBarDisplayMode: MenuBarDisplayMode;
   windowHeightPreset: WindowHeightPreset;
   smartPollingEnabled: boolean;
+  /** Notify when a limit that ran low has reset. */
+  quotaBackAlertsEnabled: boolean;
+  mutedProviders: string[];
+  /** Bucket id (or `manual:<id>`) to the epoch second of the one reset it is muted for. */
+  mutedResetCycles: Record<string, number>;
   hiddenProviders: string[];
   providerOrder: string[];
   pinWindow: boolean;
@@ -215,4 +222,21 @@ export interface BackupPreview {
   changed: string[];
   unchangedCount: number;
   changedSettings: string[];
+}
+
+export interface TokenTotals {
+  input: number;
+  output: number;
+  cacheWrite: number;
+  cacheRead: number;
+}
+
+export interface TokenUsage {
+  fiveHour: TokenTotals;
+  sevenDay: TokenTotals;
+}
+
+export interface HistoryPoint {
+  ts: number;
+  remainingFraction: number;
 }

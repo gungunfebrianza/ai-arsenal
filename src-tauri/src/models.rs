@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -69,6 +71,8 @@ pub struct ProviderSnapshot {
     /// the provider is failing and its last good reading is kept on screen.
     #[serde(default)]
     pub last_ok_at: Option<String>,
+    #[serde(default)]
+    pub token_usage: Option<TokenUsage>,
 }
 
 fn default_reminder_lead_hours() -> u8 {
@@ -270,6 +274,9 @@ pub struct ExpiringQuotaInfo {
     pub reset_time: String,
     pub secs_until_reset: i64,
     pub milestone_hour: u8,
+    /// Shown in the app, but sends no reminders
+    #[serde(default)]
+    pub muted: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -304,6 +311,15 @@ pub struct AppSettings {
     pub window_height_preset: String, // "compact" | "standard" | "tall"
     #[serde(default = "default_true")]
     pub smart_polling_enabled: bool,
+    /// Notify when a limit that ran low has reset
+    #[serde(default = "default_true")]
+    pub quota_back_alerts_enabled: bool,
+    /// Live providers that never send low-quota or reset alerts
+    #[serde(default)]
+    pub muted_providers: Vec<String>,
+    /// Bucket id (or `manual:<id>`) to the epoch second of the one reset it is muted for
+    #[serde(default)]
+    pub muted_reset_cycles: BTreeMap<String, i64>,
     #[serde(default)]
     pub hidden_providers: Vec<String>,
     #[serde(default = "default_provider_order")]
@@ -344,6 +360,9 @@ impl Default for AppSettings {
             menu_bar_display_mode: default_menu_bar_display_mode(),
             window_height_preset: default_window_height_preset(),
             smart_polling_enabled: true,
+            quota_back_alerts_enabled: true,
+            muted_providers: Vec::new(),
+            muted_reset_cycles: BTreeMap::new(),
             hidden_providers: Vec::new(),
             provider_order: default_provider_order(),
             pin_window: false,
@@ -428,4 +447,45 @@ pub struct BackupPreview {
     pub unchanged_count: usize,
     /// camelCase names of settings with a different value
     pub changed_settings: Vec<String>,
+}
+
+/// Tokens by kind. Cache reads are mostly the same context counted again on every turn, so
+/// they are kept apart from the headline total.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TokenTotals {
+    pub input: u64,
+    pub output: u64,
+    pub cache_write: u64,
+    pub cache_read: u64,
+}
+
+impl TokenTotals {
+    pub fn add(&mut self, other: &TokenTotals) {
+        self.input = self.input.saturating_add(other.input);
+        self.output = self.output.saturating_add(other.output);
+        self.cache_write = self.cache_write.saturating_add(other.cache_write);
+        self.cache_read = self.cache_read.saturating_add(other.cache_read);
+    }
+
+    pub fn without_cache_reads(&self) -> u64 {
+        self.input
+            .saturating_add(self.output)
+            .saturating_add(self.cache_write)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TokenUsage {
+    pub five_hour: TokenTotals,
+    pub seven_day: TokenTotals,
+}
+
+/// One point of a usage chart
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryPoint {
+    pub ts: i64,
+    pub remaining_fraction: f64,
 }

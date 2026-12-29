@@ -4426,3 +4426,106 @@ html.is-acrylic .top-bar {
 .bucket-list.is-bento-grid > .bucket-card.is-expanded {
   grid-column: 1 / -1;
 }
+
+.bucket-history {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.bucket-history-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.bucket-history-head > div {
+  display: flex;
+  gap: 4px;
+}
+
+.bucket-history-empty {
+  display: block;
+  padding: 18px 0;
+  text-align: center;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.history-chip,
+.mute-cycle-btn {
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.history-chip {
+  padding: 2px 8px;
+}
+
+.history-chip.is-active {
+  border-color: var(--emerald);
+  color: var(--emerald);
+}
+
+.mute-cycle-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 5px 8px;
+}
+
+.history-chip:hover,
+.mute-cycle-btn:hover {
+  background: var(--bg-hover);
+}
+
+.mini-action-btn.is-mute {
+  margin-left: auto;
+  margin-right: 5px;
+}
+
+.mini-action-btn.is-muted {
+  color: var(--amber);
+}
+
+.token-breakdown {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 11px;
+}
+
+.token-breakdown th,
+.token-breakdown td {
+  padding: 3px 4px;
+  text-align: right;
+  font-weight: 500;
+}
+
+.token-breakdown thead th {
+  color: var(--text-muted);
+}
+
+.token-breakdown th:first-child {
+  text-align: left;
+  color: var(--text-secondary);
+}
+
+.token-breakdown td {
+  font-family: var(--font-mono);
+  color: var(--text-primary);
+}
+
+.token-breakdown td.is-muted {
+  color: var(--text-muted);
+}
+
+button.manual-countdown-tag:not(:disabled) {
+  cursor: pointer;
+}

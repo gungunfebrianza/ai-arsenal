@@ -26,7 +26,7 @@ use tauri_plugin_notification::{Action, ActionType, NotificationExt};
 use uuid::Uuid;
 
 use crate::models::{
-    AppSettings, BackupPayload, BackupPreview, DashboardPayload, ManualService, ManualServiceInput,
+    AppSettings, BackupPayload, BackupPreview, DashboardPayload, HistoryPoint, ManualService, ManualServiceInput,
     PathValidationResult,
 };
 use crate::monitor::{ImportUndo, 
@@ -48,7 +48,7 @@ use crate::providers::{
     is_executable_file,
 };
 use crate::sound::{cleanup_sound, play_notification_sound, SoundCue};
-use crate::storage::{compute_burn_rates, AppStorage};
+use crate::storage::{bucket_history, compute_burn_rates, AppStorage};
 use crate::tray_icon::render_quota_tray_icon;
 
 const MENU_SUMMARY: &str = "summary";
@@ -837,6 +837,19 @@ fn clean_settings(mut settings: AppSettings) -> AppSettings {
         }
     }
     settings.hidden_providers = cleaned_hidden;
+
+    let mut cleaned_muted: Vec<String> = Vec::new();
+    for id in &settings.muted_providers {
+        if known.contains(&id.as_str()) && !cleaned_muted.contains(id) {
+            cleaned_muted.push(id.clone());
+        }
+    }
+    settings.muted_providers = cleaned_muted;
+    // A mute ends with its reset
+    let now_epoch = Utc::now().timestamp();
+    settings
+        .muted_reset_cycles
+        .retain(|_, reset_epoch| *reset_epoch > now_epoch);
     settings
 }
 
@@ -1382,6 +1395,7 @@ async fn upsert_manual_service(
         evaluate_manual_reminders_now(&app).await;
     }
 
+    state.persist_alert_levels().await;
     Ok(state.build_payload(&app).await)
 }
 
@@ -1442,6 +1456,7 @@ async fn update_manual_service_value(
         );
     }
 
+    state.persist_alert_levels().await;
     Ok(state.build_payload(&app).await)
 }
 
@@ -1486,7 +1501,24 @@ async fn renew_manual_service(app: AppHandle, id: String) -> Result<DashboardPay
         &settings_snap,
         &tray_handles,
     );
+    state.persist_alert_levels().await;
     Ok(state.build_payload(&app).await)
+}
+
+#[tauri::command]
+async fn get_bucket_history(
+    app: AppHandle,
+    bucket_id: String,
+    hours: i64,
+) -> Result<Vec<HistoryPoint>, String> {
+    let state = app.state::<AppState>();
+    let guard = state.inner.lock().await;
+    Ok(bucket_history(
+        &guard.history,
+        &bucket_id,
+        hours.clamp(1, 168),
+        Utc::now().timestamp_millis(),
+    ))
 }
 
 #[tauri::command]
@@ -1596,6 +1628,7 @@ async fn delete_manual_service(app: AppHandle, id: String) -> Result<DashboardPa
         );
     }
 
+    state.persist_alert_levels().await;
     Ok(state.build_payload(&app).await)
 }
 
@@ -1648,6 +1681,7 @@ async fn restore_manual_service(
         &tray_handles,
     );
 
+    state.persist_alert_levels().await;
     Ok(state.build_payload(&app).await)
 }
 
@@ -2146,6 +2180,7 @@ async fn apply_backup(
         state.poll_trigger.notify_one();
     }
 
+    state.persist_alert_levels().await;
     Ok(state.build_payload(app).await)
 }
 
@@ -2884,6 +2919,7 @@ pub fn run() {
             update_manual_service_value,
             renew_manual_service,
             dismiss_notices,
+            get_bucket_history,
             reorder_manual_services,
             delete_manual_service,
             restore_manual_service,

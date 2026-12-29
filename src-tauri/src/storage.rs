@@ -10,13 +10,14 @@ use serde::de::DeserializeOwned;
 use uuid::Uuid;
 
 use crate::models::{
-    AppSettings, BurnRateStats, CachedSnapshotFile, HistorySample, ManualService,
+    AppSettings, BurnRateStats, CachedSnapshotFile, HistoryPoint, HistorySample, ManualService,
     ProviderSnapshot, ResetReminderState,
 };
 
 /// Per-bucket cap prevents a fast-changing bucket from evicting other providers'
 /// 7-day sparkline & burn-rate history (288 samples/day at 5-min heartbeat -> ~3.5–7d).
-const MAX_SAMPLES_PER_BUCKET: usize = 1_000;
+/// Enough for a full week of steady use (about 2,000 samples)
+const MAX_SAMPLES_PER_BUCKET: usize = 3_000;
 const HISTORY_RETENTION_DAYS: i64 = 7;
 /// Minimum interval before re-recording an unchanged quota reading.
 const HISTORY_HEARTBEAT_SECS: i64 = 300;
@@ -750,6 +751,15 @@ impl AppStorage {
         self.save_state_async("balance_peaks.json", peaks).await
     }
 
+    /// Low-quota alerts already sent, so restarting the app doesn't repeat them.
+    pub fn load_alert_levels(&self) -> HashMap<String, u8> {
+        Self::load_json_with_recovery(&self.json_state_path("alert_levels.json"), false)
+    }
+
+    pub async fn save_alert_levels_async(&self, levels: HashMap<String, u8>) -> Result<(), String> {
+        self.save_state_async("alert_levels.json", levels).await
+    }
+
     /// API keys of deleted cards, mapped to the epoch second they may be removed at.
     pub fn load_pending_key_deletes(&self) -> HashMap<String, i64> {
         Self::load_json_with_recovery(&self.json_state_path("pending_key_deletes.json"), false)
@@ -959,6 +969,30 @@ pub fn compute_burn_rates(history: &[HistorySample]) -> Vec<BurnRateStats> {
     stats
 }
 
+/// Chart points of one bucket over the last `hours`.
+pub fn bucket_history(
+    history: &[HistorySample],
+    bucket_id: &str,
+    hours: i64,
+    now_ms: i64,
+) -> Vec<HistoryPoint> {
+    let since = now_ms - hours * 3_600_000;
+    let mut points: Vec<(i64, f64)> = history
+        .iter()
+        .filter(|s| s.bucket_id == bucket_id)
+        .map(|s| (sample_ts_ms(s), s.remaining_fraction))
+        .filter(|(ts, _)| *ts >= since)
+        .collect();
+    points.sort_unstable_by_key(|(ts, _)| *ts);
+    downsample_points(&points, 180)
+        .into_iter()
+        .map(|(ts, remaining_fraction)| HistoryPoint {
+            ts,
+            remaining_fraction,
+        })
+        .collect()
+}
+
 /// Picks at most `max_len` points spread evenly over time, not over sample count, so a
 /// burst of samples can't crowd out the rest. Always keeps the first and last point.
 fn downsample_points(points: &[(i64, f64)], max_len: usize) -> Vec<(i64, f64)> {
@@ -986,6 +1020,27 @@ fn downsample_points(points: &[(i64, f64)], max_len: usize) -> Vec<(i64, f64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bucket_history_covers_only_the_requested_bucket_and_period() {
+        let now = 1_000_000_000_000_i64;
+        let sample = |id: &str, hours_ago: i64| HistorySample {
+            timestamp: String::new(),
+            ts_ms: now - hours_ago * 3_600_000,
+            bucket_id: id.to_string(),
+            remaining_fraction: 0.5,
+        };
+        let history = [sample("a", 1), sample("a", 30), sample("b", 1), sample("a", 20)];
+        let ts = |hours| -> Vec<i64> {
+            bucket_history(&history, "a", hours, now)
+                .iter()
+                .map(|p| (now - p.ts) / 3_600_000)
+                .collect()
+        };
+        assert_eq!(ts(24), [20, 1]);
+        assert_eq!(ts(72), [30, 20, 1]);
+        assert!(bucket_history(&history, "none", 24, now).is_empty());
+    }
 
     #[test]
     fn downsampling_spreads_points_over_time() {
@@ -1138,6 +1193,7 @@ mod tests {
             metrics: Vec::new(),
             daily_activity: Vec::new(),
             last_ok_at: None,
+            token_usage: None,
             updated_at: Utc::now().to_rfc3339(),
         };
 

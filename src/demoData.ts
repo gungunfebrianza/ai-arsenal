@@ -1,4 +1,4 @@
-import type { DashboardPayload, ThemeMode } from "./types";
+import type { DashboardPayload, HistoryPoint, ThemeMode } from "./types";
 
 export function isBrowserDemoMode(): boolean {
   if (typeof window === "undefined") return false;
@@ -8,6 +8,39 @@ export function isBrowserDemoMode(): boolean {
   );
   if (hasTauri) return false;
   return new URLSearchParams(window.location.search).get("demo") === "1";
+}
+
+const DEMO_TOKEN_USAGE = {
+  fiveHour: {
+    input: 18_400,
+    output: 41_600,
+    cacheWrite: 152_000,
+    cacheRead: 9_300_000,
+  },
+  sevenDay: {
+    input: 121_000,
+    output: 318_000,
+    cacheWrite: 1_161_000,
+    cacheRead: 71_400_000,
+  },
+};
+
+/** A saw-tooth history that drains and refills at each reset. */
+export function createDemoHistory(
+  bucketId: string,
+  hours: number,
+): HistoryPoint[] {
+  const cycleHours = bucketId.includes("5h") ? 5 : 168;
+  const steps = 120;
+  const now = Date.now();
+  return Array.from({ length: steps + 1 }, (_, i) => {
+    const ago = hours * (1 - i / steps);
+    const position = (((cycleHours * 0.4 - ago) % cycleHours) + cycleHours) % cycleHours;
+    return {
+      ts: now - ago * 3_600_000,
+      remainingFraction: 1 - (position / cycleHours) * 0.8,
+    };
+  });
 }
 
 /** Demo data. `&offline=<provider id>` shows that provider failing after a good reading. */
@@ -38,6 +71,26 @@ export function createDemoPayload(): DashboardPayload {
 }
 
 function buildDemoPayload(): DashboardPayload {
+  const payload = buildDemoBase();
+  return {
+    ...payload,
+    providers: payload.providers.map((p) =>
+      p.id === "claude"
+        ? {
+            ...p,
+            tokenUsage: DEMO_TOKEN_USAGE,
+            // Keep the chart in line with totals that leave out cache reads
+            dailyActivity: p.dailyActivity.map((day) => ({
+              ...day,
+              tokens: Math.round(day.tokens * 0.18),
+            })),
+          }
+        : p,
+    ),
+  };
+}
+
+function buildDemoBase(): DashboardPayload {
   const now = Date.now();
   const params = new URLSearchParams(window.location.search);
   const themeParam = params.get("theme") as ThemeMode | null;
@@ -75,6 +128,9 @@ function buildDemoPayload(): DashboardPayload {
       menuBarDisplayMode: "lowest_pct",
       windowHeightPreset: "standard",
       smartPollingEnabled: false,
+      quotaBackAlertsEnabled: true,
+      mutedProviders: [],
+      mutedResetCycles: {},
       hiddenProviders: [],
       providerOrder: ["antigravity", "codex", "claude"],
       pinWindow: true,
@@ -224,8 +280,8 @@ function buildDemoPayload(): DashboardPayload {
         metrics: [
           { label: "Active Model", value: "Claude Opus 4.6" },
           { label: "Context", value: "38%" },
-          { label: "5h Tokens", value: "1.4M (29 turns)" },
-          { label: "7d Tokens", value: "8.9M (184 turns)" },
+          { label: "5h Tokens", value: "212.0K (29 turns)" },
+          { label: "7d Tokens", value: "1.6M (184 turns)" },
         ],
         dailyActivity: [
           { label: "Sun", date: "2026-12-20", tokens: 620000, turns: 16 },

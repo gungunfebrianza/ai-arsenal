@@ -214,6 +214,7 @@ async fn fetch_antigravity(settings: &AppSettings) -> ProviderSnapshot {
                 metrics: Vec::new(),
                 daily_activity: Vec::new(),
                 last_ok_at: None,
+                token_usage: None,
                 updated_at: now,
             };
         }
@@ -232,6 +233,7 @@ async fn fetch_antigravity(settings: &AppSettings) -> ProviderSnapshot {
                 metrics: Vec::new(),
                 daily_activity: Vec::new(),
                 last_ok_at: None,
+                token_usage: None,
                 updated_at: now,
             };
         }
@@ -262,6 +264,7 @@ async fn fetch_antigravity(settings: &AppSettings) -> ProviderSnapshot {
             metrics: Vec::new(),
             daily_activity: Vec::new(),
             last_ok_at: None,
+            token_usage: None,
             updated_at: now,
         };
     }
@@ -290,6 +293,7 @@ async fn fetch_antigravity(settings: &AppSettings) -> ProviderSnapshot {
                         metrics: Vec::new(),
                         daily_activity: Vec::new(),
                         last_ok_at: None,
+                        token_usage: None,
                         updated_at: now,
                     };
                 }
@@ -346,6 +350,7 @@ async fn fetch_antigravity(settings: &AppSettings) -> ProviderSnapshot {
                 metrics: Vec::new(),
                 daily_activity: Vec::new(),
                 last_ok_at: None,
+                token_usage: None,
                 updated_at: now,
             }
         }
@@ -363,6 +368,7 @@ async fn fetch_antigravity(settings: &AppSettings) -> ProviderSnapshot {
             metrics: Vec::new(),
             daily_activity: Vec::new(),
             last_ok_at: None,
+            token_usage: None,
             updated_at: now,
         },
     }

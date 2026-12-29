@@ -1,10 +1,15 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import { createDemoPayload, isBrowserDemoMode } from "./demoData";
+import {
+  createDemoHistory,
+  createDemoPayload,
+  isBrowserDemoMode,
+} from "./demoData";
 import type {
   AppSettings,
   BackupPreview,
   DashboardPayload,
+  HistoryPoint,
   ManualService,
   ManualServiceInput,
   NotificationSoundStyle,
@@ -198,6 +203,14 @@ export async function renewManualService(
     return structuredClone(s);
   }
   return invoke<DashboardPayload>("renew_manual_service", { id });
+}
+
+export async function getBucketHistory(
+  bucketId: string,
+  hours: number,
+): Promise<HistoryPoint[]> {
+  if (isBrowserDemoMode()) return createDemoHistory(bucketId, hours);
+  return invoke<HistoryPoint[]>("get_bucket_history", { bucketId, hours });
 }
 
 export async function dismissNotices(): Promise<DashboardPayload> {
