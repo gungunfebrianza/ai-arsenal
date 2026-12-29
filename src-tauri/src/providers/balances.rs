@@ -167,6 +167,7 @@ async fn fetch_deepseek_snapshot(
                 groups: Vec::new(),
                 metrics: Vec::new(),
                 daily_activity: Vec::new(),
+                last_ok_at: None,
                 updated_at: now,
             };
         }
@@ -190,6 +191,7 @@ async fn fetch_deepseek_snapshot(
             groups: Vec::new(),
             metrics: Vec::new(),
             daily_activity: Vec::new(),
+            last_ok_at: None,
             updated_at: now,
         };
     }
@@ -285,6 +287,7 @@ async fn fetch_deepseek_snapshot(
                 }],
                 metrics,
                 daily_activity: Vec::new(),
+                last_ok_at: None,
                 updated_at: now,
             }
         }
@@ -301,6 +304,7 @@ async fn fetch_deepseek_snapshot(
             groups: Vec::new(),
             metrics: Vec::new(),
             daily_activity: Vec::new(),
+            last_ok_at: None,
             updated_at: now,
         },
     }
@@ -330,6 +334,7 @@ async fn fetch_openrouter_credits(api_key: &str) -> ProviderSnapshot {
                 groups: Vec::new(),
                 metrics: Vec::new(),
                 daily_activity: Vec::new(),
+                last_ok_at: None,
                 updated_at: now,
             };
         }
@@ -353,6 +358,7 @@ async fn fetch_openrouter_credits(api_key: &str) -> ProviderSnapshot {
             groups: Vec::new(),
             metrics: Vec::new(),
             daily_activity: Vec::new(),
+            last_ok_at: None,
             updated_at: now,
         };
     }
@@ -412,6 +418,7 @@ async fn fetch_openrouter_credits(api_key: &str) -> ProviderSnapshot {
                     },
                 ],
                 daily_activity: Vec::new(),
+                last_ok_at: None,
                 updated_at: now,
             }
         }
@@ -428,6 +435,7 @@ async fn fetch_openrouter_credits(api_key: &str) -> ProviderSnapshot {
             groups: Vec::new(),
             metrics: Vec::new(),
             daily_activity: Vec::new(),
+            last_ok_at: None,
             updated_at: now,
         },
     }
@@ -466,6 +474,7 @@ mod tests {
                 }],
                 metrics: Vec::new(),
                 daily_activity: Vec::new(),
+                last_ok_at: None,
                 updated_at: String::new(),
             },
             bare_balance: Some(("deepseek:USD".to_string(), amount)),

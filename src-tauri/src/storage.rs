@@ -415,12 +415,13 @@ impl AppStorage {
         let sig = hasher.finish();
 
         let mut guard = self.io_state.lock().unwrap_or_else(|e| e.into_inner());
-        let unchanged_recently = guard.last_snapshot_sig == Some(sig)
-            && guard
-                .last_snapshot_written_at
-                .map(|t| t.elapsed() < std::time::Duration::from_secs(300))
-                .unwrap_or(false);
-        if unchanged_recently {
+        // Unchanged data is rewritten every 5 minutes. Changes wait up to 20 seconds, so a
+        // busy Claude session doesn't force a disk sync on every prompt.
+        let min_age_secs = if guard.last_snapshot_sig == Some(sig) { 300 } else { 20 };
+        let written_recently = guard
+            .last_snapshot_written_at
+            .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(min_age_secs));
+        if written_recently {
             return Ok(());
         }
 
@@ -1114,6 +1115,7 @@ mod tests {
             }],
             metrics: Vec::new(),
             daily_activity: Vec::new(),
+            last_ok_at: None,
             updated_at: Utc::now().to_rfc3339(),
         };
 

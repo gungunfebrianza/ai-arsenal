@@ -65,6 +65,10 @@ pub struct ProviderSnapshot {
     #[serde(default)]
     pub daily_activity: Vec<DailyActivityPoint>,
     pub updated_at: String,
+    /// When the shown reading was last fetched successfully. Older than `updated_at` while
+    /// the provider is failing and its last good reading is kept on screen.
+    #[serde(default)]
+    pub last_ok_at: Option<String>,
 }
 
 fn default_reminder_lead_hours() -> u8 {

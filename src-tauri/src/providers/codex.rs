@@ -554,6 +554,7 @@ async fn fetch_codex(settings: &AppSettings) -> ProviderSnapshot {
                 groups: Vec::new(),
                 metrics: Vec::new(),
                 daily_activity: Vec::new(),
+                last_ok_at: None,
                 updated_at: now,
             };
         }
@@ -572,6 +573,7 @@ async fn fetch_codex(settings: &AppSettings) -> ProviderSnapshot {
                 groups: Vec::new(),
                 metrics: Vec::new(),
                 daily_activity: Vec::new(),
+                last_ok_at: None,
                 updated_at: now,
             };
         }
@@ -665,6 +667,7 @@ async fn fetch_codex(settings: &AppSettings) -> ProviderSnapshot {
         groups,
         metrics,
         daily_activity: Vec::new(),
+        last_ok_at: None,
         updated_at: now,
     }
 }

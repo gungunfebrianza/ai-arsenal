@@ -6,7 +6,7 @@ use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Mutex as StdMutex, OnceLock};
-use std::time::{Duration as StdDuration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration as StdDuration, Instant, SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, Duration, Local, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
@@ -230,26 +230,83 @@ fn load_jsonl_disk_cache() -> HashMap<PathBuf, CachedJsonlFile> {
         .collect()
 }
 
-fn save_jsonl_disk_cache(cache: &HashMap<PathBuf, CachedJsonlFile>) {
+/// Borrowed counterpart of `PersistedJsonlCache`, to save without copying every turn.
+#[derive(Serialize)]
+struct PersistedJsonlCacheRef<'a> {
+    version: u32,
+    files: HashMap<Cow<'a, str>, &'a CachedJsonlFile>,
+}
+
+fn serialize_jsonl_cache(cache: &HashMap<PathBuf, CachedJsonlFile>) -> Option<Vec<u8>> {
+    let payload = PersistedJsonlCacheRef {
+        version: JSONL_CACHE_VERSION,
+        files: cache.iter().map(|(k, v)| (k.to_string_lossy(), v)).collect(),
+    };
+    serde_json::to_vec(&payload).ok()
+}
+
+/// The cache is several MB, so it is written at most this often and once more on exit.
+/// Losing the last minute only means re-reading a few log lines.
+const JSONL_CACHE_SAVE_INTERVAL: StdDuration = StdDuration::from_secs(60);
+
+#[derive(Default)]
+struct JsonlCacheSaveState {
+    dirty: bool,
+    last_saved: Option<Instant>,
+}
+
+impl JsonlCacheSaveState {
+    /// Whether to write now. Claims the write, so later calls wait for the next interval.
+    fn take_due(&mut self, now: Instant, force: bool) -> bool {
+        let interval_passed = self
+            .last_saved
+            .is_none_or(|t| now.saturating_duration_since(t) >= JSONL_CACHE_SAVE_INTERVAL);
+        if !self.dirty || !(force || interval_passed) {
+            return false;
+        }
+        self.dirty = false;
+        self.last_saved = Some(now);
+        true
+    }
+}
+
+static JSONL_CACHE_SAVE: StdMutex<JsonlCacheSaveState> = StdMutex::new(JsonlCacheSaveState {
+    dirty: false,
+    last_saved: None,
+});
+
+fn save_jsonl_cache_if_due(force: bool) {
+    let due = JSONL_CACHE_SAVE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take_due(Instant::now(), force);
+    if !due {
+        return;
+    }
+    let bytes = {
+        let cache = jsonl_cache().lock().unwrap_or_else(|e| e.into_inner());
+        serialize_jsonl_cache(&cache)
+    };
+    if let Some(bytes) = bytes {
+        write_jsonl_disk_cache(&bytes);
+    }
+}
+
+/// Saves log-scan progress that is still only in memory. Called when the app exits.
+pub fn flush_jsonl_cache() {
+    save_jsonl_cache_if_due(true);
+}
+
+fn write_jsonl_disk_cache(bytes: &[u8]) {
     let Some(path) = jsonl_disk_cache_path() else {
         return;
     };
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    let payload = PersistedJsonlCache {
-        version: JSONL_CACHE_VERSION,
-        files: cache
-            .iter()
-            .map(|(k, v)| (k.to_string_lossy().into_owned(), v.clone()))
-            .collect(),
-    };
-    let Ok(bytes) = serde_json::to_vec(&payload) else {
-        return;
-    };
     let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
     let write_ok = fs::File::create(&tmp)
-        .and_then(|mut f| f.write_all(&bytes))
+        .and_then(|mut f| f.write_all(bytes))
         .is_ok();
     if write_ok {
         if fs::rename(&tmp, &path).is_err() {
@@ -721,7 +778,7 @@ fn scan_local_claude_activity() -> LocalActivityStats {
     }
 
     let mut by_day: HashMap<NaiveDate, (u64, u64)> = HashMap::new();
-    let cache_snapshot_for_disk = {
+    {
         let mut cache = jsonl_cache().lock().unwrap_or_else(|e| e.into_inner());
         for job in jobs {
             cache.insert(job.path, job.entry);
@@ -755,17 +812,15 @@ fn scan_local_claude_activity() -> LocalActivityStats {
                 }
             }
         }
-
-        if cache_dirty {
-            Some(cache.clone())
-        } else {
-            None
-        }
-    };
-
-    if let Some(snapshot) = cache_snapshot_for_disk {
-        save_jsonl_disk_cache(&snapshot);
     }
+
+    if cache_dirty {
+        JSONL_CACHE_SAVE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .dirty = true;
+    }
+    save_jsonl_cache_if_due(false);
 
     stats.daily_activity = build_seven_day_series(&by_day, today_local);
     stats
@@ -825,6 +880,7 @@ async fn fetch_claude(_settings: &AppSettings) -> ProviderSnapshot {
             groups: Vec::new(),
             metrics: Vec::new(),
             daily_activity: Vec::new(),
+            last_ok_at: None,
             updated_at: now,
         };
     };
@@ -845,6 +901,7 @@ async fn fetch_claude(_settings: &AppSettings) -> ProviderSnapshot {
             groups: Vec::new(),
             metrics: Vec::new(),
             daily_activity: Vec::new(),
+            last_ok_at: None,
             updated_at: now,
         };
     }
@@ -1002,6 +1059,7 @@ async fn fetch_claude(_settings: &AppSettings) -> ProviderSnapshot {
         groups,
         metrics,
         daily_activity: activity.daily_activity,
+        last_ok_at: None,
         updated_at: now,
     }
 }
@@ -1022,6 +1080,35 @@ impl UsageProvider for ClaudeProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn jsonl_cache_is_saved_at_most_once_a_minute_and_on_exit() {
+        let start = Instant::now();
+        let mut state = JsonlCacheSaveState::default();
+        assert!(!state.take_due(start, true), "nothing to save");
+        state.dirty = true;
+        assert!(state.take_due(start, false));
+        state.dirty = true;
+        assert!(!state.take_due(start + StdDuration::from_secs(30), false));
+        assert!(state.take_due(start + StdDuration::from_secs(61), false));
+        state.dirty = true;
+        assert!(state.take_due(start + StdDuration::from_secs(62), true), "exit always saves");
+    }
+
+    #[test]
+    fn jsonl_cache_round_trips_through_the_borrowed_form() {
+        let cache = HashMap::from([(
+            PathBuf::from("/logs/a.jsonl"),
+            CachedJsonlFile {
+                byte_offset: 42,
+                ..CachedJsonlFile::default()
+            },
+        )]);
+        let bytes = serialize_jsonl_cache(&cache).unwrap();
+        let parsed: PersistedJsonlCache = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(parsed.version, JSONL_CACHE_VERSION);
+        assert_eq!(parsed.files["/logs/a.jsonl"].byte_offset, 42);
+    }
 
     #[tokio::test]
     #[ignore = "Requires local ~/.claude directory; run with cargo test -- --ignored"]

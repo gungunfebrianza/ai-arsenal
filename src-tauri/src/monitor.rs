@@ -29,7 +29,7 @@ use crate::providers::manual_sync::{
     delete_api_key, fetch_manual_api_balance, has_api_key, load_api_key, store_api_key,
     ApiBalanceReading,
 };
-use crate::providers::{build_live_providers, collect_cli_diagnostics};
+use crate::providers::{build_live_providers, collect_cli_diagnostics, UsageProvider};
 use crate::sound::{play_notification_sound, SoundCue};
 use crate::storage::{compute_burn_rates, AppStorage};
 use crate::tray_icon::render_quota_tray_icon;
@@ -72,6 +72,12 @@ pub struct TrayMenuHandles {
     pub snooze_item: Option<CheckMenuItem<Wry>>,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct ProviderFailure {
+    pub count: u32,
+    pub last_at: Instant,
+}
+
 pub struct SharedInner {
     pub storage: AppStorage,
     pub revision: u64,
@@ -82,6 +88,8 @@ pub struct SharedInner {
     /// Data-loading problems to show in the UI until dismissed
     pub notices: Vec<String>,
     pub balance_peaks: HashMap<String, f64>,
+    /// Consecutive failures per live provider, for background retry backoff
+    pub provider_failures: HashMap<String, ProviderFailure>,
     pub cached_burn_rates: Vec<BurnRateStats>,
     pub cli_diagnostics: Vec<CliDiagnostic>,
     pub settings: AppSettings,
@@ -111,8 +119,13 @@ pub struct AppState {
     pub write_lock: Mutex<()>,
     pub poll_trigger: Arc<Notify>,
     pub watcher_trigger: Arc<Notify>,
-    /// Single-flight lock prevents overlapping poll runs & duplicate history rows
+    /// Single-flight lock prevents overlapping full polls
     pub poll_lock: Mutex<()>,
+    /// One lock per live provider, so refreshing one never waits for a slow neighbour and
+    /// the same CLI is never run twice at once
+    provider_locks: HashMap<&'static str, Mutex<()>>,
+    /// Serializes history, alert and snapshot commits so they reach disk in order
+    commit_lock: Mutex<()>,
     /// Suppresses focus-loss auto-hide while a native OS file picker dialog is open
     pub dialog_open: AtomicBool,
     /// Tracks whether the flyout WebView is currently visible so background polls skip
@@ -185,6 +198,7 @@ impl AppState {
                 last_cleared_history: None,
                 notices: [settings_notice, vault_notice].into_iter().flatten().collect(),
                 balance_peaks,
+                provider_failures: HashMap::new(),
                 cached_burn_rates,
                 cli_diagnostics,
                 settings,
@@ -205,6 +219,11 @@ impl AppState {
             poll_trigger: Arc::new(Notify::new()),
             watcher_trigger: Arc::new(Notify::new()),
             poll_lock: Mutex::new(()),
+            provider_locks: build_live_providers()
+                .iter()
+                .map(|p| (p.id(), Mutex::new(())))
+                .collect(),
+            commit_lock: Mutex::new(()),
             dialog_open: AtomicBool::new(false),
             window_visible: AtomicBool::new(false),
             pending_ui_sync: AtomicBool::new(false),
@@ -1425,16 +1444,108 @@ async fn apply_due_manual_resets(state: &AppState, now: DateTime<Utc>) {
     guard.revision = guard.revision.wrapping_add(1);
 }
 
-async fn apply_snapshots(
-    app: &AppHandle,
-    snapshots: Vec<ProviderSnapshot>,
-    refreshed_provider_id: Option<&str>,
-) -> DashboardPayload {
+/// Combines a fresh result with what is on screen. A failed fetch keeps the last good
+/// reading (with its age in `last_ok_at`) instead of blanking the card.
+fn merge_provider_snapshot(
+    previous: Option<&ProviderSnapshot>,
+    mut fresh: ProviderSnapshot,
+    now: DateTime<Utc>,
+) -> ProviderSnapshot {
+    if fresh.status == "ok" {
+        fresh.last_ok_at = Some(fresh.updated_at.clone());
+        return fresh;
+    }
+    let Some(prev) = previous else {
+        return fresh;
+    };
+    fresh.last_ok_at = prev
+        .last_ok_at
+        .clone()
+        .or_else(|| (prev.status == "ok").then(|| prev.updated_at.clone()));
+    if fresh.last_ok_at.is_none() {
+        return fresh;
+    }
+    if fresh.groups.is_empty() {
+        fresh.groups = prev.groups.clone();
+        for bucket in fresh.groups.iter_mut().flat_map(|g| g.buckets.iter_mut()) {
+            // A reading from before the reset says nothing about the new cycle
+            let reset_passed = bucket
+                .reset_time
+                .as_deref()
+                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                .is_some_and(|dt| dt.with_timezone(&Utc) <= now);
+            bucket.expired |= reset_passed;
+        }
+    }
+    if fresh.metrics.is_empty() {
+        fresh.metrics = prev.metrics.clone();
+    }
+    if fresh.daily_activity.is_empty() {
+        fresh.daily_activity = prev.daily_activity.clone();
+    }
+    fresh
+}
+
+fn commit_provider_snapshot(inner: &mut SharedInner, fresh: ProviderSnapshot) {
+    let slot = inner.providers.iter().position(|p| p.id == fresh.id);
+    let merged = merge_provider_snapshot(slot.map(|i| &inner.providers[i]), fresh, Utc::now());
+    match slot {
+        Some(i) => inner.providers[i] = merged,
+        None => inner.providers.push(merged),
+    }
+    inner.providers =
+        order_and_filter_providers(std::mem::take(&mut inner.providers), &inner.settings);
+    inner.revision = inner.revision.wrapping_add(1);
+}
+
+/// Seconds to wait before retrying a failing provider in the background. One failure is
+/// retried on the normal schedule, then the wait doubles up to 10 minutes.
+fn failure_backoff_secs(base_interval: u64, failures: u32) -> u64 {
+    if failures < 2 {
+        return 0;
+    }
+    base_interval
+        .saturating_mul(1u64 << (failures - 1).min(6))
+        .min(base_interval.max(600))
+}
+
+/// Fetches one provider and commits the result. Holding the provider's lock from fetch to
+/// commit means an older result can never replace a newer one.
+async fn refresh_provider(app: &AppHandle, provider: &dyn UsageProvider, settings: &AppSettings) {
+    let state = app.state::<AppState>();
+    let _provider_guard = match state.provider_locks.get(provider.id()) {
+        Some(lock) => Some(lock.lock().await),
+        None => None,
+    };
+    let fresh = provider.fetch(settings).await;
+    let mut guard = state.inner.lock().await;
+    if fresh.status == "ok" {
+        guard.provider_failures.remove(provider.id());
+    } else {
+        let count = guard
+            .provider_failures
+            .get(provider.id())
+            .map_or(0, |f| f.count);
+        guard.provider_failures.insert(
+            provider.id().to_string(),
+            ProviderFailure {
+                count: count.saturating_add(1),
+                last_at: Instant::now(),
+            },
+        );
+    }
+    commit_provider_snapshot(&mut guard, fresh);
+}
+
+/// Records history, sends alerts and saves state for the providers in `fresh_ids`, whose
+/// snapshots are already in `inner`. `full_poll` also evaluates Vault reminders.
+async fn finish_refresh(app: &AppHandle, fresh_ids: &[String], full_poll: bool) -> DashboardPayload {
     let state = app.state::<AppState>();
     let now_utc = Utc::now();
     let now_str = now_utc.to_rfc3339();
     let mut alerts_to_send: Vec<(String, String, SoundCue)> = Vec::new();
     apply_due_manual_resets(&state, now_utc).await;
+    let commit_guard = state.commit_lock.lock().await;
     let (
         storage_handle,
         history_delta_to_save,
@@ -1447,19 +1558,16 @@ async fn apply_snapshots(
     ) = {
         let mut guard = state.inner.lock().await;
         guard.revision = guard.revision.wrapping_add(1);
-        guard.providers = snapshots.clone();
         guard.last_poll_at = Some(now_str.clone());
 
         // Only record history and evaluate alerts against providers that were freshly fetched
         // on this poll (prevents fast-path Claude refreshes from acting on stale AGY/Codex data).
-        let fresh_snapshots: Vec<ProviderSnapshot> = match refreshed_provider_id {
-            Some(pid) => snapshots
-                .iter()
-                .filter(|p| p.id == pid)
-                .cloned()
-                .collect(),
-            None => snapshots.clone(),
-        };
+        let fresh_snapshots: Vec<ProviderSnapshot> = guard
+            .providers
+            .iter()
+            .filter(|p| fresh_ids.contains(&p.id))
+            .cloned()
+            .collect();
 
         let mut history_clone = std::mem::take(&mut guard.history);
         let delta = AppStorage::record_snapshot_history(&mut history_clone, &fresh_snapshots);
@@ -1535,7 +1643,7 @@ async fn apply_snapshots(
             settings_copy.notifications_enabled = false;
         }
         let manual_copy = guard.manual_services.clone();
-        let expiring_all = if refreshed_provider_id.is_none() {
+        let expiring_all = if full_poll {
             collect_all_expiring_quotas(&fresh_snapshots, &manual_copy, &settings_copy, now_utc)
         } else {
             collect_all_expiring_quotas(&fresh_snapshots, &[], &settings_copy, now_utc)
@@ -1633,9 +1741,11 @@ async fn apply_snapshots(
     if let Some(checkins) = checkins_to_save {
         let _ = storage_handle.save_stale_checkins_async(checkins).await;
     }
+    let snapshots = cached_snap_to_save.providers.clone();
     let _ = storage_handle
         .save_last_snapshot_async(cached_snap_to_save)
         .await;
+    drop(commit_guard);
 
     update_tray_appearance(
         app,
@@ -1884,19 +1994,29 @@ async fn poll_once_inner(app: &AppHandle, force_diagnostics: bool) -> DashboardP
         let state = app.state::<AppState>();
         let _flight_guard = state.poll_lock.lock().await;
 
-        let (settings_snapshot, mut existing_snapshots, manual_snapshot, tray_handles) = {
+        let window_visible = state.window_visible.load(Ordering::Acquire);
+        let (settings_snapshot, backing_off) = {
             let guard = state.inner.lock().await;
-            (
-                guard.settings.clone(),
-                guard.providers.clone(),
-                guard.manual_services.clone(),
-                guard.tray_handles.clone(),
-            )
+            // Manual refreshes and an open window always retry right away
+            let use_backoff =
+                !force_diagnostics && guard.settings.smart_polling_enabled && !window_visible;
+            let base = guard.settings.poll_interval_secs.max(15);
+            let backing_off: HashSet<String> = guard
+                .provider_failures
+                .iter()
+                .filter(|(_, f)| {
+                    use_backoff
+                        && f.last_at.elapsed().as_secs() < failure_backoff_secs(base, f.count)
+                })
+                .map(|(id, _)| id.clone())
+                .collect();
+            (guard.settings.clone(), backing_off)
         };
 
         let live_providers: Vec<_> = build_live_providers()
             .into_iter()
             .filter(|p| !settings_snapshot.hidden_providers.iter().any(|h| h == p.id()))
+            .filter(|p| !backing_off.contains(p.id()))
             .collect();
 
         let diag_handle = if force_diagnostics {
@@ -1917,70 +2037,73 @@ async fn poll_once_inner(app: &AppHandle, force_diagnostics: bool) -> DashboardP
         let mut join_set = JoinSet::new();
         for provider in live_providers {
             let cfg = settings_snapshot.clone();
-            join_set.spawn(async move { provider.fetch(&cfg).await });
+            let app = app.clone();
+            join_set.spawn(async move {
+                refresh_provider(&app, provider.as_ref(), &cfg).await;
+                provider.id().to_string()
+            });
         }
 
         let total_expected = join_set.len();
-        let mut completed = 0usize;
+        let mut fresh_ids: Vec<String> = Vec::with_capacity(total_expected + 2);
         while let Some(res) = join_set.join_next().await {
-            completed += 1;
-            if let Ok(snap) = res {
-                let pid = snap.id.clone();
-                if let Some(slot) = existing_snapshots.iter_mut().find(|p| p.id == pid) {
-                    *slot = snap;
-                } else {
-                    existing_snapshots.push(snap);
-                }
-                existing_snapshots =
-                    order_and_filter_providers(existing_snapshots, &settings_snapshot);
+            let Ok(pid) = res else { continue };
+            fresh_ids.push(pid);
 
-                // Emit lightweight progressive UI update ONLY when flyout is visible
-                if completed < total_expected {
-                    {
-                        let mut guard = state.inner.lock().await;
-                        guard.providers = existing_snapshots.clone();
-                        guard.revision = guard.revision.wrapping_add(1);
-                    }
-                    update_tray_appearance(
-                        app,
-                        &existing_snapshots,
-                        &manual_snapshot,
-                        &settings_snapshot,
-                        &tray_handles,
-                    );
-                    if state.window_visible.load(Ordering::Acquire) {
-                        let partial_payload = state.build_payload(app).await;
-                        let _ = app.emit(EVENT_STATE_UPDATED, &partial_payload);
-                    } else {
-                        state.pending_ui_sync.store(true, Ordering::Release);
-                    }
+            // Emit lightweight progressive UI update ONLY when flyout is visible
+            if fresh_ids.len() < total_expected {
+                let (providers, manual, settings, tray_handles) = {
+                    let guard = state.inner.lock().await;
+                    (
+                        guard.providers.clone(),
+                        guard.manual_services.clone(),
+                        guard.settings.clone(),
+                        guard.tray_handles.clone(),
+                    )
+                };
+                update_tray_appearance(app, &providers, &manual, &settings, &tray_handles);
+                if state.window_visible.load(Ordering::Acquire) {
+                    let partial_payload = state.build_payload(app).await;
+                    let _ = app.emit(EVENT_STATE_UPDATED, &partial_payload);
+                } else {
+                    state.pending_ui_sync.store(true, Ordering::Release);
                 }
             }
         }
 
-        // Remove stale optional API balance cards before appending freshly fetched ones
-        existing_snapshots.retain(|p| p.id != "deepseek-api" && p.id != "openrouter-api");
         if let Ok(mut fetched) = balances_handle.await {
             let peaks_to_save = {
                 let mut guard = state.inner.lock().await;
+                // Drop cards whose API key was removed
+                guard.providers.retain(|p| {
+                    !matches!(p.id.as_str(), "deepseek-api" | "openrouter-api")
+                        || fetched.iter().any(|f| f.snapshot.id == p.id)
+                });
                 let mut changed = false;
                 for fetch in &mut fetched {
                     changed |= apply_balance_peak(fetch, &mut guard.balance_peaks);
+                }
+                for fetch in fetched {
+                    fresh_ids.push(fetch.snapshot.id.clone());
+                    commit_provider_snapshot(&mut guard, fetch.snapshot);
                 }
                 changed.then(|| (guard.storage.clone(), guard.balance_peaks.clone()))
             };
             if let Some((storage, peaks)) = peaks_to_save {
                 let _ = storage.save_balance_peaks_async(peaks).await;
             }
-            existing_snapshots.extend(fetched.into_iter().map(|f| f.snapshot));
         }
 
+        let any_failing = {
+            let guard = state.inner.lock().await;
+            guard.providers.iter().any(|s| s.status != "ok")
+        };
         if let Some(dh) = diag_handle {
             if let Ok(diags) = dh.await {
                 let mut guard = state.inner.lock().await;
                 guard.cli_diagnostics = diags;
             }
-        } else if existing_snapshots.iter().any(|s| s.status != "ok") {
+        } else if any_failing {
             let cfg_for_diag = settings_snapshot.clone();
             if let Ok(diags) =
                 tokio::task::spawn_blocking(move || collect_cli_diagnostics(&cfg_for_diag)).await
@@ -1990,9 +2113,8 @@ async fn poll_once_inner(app: &AppHandle, force_diagnostics: bool) -> DashboardP
             }
         }
 
-        existing_snapshots = order_and_filter_providers(existing_snapshots, &settings_snapshot);
-        // Single atomic batch commit: 1 last_snapshot.json fsync, 1 grouped alert batch, 1 sound cue
-        apply_snapshots(app, existing_snapshots, None).await
+        // Single batch commit: 1 last_snapshot.json write, 1 grouped alert batch, 1 sound cue
+        finish_refresh(app, &fresh_ids, true).await
     };
 
     // Spawn linked manual API syncs detached OUTSIDE `poll_lock` so slow external APIs
@@ -2005,28 +2127,14 @@ async fn poll_once_inner(app: &AppHandle, force_diagnostics: bool) -> DashboardP
 /// Fast-path refresh for a single provider (e.g. Claude statusline telemetry update
 /// or per-provider refresh button) without re-running other CLIs.
 pub async fn poll_single_provider(app: &AppHandle, provider_id: &str) -> DashboardPayload {
-    let state = app.state::<AppState>();
-    let _flight_guard = state.poll_lock.lock().await;
-
-    let (settings_snapshot, mut existing) = {
-        let guard = state.inner.lock().await;
-        (guard.settings.clone(), guard.providers.clone())
-    };
-
+    let settings_snapshot = app.state::<AppState>().inner.lock().await.settings.clone();
     if let Some(provider) = build_live_providers()
         .into_iter()
         .find(|p| p.id() == provider_id)
     {
-        let updated = provider.fetch(&settings_snapshot).await;
-        if let Some(slot) = existing.iter_mut().find(|p| p.id == provider_id) {
-            *slot = updated;
-        } else {
-            existing.push(updated);
-        }
+        refresh_provider(app, provider.as_ref(), &settings_snapshot).await;
     }
-
-    existing = order_and_filter_providers(existing, &settings_snapshot);
-    apply_snapshots(app, existing, Some(provider_id)).await
+    finish_refresh(app, &[provider_id.to_string()], false).await
 }
 
 /// Zero-polling native OS file watcher (FSEvents on macOS, ReadDirectoryChangesW on
@@ -2192,9 +2300,10 @@ pub fn spawn_background_poller(app: AppHandle) {
                 let guard = state.inner.lock().await;
                 let now_utc = Utc::now();
                 let warn_frac = (guard.settings.warn_threshold_pct as f64 / 100.0).clamp(0.05, 0.95);
+                // Failing providers have their own backoff and must not keep healthy ones busy
                 let any_low_or_soon = guard.providers.iter().any(|p| {
-                    p.status != "ok"
-                        || p.groups.iter().flat_map(|g| g.buckets.iter()).any(|b| {
+                    p.status == "ok"
+                        && p.groups.iter().flat_map(|g| g.buckets.iter()).any(|b| {
                             if !b.has_reading() {
                                 return false;
                             }
@@ -2250,6 +2359,45 @@ pub fn spawn_background_poller(app: AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failing_provider_backs_off_but_never_beyond_ten_minutes() {
+        let waits: Vec<u64> = (0..8).map(|n| failure_backoff_secs(60, n)).collect();
+        assert_eq!(waits, [0, 0, 120, 240, 480, 600, 600, 600]);
+        assert_eq!(failure_backoff_secs(900, 5), 900, "never faster than the base interval");
+    }
+
+    #[test]
+    fn failed_fetch_keeps_the_last_good_reading() {
+        let now = Utc::now();
+        let later = (now + ChronoDuration::hours(3)).to_rfc3339();
+        let mut good = make_provider("codex", "Codex", "codex-5h", "5h", 0.42, Some(later));
+        good.updated_at = "t-good".to_string();
+        let good = merge_provider_snapshot(None, good, now);
+
+        let mut failed = make_provider("codex", "Codex", "x", "5h", 0.0, None);
+        failed.status = "error".to_string();
+        failed.groups.clear();
+        failed.updated_at = "t-fail".to_string();
+
+        let first = merge_provider_snapshot(Some(&good), failed.clone(), now);
+        // The time of the good reading survives repeated failures
+        let second = merge_provider_snapshot(Some(&first), failed.clone(), now);
+        for merged in [&first, &second] {
+            assert_eq!(merged.status, "error");
+            assert_eq!(merged.last_ok_at.as_deref(), Some("t-good"));
+            assert_eq!(merged.groups[0].buckets[0].remaining_fraction, 0.42);
+            assert!(!merged.groups[0].buckets[0].expired);
+        }
+        assert_eq!(lowest_bucket_in(&[second.clone()], None), None, "old readings stay off the tray");
+
+        let after_reset =
+            merge_provider_snapshot(Some(&second), failed.clone(), now + ChronoDuration::hours(4));
+        assert!(after_reset.groups[0].buckets[0].expired);
+
+        assert!(merge_provider_snapshot(None, failed, now).last_ok_at.is_none());
+    }
+
     use crate::models::QuotaGroup;
     use chrono::{Duration as ChronoDuration, TimeZone};
 
@@ -2457,6 +2605,7 @@ mod tests {
             }],
             metrics: Vec::new(),
             daily_activity: Vec::new(),
+            last_ok_at: None,
             updated_at: Utc::now().to_rfc3339(),
         }
     }

@@ -39,7 +39,7 @@ use crate::monitor::{
 };
 use crate::providers::balances::{LIVE_DEEPSEEK_KEY_ID, LIVE_OPENROUTER_KEY_ID};
 use crate::providers::claude::{
-    install_bridge_plugin, remove_bridge_plugin, upgrade_bridge_plugin_if_outdated,
+    flush_jsonl_cache, install_bridge_plugin, remove_bridge_plugin, upgrade_bridge_plugin_if_outdated,
 };
 use crate::providers::codex::{shutdown_codex_client, shutdown_codex_client_sync};
 use crate::providers::manual_sync::{delete_api_key, has_api_key, store_api_key};
@@ -1104,6 +1104,8 @@ async fn update_settings(
     }
 
     if path_changed {
+        // A corrected path deserves an immediate retry
+        state.inner.lock().await.provider_failures.clear();
         invalidate_cli_cache();
         let cfg_for_diag = cleaned.clone();
         if let Ok(diags) =
@@ -2776,6 +2778,7 @@ pub fn run() {
     app.run(|app_handle, event| match event {
         RunEvent::Exit => {
             cleanup_sound();
+            flush_jsonl_cache();
             shutdown_codex_client_sync();
         }
         #[cfg(target_os = "macos")]
