@@ -42,6 +42,7 @@ import {
   formatHoursShort,
   formatLocalResetClock,
   getHealthColor,
+  formatRelativeTime,
   getHealthColorHex,
   hasReading,
 } from "../utils/format";
@@ -337,6 +338,7 @@ const BucketCard: React.FC<{
       hoursUntilReset !== null &&
       stats.estimatedHoursLeft < hoursUntilReset;
 
+    const sparkTimes = stats?.sparkline.length ? stats.sparklineTs : undefined;
     const sparkPoints = useMemo(
       () =>
         stats && stats.sparkline.length > 0
@@ -378,8 +380,9 @@ const BucketCard: React.FC<{
         <div className="analytics-spark-large">
           <Sparkline
             points={sparkPoints}
+            times={sparkTimes}
             color={sparkColor}
-            width={useCompactSegs ? 156 : 360}
+            width={360}
             height={38}
             burnRatePctPerHr={burnRate}
             hoursUntilReset={hoursUntilReset}
@@ -501,6 +504,7 @@ const BucketCard: React.FC<{
             >
               <Sparkline
                 points={sparkPoints}
+                times={sparkTimes}
                 color={sparkColor}
                 width={64}
                 height={20}
@@ -625,6 +629,7 @@ const BucketCard: React.FC<{
           >
             <Sparkline
               points={sparkPoints}
+              times={sparkTimes}
               color={sparkColor}
               burnRatePctPerHr={burnRate}
               hoursUntilReset={hoursUntilReset}
@@ -856,7 +861,9 @@ export const LiveProvidersTab: React.FC<LiveProvidersTabProps> = ({
           );
 
           const subText = isError
-            ? "Offline"
+            ? p.lastOkAt
+              ? formatRelativeTime(p.lastOkAt, nowMs)
+              : "Offline"
             : maxBurn >= 3.0
               ? `-${maxBurn.toFixed(1)}%/h`
               : nearestReset
@@ -984,12 +991,15 @@ export const LiveProvidersTab: React.FC<LiveProvidersTabProps> = ({
 
       {renderedProviders.map((provider) => {
         const isOk = provider.status === "ok";
+        // A failing provider keeps showing its last good reading, clearly marked as old
+        const isStale = !isOk && Boolean(provider.lastOkAt);
+        const hasData = isOk || isStale;
         const isCardRefreshing =
           refreshing || refreshingProviderId === provider.id;
         return (
           <section
             key={provider.id}
-            className={`provider-panel ${isBento ? "is-bento" : ""}`}
+            className={`provider-panel ${isBento ? "is-bento" : ""} ${isStale ? "is-stale" : ""}`}
             style={
               { "--prov-accent": provider.accentColor } as React.CSSProperties
             }
@@ -1031,10 +1041,14 @@ export const LiveProvidersTab: React.FC<LiveProvidersTabProps> = ({
             </div>
 
             {!isOk && (
-              <div className="error-banner">
+              <div className={`error-banner ${isStale ? "is-slim" : ""}`}>
                 <AlertTriangle size={15} />
                 <div className="error-text">
-                  <strong>Unable to fetch {provider.name} usage</strong>
+                  <strong>
+                    {provider.lastOkAt
+                      ? `Can't refresh · showing data from ${formatRelativeTime(provider.lastOkAt, nowMs)}`
+                      : `Unable to fetch ${provider.name} usage`}
+                  </strong>
                   <span>{provider.error ?? "Unknown error"}</span>
                   <div className="error-quick-actions">
                     <button
@@ -1080,7 +1094,7 @@ export const LiveProvidersTab: React.FC<LiveProvidersTabProps> = ({
               </div>
             )}
 
-            {isOk && provider.metrics.length > 0 && (
+            {hasData && provider.metrics.length > 0 && (
               <div
                 className={`metric-chip-grid ${isBento ? "is-bento" : ""}`}
               >
@@ -1095,7 +1109,7 @@ export const LiveProvidersTab: React.FC<LiveProvidersTabProps> = ({
               </div>
             )}
 
-            {isOk && provider.dailyActivity.length > 0 && (
+            {hasData && provider.dailyActivity.length > 0 && (
               <DailyActivityBars
                 points={provider.dailyActivity}
                 accentColor={provider.accentColor}
@@ -1103,7 +1117,7 @@ export const LiveProvidersTab: React.FC<LiveProvidersTabProps> = ({
               />
             )}
 
-            {isOk &&
+            {hasData &&
               provider.groups.map((group) => {
                 const useTwoCol = isBento && group.buckets.length >= 2;
                 return (

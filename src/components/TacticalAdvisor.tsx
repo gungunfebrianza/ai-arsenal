@@ -15,7 +15,7 @@ import type {
 import {
   computeSafePacePctPerHr,
   formatHoursShort,
-  hasReading,
+  isUsageLimit,
 } from "../utils/format";
 import { CountdownText, useMinuteClockMs } from "./ClockText";
 
@@ -132,7 +132,7 @@ export const TacticalAdvisor: React.FC<TacticalAdvisorProps> = React.memo(
       // Context-aware mode when a single provider is focused
       if (activeFilterId !== "all" && healthy.length === 1) {
         const p = healthy[0];
-        const buckets = p.groups.flatMap((g) => g.buckets).filter(hasReading);
+        const buckets = p.groups.flatMap((g) => g.buckets).filter(isUsageLimit);
         if (buckets.length === 0) {
           return {
             tone: "emerald",
@@ -183,7 +183,7 @@ export const TacticalAdvisor: React.FC<TacticalAdvisorProps> = React.memo(
         .map((p) => {
           const active = p.groups
             .flatMap((g) => g.buckets)
-            .filter(hasReading);
+            .filter(isUsageLimit);
           if (active.length === 0) return null;
           const minFrac = active.reduce(
             (acc, b) => Math.min(acc, b.remainingFraction),
@@ -203,7 +203,7 @@ export const TacticalAdvisor: React.FC<TacticalAdvisorProps> = React.memo(
       for (const p of healthy) {
         for (const g of p.groups) {
           for (const b of g.buckets) {
-            if (!hasReading(b)) continue;
+            if (!isUsageLimit(b)) continue;
             const stats = burnMap.get(b.id);
             const isHot =
               stats &&
@@ -282,7 +282,7 @@ export const TacticalAdvisor: React.FC<TacticalAdvisorProps> = React.memo(
         .map((p) => {
           const buckets = p.groups
             .flatMap((g) => g.buckets)
-            .filter(hasReading);
+            .filter(isUsageLimit);
           if (buckets.length === 0) return `${shortName(p.id, p.name)}: OK`;
           const min = Math.round(
             buckets.reduce((m, b) => Math.min(m, b.remainingFraction), 1) * 100,

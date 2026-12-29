@@ -26,10 +26,10 @@ use tauri_plugin_notification::{Action, ActionType, NotificationExt};
 use uuid::Uuid;
 
 use crate::models::{
-    AppSettings, BackupPayload, DashboardPayload, ManualService, ManualServiceInput,
+    AppSettings, BackupPayload, BackupPreview, DashboardPayload, ManualService, ManualServiceInput,
     PathValidationResult,
 };
-use crate::monitor::{
+use crate::monitor::{ImportUndo, 
     accumulate_monthly_spend, check_manual_service_alert, current_month_key,
     dispatch_notification, evaluate_manual_reminders_now, is_snoozed, local_reset_day, poll_once,
     poll_single_provider, purge_deleted_service_keys, renew_service, schedule_key_cleanup,
@@ -1818,12 +1818,138 @@ async fn export_backup_to_downloads(app: AppHandle) -> Result<String, String> {
     .map_err(|e| format!("Backup export task failed: {}", e))?
 }
 
+fn parse_backup(json_text: &str) -> Result<BackupPayload, String> {
+    serde_json::from_str(json_text).map_err(|e| format!("Invalid AI Arsenal backup JSON: {}", e))
+}
+
+/// A card's user-facing content, without fields that differ on every device or sync.
+fn comparable_service(svc: &ManualService) -> serde_json::Value {
+    serde_json::to_value(ManualService {
+        has_api_key: false,
+        last_sync_error: None,
+        last_synced_at: None,
+        updated_at: String::new(),
+        ..svc.clone()
+    })
+    .unwrap_or_default()
+}
+
+fn diff_backup(
+    current_settings: &AppSettings,
+    current_services: &[ManualService],
+    next_settings: &AppSettings,
+    next_services: &[ManualService],
+    exported_at: String,
+) -> BackupPreview {
+    let mut preview = BackupPreview {
+        exported_at: Some(exported_at).filter(|s| !s.trim().is_empty()),
+        added: Vec::new(),
+        removed: Vec::new(),
+        changed: Vec::new(),
+        unchanged_count: 0,
+        changed_settings: Vec::new(),
+    };
+    for next in next_services {
+        match current_services.iter().find(|c| c.id == next.id) {
+            None => preview.added.push(next.name.clone()),
+            Some(cur) if comparable_service(cur) != comparable_service(next) => {
+                preview.changed.push(next.name.clone())
+            }
+            Some(_) => preview.unchanged_count += 1,
+        }
+    }
+    preview.removed = current_services
+        .iter()
+        .filter(|c| !next_services.iter().any(|n| n.id == c.id))
+        .map(|c| c.name.clone())
+        .collect();
+
+    let (current, next) = (
+        serde_json::to_value(current_settings).unwrap_or_default(),
+        serde_json::to_value(next_settings).unwrap_or_default(),
+    );
+    if let Some(fields) = next.as_object() {
+        preview.changed_settings = fields
+            .iter()
+            // Backups never contain keys, and importing keeps the current ones
+            .filter(|(key, _)| !key.ends_with("ApiKey"))
+            .filter(|(key, value)| current.get(key.as_str()) != Some(*value))
+            .map(|(key, _)| key.clone())
+            .collect();
+    }
+    preview
+}
+
+/// Reports what importing a backup would change, without changing anything.
+#[tauri::command]
+async fn preview_backup_json(app: AppHandle, json_text: String) -> Result<BackupPreview, String> {
+    let backup = parse_backup(&json_text)?;
+    let exported_at = backup.exported_at.clone();
+    let (settings, services) = sanitize_backup_payload(backup)?;
+    let state = app.state::<AppState>();
+    let guard = state.inner.lock().await;
+    Ok(diff_backup(
+        &guard.settings,
+        &guard.manual_services,
+        &settings,
+        &services,
+        exported_at,
+    ))
+}
+
 #[tauri::command]
 async fn import_backup_json(app: AppHandle, json_text: String) -> Result<DashboardPayload, String> {
-    let backup: BackupPayload = serde_json::from_str(&json_text)
-        .map_err(|e| format!("Invalid AI Arsenal backup JSON: {}", e))?;
-    let (mut cleaned_settings, mut cleaned_services) = sanitize_backup_payload(backup)?;
+    let (settings, services) = sanitize_backup_payload(parse_backup(&json_text)?)?;
+    let state = app.state::<AppState>();
+    let (previous_settings, previous_services) = {
+        let guard = state.inner.lock().await;
+        (guard.settings.clone(), guard.manual_services.clone())
+    };
+    apply_backup(&app, settings, services).await?;
+    {
+        let mut guard = state.inner.lock().await;
+        guard.import_undo = Some(ImportUndo {
+            settings: previous_settings,
+            services: previous_services,
+            imported_services: guard.manual_services.clone(),
+        });
+    }
+    Ok(state.build_payload(&app).await)
+}
 
+/// Puts back the settings and Vault from before the last import.
+#[tauri::command]
+async fn undo_backup_import(app: AppHandle) -> Result<DashboardPayload, String> {
+    let state = app.state::<AppState>();
+    let undo = {
+        let mut guard = state.inner.lock().await;
+        let undo = guard
+            .import_undo
+            .take()
+            .ok_or_else(|| "There is no import to undo.".to_string())?;
+        let edited = undo.imported_services.len() != guard.manual_services.len()
+            || undo
+                .imported_services
+                .iter()
+                .zip(&guard.manual_services)
+                .any(|(a, b)| comparable_service(a) != comparable_service(b));
+        if edited {
+            return Err(
+                "The Vault changed after the import, so undoing would discard those edits."
+                    .to_string(),
+            );
+        }
+        undo
+    };
+    apply_backup(&app, undo.settings, undo.services).await
+}
+
+/// Replaces settings and Vault together, rolling back if either can't be saved.
+async fn apply_backup(
+    app: &AppHandle,
+    mut cleaned_settings: AppSettings,
+    mut cleaned_services: Vec<ManualService>,
+) -> Result<DashboardPayload, String> {
     // Probe OS Keychain status off-lock on a blocking pool thread
     let ids_to_probe: Vec<String> = cleaned_services
         .iter()
@@ -1865,7 +1991,7 @@ async fn import_backup_json(app: AppHandle, json_text: String) -> Result<Dashboa
 
     if shortcut_changed {
         if swap_global_shortcut(
-            &app,
+            app,
             prev_shortcut.as_deref(),
             cleaned_settings.global_shortcut.as_deref(),
         )
@@ -1879,7 +2005,7 @@ async fn import_backup_json(app: AppHandle, json_text: String) -> Result<Dashboa
     // Persist both files off-lock with rollback if the second write fails
     if let Err(err) = storage.save_settings_async(cleaned_settings.clone()).await {
         if shortcut_changed {
-            let _ = register_global_shortcut(&app, prev_shortcut.as_deref());
+            let _ = register_global_shortcut(app, prev_shortcut.as_deref());
         }
         return Err(err);
     }
@@ -1889,7 +2015,7 @@ async fn import_backup_json(app: AppHandle, json_text: String) -> Result<Dashboa
     {
         let _ = storage.save_settings_async(prev_settings).await;
         if shortcut_changed {
-            let _ = register_global_shortcut(&app, prev_shortcut.as_deref());
+            let _ = register_global_shortcut(app, prev_shortcut.as_deref());
         }
         return Err(err);
     }
@@ -1909,6 +2035,7 @@ async fn import_backup_json(app: AppHandle, json_text: String) -> Result<Dashboa
         tray_handles,
         reminders_to_save,
         checkins_to_save,
+        dropped_keys,
     ) = {
         let mut guard = state.inner.lock().await;
         let reminder_activated =
@@ -1936,6 +2063,12 @@ async fn import_backup_json(app: AppHandle, json_text: String) -> Result<Dashboa
         let valid_raw_ids: std::collections::HashSet<String> =
             cleaned_services.iter().map(|s| s.id.clone()).collect();
 
+        let dropped_keys: Vec<String> = guard
+            .manual_services
+            .iter()
+            .filter(|s| s.has_api_key && !valid_raw_ids.contains(&s.id))
+            .map(|s| s.id.clone())
+            .collect();
         guard.settings = cleaned_settings.clone();
         guard.manual_services = cleaned_services;
         // Prune alert, reminder, and check-in state for any manual services that no longer exist
@@ -1963,6 +2096,7 @@ async fn import_backup_json(app: AppHandle, json_text: String) -> Result<Dashboa
                 .then(|| guard.reset_reminders_sent.clone()),
             (guard.stale_checkins_sent.len() != chk_before)
                 .then(|| guard.stale_checkins_sent.clone()),
+            dropped_keys,
         )
     };
 
@@ -1983,7 +2117,7 @@ async fn import_backup_json(app: AppHandle, json_text: String) -> Result<Dashboa
             }
             if height_changed {
                 apply_window_height_preset(&window, &cleaned_settings.window_height_preset);
-                let resolved_rect = resolve_tray_rect(&app, None);
+                let resolved_rect = resolve_tray_rect(app, None);
                 position_flyout_window(&window, resolved_rect);
             }
         }
@@ -2000,18 +2134,19 @@ async fn import_backup_json(app: AppHandle, json_text: String) -> Result<Dashboa
         }
     }
     update_tray_appearance(
-        &app,
+        app,
         &providers_snapshot,
         &manual_snapshot,
         &cleaned_settings,
         &tray_handles,
     );
-    evaluate_manual_reminders_now(&app).await;
+    schedule_key_cleanup(app, dropped_keys);
+    evaluate_manual_reminders_now(app).await;
     if should_repoll {
         state.poll_trigger.notify_one();
     }
 
-    Ok(state.build_payload(&app).await)
+    Ok(state.build_payload(app).await)
 }
 
 #[tauri::command]
@@ -2757,7 +2892,9 @@ pub fn run() {
             sync_manual_service_now,
             export_backup_json,
             export_backup_to_downloads,
+            preview_backup_json,
             import_backup_json,
+            undo_backup_import,
             set_claude_bridge,
             clear_usage_history,
             restore_usage_history,
@@ -2795,6 +2932,37 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backup_preview_lists_every_kind_of_change() {
+        let svc = |id: &str, value: f64| -> ManualService {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "name": id, "subtitle": "", "iconKey": "x", "accentColor": "#fff",
+                "unit": "usd", "displayMode": "remaining", "currentValue": value, "maxValue": 50,
+                "resetLabel": null, "notes": "", "updatedAt": ""
+            }))
+            .unwrap()
+        };
+        let current = AppSettings::default();
+        let next = AppSettings {
+            theme: "cyber".to_string(),
+            ..current.clone()
+        };
+        let mut same = svc("same", 1.0);
+        same.updated_at = "later".to_string();
+        let preview = diff_backup(
+            &current,
+            &[svc("same", 1.0), svc("edited", 1.0), svc("gone", 1.0)],
+            &next,
+            &[same, svc("edited", 2.0), svc("new", 1.0)],
+            "2026-12-01T00:00:00Z".to_string(),
+        );
+        assert_eq!(preview.added, ["new"]);
+        assert_eq!(preview.removed, ["gone"]);
+        assert_eq!(preview.changed, ["edited"]);
+        assert_eq!(preview.unchanged_count, 1);
+        assert_eq!(preview.changed_settings, ["theme"]);
+    }
 
     #[test]
     fn sanitize_backup_rejects_unsupported_version() {

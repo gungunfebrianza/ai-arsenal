@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   AlertTriangle,
   Bell,
@@ -1425,7 +1426,8 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
         );
       })}
 
-      {drawerOpen && (
+      {/* Rendered on the body so the header and footer can't cover it */}
+      {drawerOpen && createPortal(
         <div className="drawer-backdrop" onClick={requestCloseDrawer}>
           <form
             className="drawer-sheet"
@@ -2036,7 +2038,8 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
               </button>
             </div>
           </form>
-        </div>
+        </div>,
+        document.body,
       )}
     </div>
   );

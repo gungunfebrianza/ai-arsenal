@@ -3,6 +3,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { createDemoPayload, isBrowserDemoMode } from "./demoData";
 import type {
   AppSettings,
+  BackupPreview,
   DashboardPayload,
   ManualService,
   ManualServiceInput,
@@ -315,6 +316,45 @@ export async function exportBackupToDownloads(): Promise<string> {
     return "C:\\Users\\demo\\Downloads\\ai-arsenal-backup-demo.json";
   }
   return invoke<string>("export_backup_to_downloads");
+}
+
+export async function previewBackupJson(
+  jsonText: string,
+): Promise<BackupPreview> {
+  if (isBrowserDemoMode()) {
+    const s = getDemoState();
+    const backup = JSON.parse(jsonText) as {
+      exportedAt?: string;
+      settings?: Partial<AppSettings>;
+      manualServices?: ManualService[];
+    };
+    const next = backup.manualServices ?? [];
+    return {
+      exportedAt: backup.exportedAt ?? null,
+      added: next
+        .filter((n) => !s.manualServices.some((c) => c.id === n.id))
+        .map((n) => n.name),
+      removed: s.manualServices
+        .filter((c) => !next.some((n) => n.id === c.id))
+        .map((c) => c.name),
+      changed: [],
+      unchangedCount: next.filter((n) =>
+        s.manualServices.some((c) => c.id === n.id),
+      ).length,
+      changedSettings: Object.entries(backup.settings ?? {})
+        .filter(([key, value]) => {
+          const current = s.settings[key as keyof AppSettings];
+          return JSON.stringify(current) !== JSON.stringify(value);
+        })
+        .map(([key]) => key),
+    };
+  }
+  return invoke<BackupPreview>("preview_backup_json", { jsonText });
+}
+
+export async function undoBackupImport(): Promise<DashboardPayload> {
+  if (isBrowserDemoMode()) return structuredClone(getDemoState());
+  return invoke<DashboardPayload>("undo_backup_import");
 }
 
 export async function importBackupJson(

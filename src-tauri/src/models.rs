@@ -190,6 +190,9 @@ pub struct BurnRateStats {
     pub percent_per_hour: f64,
     pub estimated_hours_left: Option<f64>,
     pub sparkline: Vec<f64>,
+    /// Epoch milliseconds of each `sparkline` point
+    #[serde(default)]
+    pub sparkline_ts: Vec<i64>,
     pub sample_count: usize,
 }
 
@@ -412,4 +415,17 @@ pub struct DashboardPayload {
     #[serde(default)]
     pub notices: Vec<String>,
     pub last_poll_at: Option<String>,
+}
+
+/// What importing a backup would change, shown before anything is written.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupPreview {
+    pub exported_at: Option<String>,
+    pub added: Vec<String>,
+    pub removed: Vec<String>,
+    pub changed: Vec<String>,
+    pub unchanged_count: usize,
+    /// camelCase names of settings with a different value
+    pub changed_settings: Vec<String>,
 }

@@ -48,13 +48,25 @@ def segment(data: dict[str, Any], use_color: bool) -> str | None:
         claude_dir = Path.home() / ".claude"
         target = claude_dir / "ai-arsenal-claude-telemetry.json"
         tmp = claude_dir / f"ai-arsenal-claude-telemetry.{os.getpid()}.tmp"
+        now = datetime.now(timezone.utc).isoformat()
+        # A new session has no limits until its first reply: keep the last known ones
+        rate_limits = data.get("rate_limits")
+        rate_limits_at = now
+        if not rate_limits:
+            try:
+                previous = json.loads(target.read_text(encoding="utf-8"))
+                rate_limits = previous.get("rate_limits")
+                rate_limits_at = previous.get("rate_limits_at") or previous.get("updated_at")
+            except Exception:
+                rate_limits = None
         payload = {
-            "updated_at": datetime.now(timezone.utc).isoformat(),
+            "updated_at": now,
             "session_id": data.get("session_id"),
             "model": data.get("model"),
             "cost": data.get("cost"),
             "context_window": data.get("context_window"),
-            "rate_limits": data.get("rate_limits"),
+            "rate_limits": rate_limits,
+            "rate_limits_at": rate_limits_at if rate_limits else None,
         }
         tmp.write_text(json.dumps(payload), encoding="utf-8")
         for attempt in range(3):
@@ -81,6 +93,8 @@ struct ClaudeTelemetryFile {
     cost: Option<ClaudeCost>,
     context_window: Option<ClaudeContextWindow>,
     rate_limits: Option<ClaudeRateLimits>,
+    /// When `rate_limits` were reported. Missing in files from older bridge versions.
+    rate_limits_at: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -863,6 +877,60 @@ fn build_claude_bucket(
     })
 }
 
+/// How long a reported limit counts as live. Claude Code only reports while it is in use.
+const LIVE_TELEMETRY_MINS: i64 = 15;
+
+fn describe_age(age: Duration) -> String {
+    let mins = age.num_minutes().max(0);
+    if mins < 60 {
+        format!("{}m", mins)
+    } else if mins < 48 * 60 {
+        format!("{}h", mins / 60)
+    } else {
+        format!("{}d", mins / (24 * 60))
+    }
+}
+
+/// Badge and note for reported limits, so old numbers are never labelled live.
+fn describe_limit_freshness(
+    reported_at: Option<DateTime<Utc>>,
+    all_expired: bool,
+    now: DateTime<Utc>,
+) -> (String, Option<String>) {
+    if all_expired {
+        return (
+            "RESET READY".to_string(),
+            Some("Window reset passed · awaiting next prompt".to_string()),
+        );
+    }
+    let Some(at) = reported_at else {
+        return ("LAST KNOWN".to_string(), None);
+    };
+    let local = at.with_timezone(&Local);
+    let age = now - at;
+    if age < Duration::minutes(LIVE_TELEMETRY_MINS) {
+        return (
+            "LIVE QUOTA".to_string(),
+            Some(format!("Live via statusline · {}", local.format("%H:%M"))),
+        );
+    }
+    (
+        format!("SEEN {} AGO", describe_age(age).to_uppercase()),
+        Some(format!(
+            "Last reported {} · updates on your next prompt",
+            local.format("%b %-d, %H:%M")
+        )),
+    )
+}
+
+/// Whether Claude Code has a status line at all; without one the bridge is never run.
+fn status_line_configured() -> bool {
+    claude_home()
+        .and_then(|d| fs::read_to_string(d.join("settings.json")).ok())
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .is_some_and(|v| v.get("statusLine").is_some_and(|s| !s.is_null()))
+}
+
 async fn fetch_claude(_settings: &AppSettings) -> ProviderSnapshot {
     let now_utc = Utc::now();
     let now = now_utc.to_rfc3339();
@@ -917,8 +985,7 @@ async fn fetch_claude(_settings: &AppSettings) -> ProviderSnapshot {
     let bridge_on = is_bridge_installed();
     let mut groups: Vec<QuotaGroup> = Vec::new();
     let mut metrics: Vec<ProviderMetric> = Vec::new();
-    let mut has_live_rate_limits = false;
-    let mut all_expired = false;
+    let mut limits_badge: Option<String> = None;
 
     if let Some(ref tel) = telemetry {
         if let Some(ref rl) = tel.rate_limits {
@@ -946,21 +1013,16 @@ async fn fetch_claude(_settings: &AppSettings) -> ProviderSnapshot {
                 }
             }
             if !buckets.is_empty() {
-                has_live_rate_limits = true;
-                all_expired = buckets.iter().all(|b| b.expired);
-                let sync_note = if all_expired {
-                    Some("Window reset passed · awaiting next prompt".to_string())
-                } else {
-                    tel.updated_at
-                        .as_deref()
-                        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-                        .map(|dt| {
-                            format!(
-                                "Live via statusline · {}",
-                                dt.with_timezone(&Local).format("%H:%M")
-                            )
-                        })
-                };
+                let all_expired = buckets.iter().all(|b| b.expired);
+                let reported_at = tel
+                    .rate_limits_at
+                    .as_deref()
+                    .or(tel.updated_at.as_deref())
+                    .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                    .map(|dt| dt.with_timezone(&Utc));
+                let (badge, sync_note) =
+                    describe_limit_freshness(reported_at, all_expired, now_utc);
+                limits_badge = Some(badge);
                 groups.push(QuotaGroup {
                     id: "claude-quota".to_string(),
                     name: "Anthropic Subscription Quota".to_string(),
@@ -1016,28 +1078,35 @@ async fn fetch_claude(_settings: &AppSettings) -> ProviderSnapshot {
         ),
     });
 
-    let badge = if has_live_rate_limits {
-        if all_expired {
-            "RESET READY".to_string()
+    let has_limits = limits_badge.is_some();
+    let badge = limits_badge.unwrap_or_else(|| {
+        if bridge_on {
+            "WAITING".to_string()
         } else {
-            "LIVE QUOTA".to_string()
+            "LOCAL LOGS".to_string()
         }
-    } else if bridge_on {
-        "BRIDGE READY".to_string()
-    } else {
-        "LOCAL LOGS".to_string()
-    };
+    });
 
-    let description = if has_live_rate_limits {
+    let description = if has_limits {
         None
-    } else if bridge_on {
+    } else if !bridge_on {
         Some(
-            "Statusline bridge is armed — your exact 5h & 7d Claude quota bars will populate automatically on your next Claude Code prompt."
+            "Showing 5h & 7d activity from local logs. For exact quota bars, link the statusline bridge. It needs Claude Code's statusline-toolkit plugin."
+                .to_string(),
+        )
+    } else if telemetry.is_some() {
+        Some(
+            "The bridge is working, but Claude Code hasn't reported plan limits yet. They appear on Pro and Max plans after the first reply in a session."
+                .to_string(),
+        )
+    } else if status_line_configured() {
+        Some(
+            "The bridge is linked but hasn't received anything yet. Send a prompt in Claude Code. If this stays, check that your status line uses the statusline-toolkit plugin."
                 .to_string(),
         )
     } else {
         Some(
-            "Showing local 5h/7d session activity from ~/.claude/projects. Enable the statusline bridge for exact Anthropic 5h & 7d % quota bars."
+            "The bridge is linked, but Claude Code has no status line set up, so nothing can reach it. Install the statusline-toolkit plugin in Claude Code, then send a prompt."
                 .to_string(),
         )
     };
@@ -1048,7 +1117,7 @@ async fn fetch_claude(_settings: &AppSettings) -> ProviderSnapshot {
         kind: "live".to_string(),
         status: "ok".to_string(),
         badge: Some(badge),
-        source_label: Some(if has_live_rate_limits {
+        source_label: Some(if has_limits {
             "Statusline bridge + incremental logs".to_string()
         } else {
             "Incremental ~/.claude/projects logs".to_string()
@@ -1080,6 +1149,51 @@ impl UsageProvider for ClaudeProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_limits_are_not_labelled_live() {
+        let now = Utc::now();
+        let badge = |mins| describe_limit_freshness(Some(now - Duration::minutes(mins)), false, now).0;
+        assert_eq!(badge(2), "LIVE QUOTA");
+        assert_eq!(badge(20), "SEEN 20M AGO");
+        assert_eq!(badge(5 * 60), "SEEN 5H AGO");
+        assert_eq!(badge(3 * 24 * 60), "SEEN 3D AGO");
+        assert_eq!(describe_limit_freshness(None, false, now).0, "LAST KNOWN");
+        assert_eq!(describe_limit_freshness(Some(now), true, now).0, "RESET READY");
+    }
+
+    /// Runs the real bridge script against a scratch home directory.
+    #[test]
+    fn bridge_keeps_known_limits_when_a_new_session_has_none() {
+        let python = if cfg!(windows) { "python" } else { "python3" };
+        let home = std::env::temp_dir().join(format!("ai-arsenal-bridge-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(home.join(".claude")).unwrap();
+        fs::write(home.join("bridge.py"), BRIDGE_PLUGIN_SOURCE).unwrap();
+        let script = r#"
+import bridge
+bridge.segment({"rate_limits": {"five_hour": {"used_percentage": 40}}}, False)
+import json, pathlib
+f = pathlib.Path.home() / ".claude" / "ai-arsenal-claude-telemetry.json"
+first = json.loads(f.read_text())
+bridge.segment({"session_id": "new"}, False)
+second = json.loads(f.read_text())
+assert second["session_id"] == "new"
+assert second["rate_limits"] == first["rate_limits"]
+assert second["rate_limits_at"] == first["rate_limits_at"]
+"#;
+        let output = std::process::Command::new(python)
+            .args(["-c", script])
+            .current_dir(&home)
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .output();
+        let _ = fs::remove_dir_all(&home);
+        let Ok(output) = output else {
+            eprintln!("skipped: {} is not available", python);
+            return;
+        };
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    }
 
     #[test]
     fn jsonl_cache_is_saved_at_most_once_a_minute_and_on_exit() {

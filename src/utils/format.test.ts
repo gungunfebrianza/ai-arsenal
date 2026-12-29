@@ -11,6 +11,7 @@ import {
   getHealthColor,
   getHealthColorHex,
   hasReading,
+  sparklineOffsets,
 } from "./format";
 
 describe("format utilities", () => {
@@ -152,10 +153,19 @@ describe("format utilities", () => {
       name: "5h",
       window: "5h",
       remainingFraction: 0,
+      description: null,
+      resetTime: null,
       expired: false,
     };
     expect(hasReading(bucket)).toBe(true);
     expect(hasReading({ ...bucket, unknown: true })).toBe(false);
     expect(hasReading({ ...bucket, expired: true })).toBe(false);
+  });
+
+  it("places sparkline points by time, with an even fallback", () => {
+    expect(sparklineOffsets(3, [0, 10, 100])).toEqual([0, 0.1, 1]);
+    expect(sparklineOffsets(3)).toEqual([0, 0.5, 1]);
+    expect(sparklineOffsets(2, [5, 5])).toEqual([0, 1]);
+    expect(sparklineOffsets(3, [1, 2])).toEqual([0, 0.5, 1]);
   });
 });

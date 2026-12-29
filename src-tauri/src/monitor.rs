@@ -72,6 +72,13 @@ pub struct TrayMenuHandles {
     pub snooze_item: Option<CheckMenuItem<Wry>>,
 }
 
+pub struct ImportUndo {
+    pub settings: AppSettings,
+    pub services: Vec<ManualService>,
+    /// The Vault as imported, to detect later edits that an undo would discard
+    pub imported_services: Vec<ManualService>,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct ProviderFailure {
     pub count: u32,
@@ -85,6 +92,8 @@ pub struct SharedInner {
     pub manual_services: Vec<ManualService>,
     pub history: Vec<HistorySample>,
     pub last_cleared_history: Option<Vec<HistorySample>>,
+    /// State from before the last backup import, for its Undo button
+    pub import_undo: Option<ImportUndo>,
     /// Data-loading problems to show in the UI until dismissed
     pub notices: Vec<String>,
     pub balance_peaks: HashMap<String, f64>,
@@ -196,6 +205,7 @@ impl AppState {
                 manual_services,
                 history,
                 last_cleared_history: None,
+                import_undo: None,
                 notices: [settings_notice, vault_notice].into_iter().flatten().collect(),
                 balance_peaks,
                 provider_failures: HashMap::new(),
@@ -1029,8 +1039,8 @@ fn lowest_bucket_in(providers: &[ProviderSnapshot], provider_filter: Option<&str
         .flat_map(|p| p.groups.iter())
         .flat_map(|g| g.buckets.iter())
         .filter(|b| b.has_reading())
-        // Exclude synthetic prepaid API balance ref-scale ratios from overall `lowest_all`
-        .filter(|b| provider_filter.is_some() || b.window != "prepaid")
+        // A prepaid balance has no limit window, so its percentage isn't comparable
+        .filter(|b| b.window != "prepaid")
         .map(|b| b.remaining_fraction)
         .fold(f64::INFINITY, f64::min);
 
@@ -1039,6 +1049,12 @@ fn lowest_bucket_in(providers: &[ProviderSnapshot], provider_filter: Option<&str
     } else {
         None
     }
+}
+
+/// Whether a provider only reports a money balance, not a usage limit.
+fn provider_is_prepaid(provider: &ProviderSnapshot) -> bool {
+    let mut buckets = provider.groups.iter().flat_map(|g| g.buckets.iter()).peekable();
+    buckets.peek().is_some() && buckets.all(|b| b.window == "prepaid")
 }
 
 fn summarize_providers(providers: &[ProviderSnapshot]) -> String {
@@ -1053,11 +1069,15 @@ fn summarize_providers(providers: &[ProviderSnapshot]) -> String {
             .groups
             .iter()
             .flat_map(|g| g.buckets.iter())
-            .filter(|b| b.has_reading())
+            .filter(|b| b.has_reading() && b.window != "prepaid")
             .map(|b| b.remaining_fraction)
             .fold(f64::INFINITY, f64::min);
 
-        if min_p.is_finite() {
+        if provider_is_prepaid(provider) {
+            if let Some(ref amount) = provider.badge {
+                parts.push(format!("{}: {}", short_name, amount));
+            }
+        } else if min_p.is_finite() {
             parts.push(format!(
                 "{}: {}%",
                 short_name,
@@ -1190,7 +1210,7 @@ fn build_menu_bar_title(
                     .groups
                     .iter()
                     .flat_map(|g| g.buckets.iter())
-                    .filter(|b| b.has_reading())
+                    .filter(|b| b.has_reading() && b.window != "prepaid")
                     .map(|b| b.remaining_fraction)
                     .fold(f64::INFINITY, f64::min);
                 if min_p.is_finite() {
@@ -2359,6 +2379,18 @@ pub fn spawn_background_poller(app: AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prepaid_balances_show_money_instead_of_a_percentage() {
+        let mut deepseek = make_provider("deepseek-api", "DeepSeek", "ds", "prepaid", 0.1, None);
+        deepseek.badge = Some("$4.20".to_string());
+        let codex = make_provider("codex", "Codex", "codex-5h", "5h", 0.6, None);
+        let providers = [deepseek, codex];
+        assert_eq!(lowest_bucket_in(&providers, None), Some(0.6));
+        assert_eq!(summarize_providers(&providers), "DeepSeek: $4.20 • Codex: 60%");
+        assert_eq!(build_menu_bar_title(&providers, Some(0.6), false, "multi_summary"), "C:60");
+    }
+
 
     #[test]
     fn failing_provider_backs_off_but_never_beyond_ten_minutes() {

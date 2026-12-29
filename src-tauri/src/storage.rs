@@ -906,7 +906,7 @@ pub fn compute_burn_rates(history: &[HistorySample]) -> Vec<BurnRateStats> {
         } else {
             &points
         };
-        let sparkline = downsample_points(source, 24);
+        let (sparkline_ts, sparkline) = downsample_points(source, 24).into_iter().unzip();
 
         let recent_window: Vec<(i64, f64)> = points
             .iter()
@@ -950,6 +950,7 @@ pub fn compute_burn_rates(history: &[HistorySample]) -> Vec<BurnRateStats> {
             percent_per_hour,
             estimated_hours_left,
             sparkline,
+            sparkline_ts,
             sample_count,
         });
     }
@@ -958,25 +959,46 @@ pub fn compute_burn_rates(history: &[HistorySample]) -> Vec<BurnRateStats> {
     stats
 }
 
-fn downsample_points(points: &[(i64, f64)], max_len: usize) -> Vec<f64> {
-    if points.is_empty() {
-        return Vec::new();
+/// Picks at most `max_len` points spread evenly over time, not over sample count, so a
+/// burst of samples can't crowd out the rest. Always keeps the first and last point.
+fn downsample_points(points: &[(i64, f64)], max_len: usize) -> Vec<(i64, f64)> {
+    if points.len() <= max_len || max_len < 2 {
+        return points.to_vec();
     }
-    if points.len() <= max_len {
-        return points.iter().map(|(_, v)| *v).collect();
+    let start = points[0].0;
+    let span = (points[points.len() - 1].0 - start).max(1);
+    // One slot fewer, since the first point is kept in addition to its slot's last point
+    let slots = (max_len - 2) as i64;
+    let mut out: Vec<(i64, f64)> = vec![points[0]];
+    let mut last_slot = 0;
+    for &point in &points[1..] {
+        let slot = (point.0 - start) * slots / span;
+        if slot > last_slot || out.len() == 1 {
+            out.push(point);
+            last_slot = slot;
+        } else if let Some(last) = out.last_mut() {
+            *last = point;
+        }
     }
-    let step = (points.len() - 1) as f64 / (max_len - 1) as f64;
-    (0..max_len)
-        .map(|i| {
-            let idx = ((i as f64) * step).round() as usize;
-            points[idx.min(points.len() - 1)].1
-        })
-        .collect()
+    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn downsampling_spreads_points_over_time() {
+        // One sample an hour for a day, then a burst of 500 in the last minute
+        let mut points: Vec<(i64, f64)> = (0..24).map(|h| (h * 3_600_000, 1.0)).collect();
+        points.extend((1..=500).map(|i| (23 * 3_600_000 + i * 120, 0.5)));
+        let picked = downsample_points(&points, 24);
+        assert!(picked.len() <= 24, "{}", picked.len());
+        assert_eq!(picked[0], points[0]);
+        assert_eq!(picked.last(), points.last());
+        assert!(picked.iter().filter(|(_, v)| *v == 1.0).count() >= 20);
+        assert!(picked.windows(2).all(|w| w[0].0 < w[1].0));
+    }
 
     fn temp_storage() -> (AppStorage, PathBuf) {
         let dir = std::env::temp_dir().join(format!("ai-arsenal-test-{}", Uuid::new_v4()));

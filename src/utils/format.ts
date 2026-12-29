@@ -10,6 +10,11 @@ export function hasReading(bucket: QuotaBucket): boolean {
   return !bucket.expired && !bucket.unknown;
 }
 
+/** A current reading of a real usage window, not a prepaid money balance. */
+export function isUsageLimit(bucket: QuotaBucket): boolean {
+  return hasReading(bucket) && bucket.window !== "prepaid";
+}
+
 export function currencySymbol(currency?: string | null): string {
   if (!currency || currency === "USD") return "$";
   return currency === "CNY" ? "¥" : `${currency} `;
@@ -244,4 +249,16 @@ export function buildFleetStatusReport(
     lines.push(`• My Arsenal: ${manualBits.join(" · ")}`);
   }
   return lines.join("\n");
+}
+
+/** Horizontal position (0 to 1) of each chart point: by time when known, else evenly. */
+export function sparklineOffsets(count: number, times?: number[]): number[] {
+  const even = Array.from({ length: count }, (_, i) =>
+    count > 1 ? i / (count - 1) : 0,
+  );
+  if (!times || times.length !== count || count < 2) return even;
+  const start = times[0];
+  const span = times[count - 1] - start;
+  if (!(span > 0)) return even;
+  return times.map((ts) => Math.max(0, Math.min(1, (ts - start) / span)));
 }

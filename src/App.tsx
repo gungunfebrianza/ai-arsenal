@@ -29,6 +29,7 @@ import {
   getDashboardState,
   hideWindow,
   importBackupJson,
+  undoBackupImport,
   isWindowVisible,
   onDashboardUpdated,
   onVisibilityChanged,
@@ -91,6 +92,8 @@ interface ToastState {
   message: string;
   undoLabel?: string;
   onUndo?: () => void;
+  /** Overrides how long the toast stays. */
+  durationMs?: number;
 }
 
 const DEFAULT_SETTINGS: AppSettings = {
@@ -223,7 +226,9 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     if (!toast) return;
-    const ms = toast.onUndo ? 5500 : toast.kind === "error" ? 5000 : 3400;
+    const ms =
+      toast.durationMs ??
+      (toast.onUndo ? 5500 : toast.kind === "error" ? 5000 : 3400);
     const t = window.setTimeout(() => setToast(null), ms);
     return () => window.clearTimeout(t);
   }, [toast]);
@@ -895,13 +900,27 @@ export const App: React.FC = () => {
       try {
         const payload = await importBackupJson(jsonText);
         applyPayload(payload);
+        setToast({
+          kind: "success",
+          message: "Backup restored",
+          durationMs: 10_000,
+          onUndo: async () => {
+            setToast(null);
+            try {
+              applyPayload(await undoBackupImport());
+              reportSuccess("Import undone");
+            } catch (err) {
+              reportError(err);
+            }
+          },
+        });
         return true;
       } catch (err) {
         reportError(err);
         return false;
       }
     },
-    [applyPayload, reportError],
+    [applyPayload, reportError, reportSuccess],
   );
 
   const handlePlayTestSound = useCallback(

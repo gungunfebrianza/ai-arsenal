@@ -10,7 +10,34 @@ export function isBrowserDemoMode(): boolean {
   return new URLSearchParams(window.location.search).get("demo") === "1";
 }
 
+/** Demo data. `&offline=<provider id>` shows that provider failing after a good reading. */
 export function createDemoPayload(): DashboardPayload {
+  const payload = buildDemoPayload();
+  const offlineId = new URLSearchParams(window.location.search).get("offline");
+  const now = Date.now();
+  return {
+    ...payload,
+    providers: payload.providers.map((p) =>
+      p.id === offlineId
+        ? {
+            ...p,
+            status: "error",
+            badge: "OFFLINE",
+            error: "Timed out waiting for the CLI to answer.",
+            lastOkAt: new Date(now - 12 * 60_000).toISOString(),
+          }
+        : p,
+    ),
+    burnRates: payload.burnRates.map((b) => ({
+      ...b,
+      sparklineTs: b.sparkline.map(
+        (_, i) => now - (b.sparkline.length - 1 - i) * 22 * 60_000,
+      ),
+    })),
+  };
+}
+
+function buildDemoPayload(): DashboardPayload {
   const now = Date.now();
   const params = new URLSearchParams(window.location.search);
   const themeParam = params.get("theme") as ThemeMode | null;

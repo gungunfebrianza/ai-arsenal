@@ -1,7 +1,10 @@
 import React, { useId, useState } from "react";
+import { sparklineOffsets } from "../utils/format";
 
 interface SparklineProps {
   points: number[];
+  /** Epoch ms of each point; positions them by time instead of evenly */
+  times?: number[];
   color: string;
   width?: number;
   height?: number;
@@ -11,9 +14,20 @@ interface SparklineProps {
   hoursUntilReset?: number | null;
 }
 
+/** Clock time, with the date once the chart covers more than a day. */
+function formatPointTime(ts: number, firstTs: number): string {
+  const spansDays = Date.now() - firstTs > 86_400_000;
+  return new Date(ts).toLocaleString([], {
+    ...(spansDays ? { month: "short", day: "numeric" } : {}),
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
 export const Sparkline: React.FC<SparklineProps> = React.memo(
   ({
     points,
+    times,
     color,
     width = 116,
     height = 28,
@@ -74,8 +88,13 @@ export const Sparkline: React.FC<SparklineProps> = React.memo(
       return padY + (1 - (clamped - yMin) / yRange) * innerH;
     };
 
+    const offsets = sparklineOffsets(safePoints.length, times);
+    const timeLabels =
+      times && times.length === safePoints.length
+        ? times.map((ts) => formatPointTime(ts, times[0]))
+        : null;
     const coords = safePoints.map((val, idx) => {
-      const x = padX + (idx / (safePoints.length - 1)) * historyW;
+      const x = padX + offsets[idx] * historyW;
       return { x, y: mapY(val), pct: Math.round(Math.max(0, Math.min(1, val)) * 100) };
     });
 
@@ -100,12 +119,19 @@ export const Sparkline: React.FC<SparklineProps> = React.memo(
         return;
       }
       const ratio = Math.max(0, Math.min(1, (relX - padX) / Math.max(1, historyW)));
-      const idx = Math.round(ratio * (coords.length - 1));
-      setScrubIdx(idx);
+      setScrubIdx(
+        offsets.reduce(
+          (best, offset, idx) =>
+            Math.abs(offset - ratio) < Math.abs(offsets[best] - ratio)
+              ? idx
+              : best,
+          0,
+        ),
+      );
     };
 
     const inspected =
-      scrubIdx === null
+      scrubIdx === null || scrubIdx >= coords.length
         ? null
         : scrubIdx === -1
           ? {
@@ -117,7 +143,9 @@ export const Sparkline: React.FC<SparklineProps> = React.memo(
           : {
               x: coords[scrubIdx].x,
               y: coords[scrubIdx].y,
-              label: `${coords[scrubIdx].pct}%`,
+              label: timeLabels
+                ? `${coords[scrubIdx].pct}% · ${timeLabels[scrubIdx]}`
+                : `${coords[scrubIdx].pct}%`,
               color,
             };
 

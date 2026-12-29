@@ -27,6 +27,7 @@ import {
 } from "lucide-react";
 import type {
   AppSettings,
+  BackupPreview,
   CliDiagnostic,
   MenuBarDisplayMode,
   NotificationSoundStyle,
@@ -35,10 +36,11 @@ import type {
   ThemeMode,
   WindowHeightPreset,
 } from "../types";
-import { setBlurHideSuppressed } from "../api";
+import { previewBackupJson, setBlurHideSuppressed } from "../api";
 import { isMacOS } from "../utils/platform";
 import { ArsenalSlidebar } from "./ArsenalSlidebar";
 import { CountdownText, useMinuteClockMs } from "./ClockText";
+import { BackupPreviewCard } from "./BackupPreviewCard";
 import { DualRangeBar } from "./DualRangeBar";
 
 export type SettingsSection = "general" | "alerts" | "providers";
@@ -289,6 +291,25 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
   }, []);
 
   const flash = useCallback((msg: string) => onNotify(msg), [onNotify]);
+
+  const [pendingImport, setPendingImport] = useState<{
+    jsonText: string;
+    preview: BackupPreview;
+  } | null>(null);
+  const openImportPreview = async (jsonText: string) => {
+    try {
+      const preview = await previewBackupJson(jsonText);
+      setPendingImport({ jsonText, preview });
+    } catch (err) {
+      onError(
+        typeof err === "string"
+          ? err
+          : err instanceof Error
+            ? err.message
+            : "Could not read this backup",
+      );
+    }
+  };
 
   const patch = useCallback(
     async (partial: Partial<AppSettings>) => {
@@ -1261,8 +1282,9 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                   Claude Statusline Bridge
                 </strong>
                 <span>
-                  Captures live 5h &amp; 7d quota via{" "}
-                  <code className="inline-code">~/.claude/statusline-plugins</code>
+                  Shows live 5h &amp; 7d quota. Needs the{" "}
+                  <code className="inline-code">statusline-toolkit</code> plugin
+                  in Claude Code
                 </span>
               </div>
               <button
@@ -1561,8 +1583,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                     try {
                       const jsonText = await onBrowseBackupJson();
                       if (!jsonText) return;
-                      const ok = await onImportBackup(jsonText);
-                      if (ok) flash("Backup restored");
+                      await openImportPreview(jsonText);
                     } catch (err) {
                       onError(
                         err instanceof Error
@@ -1598,14 +1619,24 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                   try {
                     if (!file) return;
                     const text = await file.text();
-                    const ok = await onImportBackup(text);
-                    if (ok) flash("Backup restored");
+                    await openImportPreview(text);
                   } finally {
                     setBlurHideSuppressed(false).catch(() => {});
                   }
                 }}
               />
             </div>
+
+            {pendingImport && (
+              <BackupPreviewCard
+                preview={pendingImport.preview}
+                onCancel={() => setPendingImport(null)}
+                onConfirm={async () => {
+                  const ok = await onImportBackup(pendingImport.jsonText);
+                  if (ok) setPendingImport(null);
+                }}
+              />
+            )}
 
             <button
               type="button"

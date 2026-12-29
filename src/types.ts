@@ -56,6 +56,8 @@ export interface ProviderSnapshot {
   metrics: ProviderMetric[];
   dailyActivity: DailyActivityPoint[];
   updatedAt: string;
+  /** When the shown reading was fetched; older than `updatedAt` while the provider fails. */
+  lastOkAt?: string | null;
 }
 
 export type ManualUnit = "percent" | "credits" | "usd" | "requests";
@@ -128,6 +130,8 @@ export interface BurnRateStats {
   percentPerHour: number;
   estimatedHoursLeft: number | null;
   sparkline: number[];
+  /** Epoch ms of each `sparkline` point. */
+  sparklineTs?: number[];
   sampleCount: number;
 }
 
@@ -201,4 +205,14 @@ export interface DashboardPayload {
   hasOpenrouterApiKey?: boolean;
   notices?: string[];
   lastPollAt: string | null;
+}
+
+/** What importing a backup would change. */
+export interface BackupPreview {
+  exportedAt: string | null;
+  added: string[];
+  removed: string[];
+  changed: string[];
+  unchangedCount: number;
+  changedSettings: string[];
 }
