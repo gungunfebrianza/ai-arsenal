@@ -241,11 +241,12 @@ fn default_quiet_hours_end() -> u8 {
 }
 
 fn default_menu_bar_display_mode() -> String {
-    #[cfg(target_os = "macos")]
+    // Both have a top bar with room for text beside the icon
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         "lowest_pct".to_string()
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         "icon_only".to_string()
     }
@@ -426,6 +427,9 @@ pub struct DashboardPayload {
     pub claude_bridge_installed: bool,
     #[serde(default)]
     pub supports_windows_acrylic: bool,
+    /// The desktop's own clock setting, where it differs from the web view's locale default.
+    #[serde(default)]
+    pub uses_24h_clock: Option<bool>,
     #[serde(default)]
     pub has_deepseek_api_key: bool,
     #[serde(default)]

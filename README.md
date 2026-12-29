@@ -13,7 +13,7 @@
 ![macOS](https://img.shields.io/badge/macOS-12%2B%20Apple%20Silicon%20%2F%20Intel-000000?style=flat-square&logo=apple&logoColor=white)
 ![Linux](https://img.shields.io/badge/Linux-Builds%20from%20Source-FCC624?style=flat-square&logo=linux&logoColor=black)
 ![Themes](https://img.shields.io/badge/Themes-5%20Skins%20%2B%20Cyber-EC4899?style=flat-square)
-![Tests](https://img.shields.io/badge/Tests-77%20Passing-10B981?style=flat-square)
+![Tests](https://img.shields.io/badge/Tests-82%20Passing-10B981?style=flat-square)
 ![Audit](https://img.shields.io/badge/npm%20audit-0%20vulnerabilities-10B981?style=flat-square)
 
 **Never let unused AI credits expire or hit a wall mid-flow again.**
@@ -134,7 +134,7 @@ A razor-sharp native Windows system tray & macOS menu bar cockpit for **Antigrav
 | :--- | :--- | :--- | :--- |
 | **Google Antigravity** | Official `agy usage --json` CLI (auto-discovered on Windows & macOS) | **Gemini Models** (`5h` & `weekly`) + **Partner Models** (`5h` & `weekly`), reset timers, burn rate & interactive sparklines | Concurrent background poll (30s–10m) |
 | **OpenAI Codex** | Persistent official `codex app-server --stdio` JSON-RPC (`account/rateLimits/read`) | ChatGPT plan tier, **5-hour** & **weekly** remaining %, reset countdowns, credits & stderr diagnostics | Persistent background reader (`<50ms` reads, clean shutdown) |
-| **Claude Code** | Incremental `~/.claude/projects/**/*.jsonl` scanner + PID-safe `statusline-toolkit` plugin | Deduplicated **5h & 7d** tokens/turns, **7-Day Activity Bars**, active model, context %, session cost & exact **Anthropic 5h/7d %** | Incremental byte-offset cache + native **FSEvents / ReadDirectoryChangesW** watcher (`<200ms`) |
+| **Claude Code** | Incremental `~/.claude/projects/**/*.jsonl` scanner + PID-safe `statusline-toolkit` bridge | Deduplicated **5h & 7d** tokens/turns, **7-Day Activity Bars**, active model, context %, session cost & exact **Anthropic 5h/7d %** | Incremental byte-offset cache + native **FSEvents / ReadDirectoryChangesW** watcher (`<200ms`) |
 | **DeepSeek API** *(Optional)* | Official `GET https://api.deepseek.com/user/balance` (local API key) | Live USD/CNY balance, topped-up vs. granted credits & availability status | Concurrent `tokio::join!` poll alongside live CLIs |
 | **OpenRouter** *(Optional)* | Official `GET https://openrouter.ai/api/v1/credits` (local API key) | Exact remaining USD credits, total spend & remaining bar | Concurrent `tokio::join!` poll alongside live CLIs |
 
@@ -245,7 +245,7 @@ flowchart LR
 - Optional live providers (works with any subset you use):
   - **Antigravity CLI**: `agy login` (verify with `agy usage --json`)
   - **OpenAI Codex CLI**: `codex login`
-  - **Claude Code**: Run Claude Code locally; optionally enable the 1-click statusline bridge in **Settings → CLIs & Data** (needs Claude Code's `statusline-toolkit` plugin)
+  - **Claude Code**: Run Claude Code locally; optionally enable the 1-click statusline bridge in **Settings → CLIs & Data** (needs `statusline-toolkit` as Claude Code's status line)
   - **DeepSeek / OpenRouter Live Balance**: Paste an optional read-only API key in **Settings → CLIs & Data**
 
 ### Run & Build
@@ -267,7 +267,10 @@ npx tauri build --no-bundle
 npx tauri build --bundles app
 open "src-tauri/target/release/bundle/macos/AI Arsenal.app"
 
-# 3c. Build a Debian / Ubuntu package
+# 3c. Linux: build and install for your user (no sudo)
+./scripts/install-linux.sh
+
+# 3d. Linux: or build a Debian / Ubuntu package
 npx tauri build --bundles deb
 sudo apt install ./src-tauri/target/release/bundle/deb/*.deb
 ```
@@ -275,18 +278,20 @@ sudo apt install ./src-tauri/target/release/bundle/deb/*.deb
 #### Linux notes
 
 - **Build packages**: `sudo apt install libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev build-essential`
-- **Tray icon**: GNOME needs the AppIndicator extension (Ubuntu includes it). Clicking the icon opens its menu; choose **Open AI Arsenal** there, or press `Ctrl+Shift+A`.
+- **Tray icon**: The icon and percentage sit in GNOME's top bar, and the flyout opens below them. GNOME needs the AppIndicator extension (Ubuntu includes it). Clicking the icon opens its menu; choose **Open AI Arsenal** there, or press `Ctrl+Shift+A`.
+- **API keys**: Saved in your login keyring (GNOME Keyring or KWallet). After an automatic login the keyring stays locked until you unlock it, and live balances wait until then.
 - **Sound**: Plays through `pw-play`, `paplay` or `aplay`, whichever is installed.
-- **API keys**: Saving API keys for live balances isn't supported on Linux yet. Track those balances by hand in the Vault.
+- **Clock**: Times follow GNOME's 12 or 24-hour setting.
 - **NVIDIA**: The app turns off WebKit's DMA-BUF renderer when it finds the NVIDIA driver, because the window can otherwise be invisible. Set `WEBKIT_DISABLE_DMABUF_RENDERER` yourself to override this.
+- **Updating and removing**: Run `./scripts/install-linux.sh` again to update. `--uninstall` removes the app and keeps your data.
 
 ### Testing & Regenerating Showcase Assets
 
 ```bash
-# Frontend unit tests (Vitest — 14 tests)
+# Frontend unit tests (Vitest — 16 tests)
 npm test
 
-# Rust unit tests (CI-safe — 63 tests)
+# Rust unit tests (CI-safe — 66 tests)
 cd src-tauri && cargo test --lib
 
 # Live provider integration tests (requires local agy/codex/claude)
@@ -306,6 +311,7 @@ ai-arsenal/
 ├── docs/assets/                    # Animated hero GIF, interactive motion GIF & 2x Retina gallery
 ├── scripts/
 │   ├── generate-icons.mjs          # Generates PNG, ICO & ICNS app icons
+│   ├── install-linux.sh            # Per-user build, install, update & uninstall on Linux
 │   └── capture-showcase.mjs        # Reproducible headless Chrome + ffmpeg GIF & 2x capture
 ├── src/                            # React 19 + TypeScript flyout HUD
 │   ├── components/
@@ -320,6 +326,7 @@ ai-arsenal/
 │   │   ├── Sparkline.tsx           # Interactive hover-scrubbing SVG sparkline + forecast
 │   │   └── TacticalAdvisor.tsx     # Live optimal routing & BURN FIRST credit advisor
 │   ├── utils/format.ts             # Formatters + Fleet Status report + Vitest suite
+│   ├── utils/platform.ts           # Which system the app runs on
 │   ├── utils/quickLog.ts           # Parser for `flow -100` style palette commands
 │   ├── api.ts                      # Typed Tauri IPC bridge (+ browser demo preview)
 │   └── styles.css                  # Obsidian, Cyber, Midnight, Frosted Glass & Light skins
@@ -331,6 +338,7 @@ ai-arsenal/
         │   ├── antigravity.rs      # Official `agy usage --json` monitor
         │   ├── codex.rs            # Persistent `codex app-server` JSON-RPC client
         │   ├── claude.rs           # Incremental JSONL dedup + NTFS-safe statusline bridge
+        │   ├── linux_secrets.rs        # API keys in GNOME Keyring / KWallet
         │   └── balances.rs         # Concurrent live DeepSeek & OpenRouter balance APIs
         ├── monitor.rs              # Native OS watcher, 72h/24h/hourly alerts & check-in nudges
         ├── sound.rs                # Zero-dependency PCM16 synth (winmm / afplay / pw-play)

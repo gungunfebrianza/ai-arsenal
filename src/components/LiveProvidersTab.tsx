@@ -43,6 +43,8 @@ import type {
   TokenUsage,
 } from "../types";
 import {
+  usableReadings,
+  formatDateTime,
   computeSafePacePctPerHr,
   formatCountdownCompact,
   formatHoursShort,
@@ -50,7 +52,6 @@ import {
   getHealthColor,
   formatRelativeTime,
   getHealthColorHex,
-  hasReading,
   isCycleMuted,
 } from "../utils/format";
 import { CountdownText, useMinuteClockMs } from "./ClockText";
@@ -302,7 +303,7 @@ const BucketHistory: React.FC<{
       <div className="bucket-history-head">
         <span>
           {points && points.length >= 2
-            ? `Since ${new Date(points[0].ts).toLocaleString([], {
+            ? `Since ${formatDateTime(points[0].ts, {
                 weekday: "short",
                 hour: "2-digit",
                 minute: "2-digit",
@@ -977,9 +978,7 @@ export const LiveProvidersTab: React.FC<LiveProvidersTabProps> = ({
         aria-label="Provider quick filter"
       >
         {providers.map((p, idx) => {
-          const activeBuckets = p.groups
-            .flatMap((g) => g.buckets)
-            .filter(hasReading);
+          const activeBuckets = usableReadings(p);
           const minFrac =
             activeBuckets.length > 0
               ? activeBuckets.reduce(

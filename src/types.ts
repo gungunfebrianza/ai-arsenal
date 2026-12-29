@@ -208,6 +208,7 @@ export interface DashboardPayload {
   autostartEnabled: boolean;
   claudeBridgeInstalled: boolean;
   supportsWindowsAcrylic?: boolean;
+  uses24hClock?: boolean | null;
   hasDeepseekApiKey?: boolean;
   hasOpenrouterApiKey?: boolean;
   notices?: string[];

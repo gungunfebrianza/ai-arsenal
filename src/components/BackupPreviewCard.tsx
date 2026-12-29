@@ -1,5 +1,6 @@
 import React, { useState } from "react";
 import type { BackupPreview } from "../types";
+import { formatDateTime } from "../utils/format";
 
 /** "resetReminderMinRemainingPct" -> "reset reminder min remaining pct" */
 function readableKey(key: string): string {
@@ -25,7 +26,7 @@ export const BackupPreviewCard: React.FC<{
     <div className="import-preview" role="region" aria-label="Import preview">
       <strong>
         {exported && !Number.isNaN(exported.getTime())
-          ? `Backup from ${exported.toLocaleString([], { dateStyle: "medium", timeStyle: "short" })}`
+          ? `Backup from ${formatDateTime(exported, { dateStyle: "medium", timeStyle: "short" })}`
           : "Backup with no date"}
       </strong>
       {visibleRows.length === 0 ? (

@@ -37,7 +37,7 @@ import type {
   WindowHeightPreset,
 } from "../types";
 import { previewBackupJson, setBlurHideSuppressed } from "../api";
-import { isMacOS, isWindows } from "../utils/platform";
+import { isLinux, isMacOS, isWindows, keyStoreName } from "../utils/platform";
 import { ArsenalSlidebar } from "./ArsenalSlidebar";
 import { CountdownText, useMinuteClockMs } from "./ClockText";
 import { BackupPreviewCard } from "./BackupPreviewCard";
@@ -195,6 +195,13 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
   const fileInputRef = useRef<HTMLInputElement>(null);
   const vizTimerRef = useRef<number | null>(null);
   const isMac = isMacOS();
+  const onLinux = isLinux();
+  const autoDetectedHint = isMac
+    ? "Auto-detected (~/.local/bin, Homebrew, PATH)"
+    : onLinux
+      ? "Auto-detected (~/.local/bin, PATH)"
+      : "Auto-detected from PATH / LocalAppData";
+  const hasTopBarText = isMac || onLinux;
   const shortcuts = isMac ? MAC_SHORTCUTS : WINDOWS_SHORTCUTS;
 
   const [section, setSection] = useState<SettingsSection>(initialSection);
@@ -686,10 +693,10 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
               </button>
             </div>
 
-            {isMac && (
+            {hasTopBarText && (
               <div className="setting-row is-stacked">
                 <div className="setting-label-row">
-                  <strong>Menu Bar Readout Style</strong>
+                  <strong>{isMac ? "Menu Bar" : "Top Bar"} Readout Style</strong>
                 </div>
                 <div className="segmented-pills is-three">
                   {MENU_BAR_MODES.map((m) => (
@@ -819,7 +826,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
               <strong>
                 {isMac
                   ? "Enable macOS Notifications"
-                  : "Enable Windows Notifications"}
+                  : "Enable Desktop Notifications"}
               </strong>
               <span>Desktop alerts for low quota &amp; reset reminders</span>
             </div>
@@ -1304,9 +1311,9 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                   Claude Statusline Bridge
                 </strong>
                 <span>
-                  Shows live 5h &amp; 7d quota. Needs the{" "}
-                  <code className="inline-code">statusline-toolkit</code> plugin
-                  in Claude Code
+                  Shows live 5h &amp; 7d quota. Needs{" "}
+                  <code className="inline-code">statusline-toolkit</code> as
+                  Claude Code&apos;s status line
                 </span>
               </div>
               <button
@@ -1318,7 +1325,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                   await onToggleClaudeBridge(!claudeBridgeInstalled);
                   flash(
                     !claudeBridgeInstalled
-                      ? "Claude statusline bridge installed"
+                      ? "Bridge linked. Send a prompt in Claude Code to get your limits"
                       : "Claude statusline bridge removed",
                   );
                 }}
@@ -1331,7 +1338,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
           <section className="settings-card">
             <div className="settings-card-head">
               <KeyRound size={13} />
-              <h3>Live API Balance Auto-Sync (OS Vault)</h3>
+              <h3>Live API Balance Auto-Sync</h3>
             </div>
 
             <div className="setting-row is-stacked">
@@ -1347,7 +1354,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                   className="settings-input"
                   placeholder={
                     hasDeepseekApiKey
-                      ? "Stored in OS DPAPI / Keychain (paste to replace)"
+                      ? `Stored in ${keyStoreName()} (paste to replace)`
                       : "sk-... (polls /user/balance live)"
                   }
                   value={deepseekKeyDraft}
@@ -1395,7 +1402,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                   className="settings-input"
                   placeholder={
                     hasOpenrouterApiKey
-                      ? "Stored in OS DPAPI / Keychain (paste to replace)"
+                      ? `Stored in ${keyStoreName()} (paste to replace)`
                       : "sk-or-... (polls /api/v1/credits live)"
                   }
                   value={openrouterKeyDraft}
@@ -1440,7 +1447,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
             <div className="setting-row is-stacked">
               <div className="setting-label-row">
                 <strong>
-                  Custom <code className="inline-code">{isMac ? "agy" : "agy.exe"}</code>{" "}
+                  Custom <code className="inline-code">{isWindows() ? "agy.exe" : "agy"}</code>{" "}
                   Path (Optional)
                 </strong>
                 {agyValidation && (
@@ -1460,9 +1467,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                   type="text"
                   className="settings-input"
                   placeholder={
-                    isMac
-                      ? "Auto-detected (~/.local/bin, Homebrew, PATH)"
-                      : "Auto-detected from PATH / LocalAppData"
+                    autoDetectedHint
                   }
                   value={agyPathDraft}
                   onChange={(e) => setAgyPathDraft(e.target.value)}
@@ -1500,7 +1505,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                 <strong>
                   Custom{" "}
                   <code className="inline-code">
-                    {isMac ? "codex" : "codex.exe"}
+                    {isWindows() ? "codex.exe" : "codex"}
                   </code>{" "}
                   Path (Optional)
                 </strong>
@@ -1521,9 +1526,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                   type="text"
                   className="settings-input"
                   placeholder={
-                    isMac
-                      ? "Auto-detected (~/.local/bin, Homebrew, PATH)"
-                      : "Auto-detected from PATH / LocalAppData"
+                    autoDetectedHint
                   }
                   value={codexPathDraft}
                   onChange={(e) => setCodexPathDraft(e.target.value)}

@@ -924,12 +924,35 @@ fn describe_limit_freshness(
     )
 }
 
-/// Whether Claude Code has a status line at all; without one the bridge is never run.
-fn status_line_configured() -> bool {
-    claude_home()
-        .and_then(|d| fs::read_to_string(d.join("settings.json")).ok())
-        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
-        .is_some_and(|v| v.get("statusLine").is_some_and(|s| !s.is_null()))
+/// The command Claude Code runs for its status line. Without one the bridge never runs.
+fn status_line_command() -> Option<String> {
+    let raw = fs::read_to_string(claude_home()?.join("settings.json")).ok()?;
+    let settings: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let command = settings.get("statusLine")?.get("command")?.as_str()?;
+    Some(command.to_string())
+}
+
+/// Whether that command is statusline-toolkit, the script that loads the bridge.
+fn is_statusline_toolkit(command: &str) -> bool {
+    command.contains("statusline_toolkit") || command.contains("statusline-toolkit")
+}
+
+/// What to do next when the exact plan limits aren't available yet.
+fn limits_hint(bridge_on: bool, has_telemetry: bool, status_line: Option<&str>) -> &'static str {
+    let toolkit = status_line.is_some_and(is_statusline_toolkit);
+    if !bridge_on && toolkit {
+        "Showing 5h & 7d activity from local logs. Your statusline-toolkit status line can also report exact limits: link the bridge, then send a prompt in Claude Code."
+    } else if !bridge_on {
+        "Showing 5h & 7d activity from local logs. For exact quota bars, link the statusline bridge. It needs statusline-toolkit as Claude Code's status line."
+    } else if has_telemetry {
+        "The bridge is working, but Claude Code hasn't reported plan limits yet. They appear on Pro and Max plans after the first reply in a session."
+    } else if toolkit {
+        "The bridge is linked. Send a prompt in Claude Code to get your limits."
+    } else if status_line.is_some() {
+        "The bridge is linked, but your Claude Code status line isn't statusline-toolkit, so nothing can reach it."
+    } else {
+        "The bridge is linked, but Claude Code has no status line set up, so nothing can reach it. Set statusline-toolkit as the status line, then send a prompt."
+    }
 }
 
 async fn fetch_claude(_settings: &AppSettings) -> ProviderSnapshot {
@@ -1092,26 +1115,8 @@ async fn fetch_claude(_settings: &AppSettings) -> ProviderSnapshot {
 
     let description = if has_limits {
         None
-    } else if !bridge_on {
-        Some(
-            "Showing 5h & 7d activity from local logs. For exact quota bars, link the statusline bridge. It needs Claude Code's statusline-toolkit plugin."
-                .to_string(),
-        )
-    } else if telemetry.is_some() {
-        Some(
-            "The bridge is working, but Claude Code hasn't reported plan limits yet. They appear on Pro and Max plans after the first reply in a session."
-                .to_string(),
-        )
-    } else if status_line_configured() {
-        Some(
-            "The bridge is linked but hasn't received anything yet. Send a prompt in Claude Code. If this stays, check that your status line uses the statusline-toolkit plugin."
-                .to_string(),
-        )
     } else {
-        Some(
-            "The bridge is linked, but Claude Code has no status line set up, so nothing can reach it. Install the statusline-toolkit plugin in Claude Code, then send a prompt."
-                .to_string(),
-        )
+        Some(limits_hint(bridge_on, telemetry.is_some(), status_line_command().as_deref()).to_string())
     };
 
     ProviderSnapshot {
@@ -1156,6 +1161,17 @@ impl UsageProvider for ClaudeProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn limits_hint_depends_on_the_status_line_in_use() {
+        let toolkit = Some("\"/usr/bin/python3\" \"/home/me/.local/share/statusline-toolkit/statusline_toolkit.py\"");
+        assert!(limits_hint(false, false, toolkit).contains("link the bridge"));
+        assert!(limits_hint(false, false, None).contains("It needs statusline-toolkit"));
+        assert!(limits_hint(true, false, toolkit).contains("Send a prompt"));
+        assert!(limits_hint(true, false, Some("~/bin/mine.sh")).contains("isn't statusline-toolkit"));
+        assert!(limits_hint(true, false, None).contains("no status line set up"));
+        assert!(limits_hint(true, true, toolkit).contains("hasn't reported plan limits"));
+    }
 
     #[test]
     fn old_limits_are_not_labelled_live() {

@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use chrono::Utc;
 #[cfg(target_os = "macos")]
 use tauri::menu::Submenu;
-use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
+use tauri::menu::{CheckMenuItem, IsMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 #[cfg(target_os = "macos")]
 use tauri::window::{Effect, EffectState, EffectsBuilder};
@@ -96,8 +96,24 @@ fn height_for_preset(preset: &str) -> f64 {
 }
 
 fn apply_window_height_preset(window: &WebviewWindow, preset: &str) {
-    let target_h = height_for_preset(preset);
-    let _ = window.set_size(LogicalSize::new(440.0, target_h));
+    set_flyout_height(window, height_for_preset(preset));
+}
+
+const FLYOUT_WIDTH: f64 = 440.0;
+/// The height last asked for, in logical pixels.
+static FLYOUT_HEIGHT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(660);
+
+fn set_flyout_height(window: &WebviewWindow, height: f64) {
+    FLYOUT_HEIGHT.store(height.round() as u32, Ordering::Release);
+    let _ = window.set_size(LogicalSize::new(FLYOUT_WIDTH, height));
+}
+
+/// Logical size to place the flyout by. GTK reports a tiny placeholder size until
+/// the window has been on screen once, which would put it past the screen edge.
+fn flyout_size_or_requested(reported: Option<(f64, f64)>, requested_height: f64) -> (f64, f64) {
+    reported
+        .filter(|(w, _)| *w >= FLYOUT_WIDTH - 1.0)
+        .unwrap_or((FLYOUT_WIDTH, requested_height))
 }
 
 /// Detects Windows 11+ (build >= 22000) accurately via `ntdll!RtlGetVersion`.
@@ -365,10 +381,14 @@ fn position_flyout_window(window: &WebviewWindow, tray_rect: Option<Rect>) {
     // Derive logical dimensions from the current window (fallback 440x660) so we compute
     // the exact physical footprint on the TARGET monitor even when moving between 2x Retina
     // and 1x external displays on macOS.
-    let (logical_w, logical_h) = window
+    let reported = window
         .outer_size()
-        .map(|sz| (sz.width as f64 / fallback_scale, sz.height as f64 / fallback_scale))
-        .unwrap_or((440.0, 660.0));
+        .ok()
+        .map(|sz| (sz.width as f64 / fallback_scale, sz.height as f64 / fallback_scale));
+    let (logical_w, logical_h) = flyout_size_or_requested(
+        reported,
+        f64::from(FLYOUT_HEIGHT.load(Ordering::Acquire)),
+    );
 
     let anchor_point: Option<(i32, i32)> = tray_rect.and_then(|r| {
         let (px, py) = match r.position {
@@ -427,10 +447,14 @@ fn position_flyout_window(window: &WebviewWindow, tray_rect: Option<Rect>) {
 
         let x = desired_x.clamp(min_x.min(max_x), max_x.max(min_x));
 
-        // Detect top-docked taskbar / macOS menu bar vs bottom-docked taskbar
+        let top_inset = work_area.position.y - monitor.position().y;
+        let bottom_inset = monitor.size().height as i32 - work_area.size.height as i32 - top_inset;
+
+        // Detect top-docked taskbar / macOS menu bar vs bottom-docked taskbar. GNOME doesn't
+        // tell apps where their tray icon is, so there the side with the panel decides.
         let is_top_taskbar = anchor_point
             .map(|(_, ay)| ay < work_area.position.y + (work_area.size.height as i32) / 2)
-            .unwrap_or(cfg!(target_os = "macos"));
+            .unwrap_or(cfg!(target_os = "macos") || top_inset > bottom_inset);
 
         let y = if is_top_taskbar {
             min_y.min(max_y.max(min_y))
@@ -458,6 +482,9 @@ fn show_flyout(app: &AppHandle, tray_rect: Option<Rect>) {
         let resolved_rect = resolve_tray_rect(app, tray_rect);
         position_flyout_window(&window, resolved_rect);
         let _ = window.show();
+        // X11 window managers may place a window themselves the first time it appears
+        #[cfg(target_os = "linux")]
+        position_flyout_window(&window, resolved_rect);
         let _ = window.unminimize();
         let _ = window.set_focus();
         let _ = app.emit(EVENT_VISIBILITY_CHANGED, true);
@@ -675,6 +702,60 @@ fn windows_open_file_dialog(title: &str, filter_pairs: &[(&str, &str)]) -> Optio
     (!chosen.is_empty()).then_some(chosen)
 }
 
+/// Asks for a file with the desktop's own dialog tool: Zenity on GNOME, KDialog on KDE.
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn linux_open_file_dialog(title: &str, pattern: Option<&str>) -> Result<Option<String>, String> {
+    let mut zenity = vec![
+        "--file-selection".to_string(),
+        format!("--title={}", title),
+    ];
+    let mut kdialog = vec![
+        "--title".to_string(),
+        title.to_string(),
+        "--getopenfilename".to_string(),
+        ".".to_string(),
+    ];
+    if let Some(pattern) = pattern {
+        zenity.push(format!("--file-filter={}", pattern));
+        kdialog.push(pattern.to_string());
+    }
+    for (program, args) in [("zenity", zenity), ("kdialog", kdialog)] {
+        match std::process::Command::new(program).args(&args).output() {
+            Ok(out) if out.status.success() => {
+                let path = String::from_utf8_lossy(&out.stdout).trim_end().to_string();
+                return Ok((!path.is_empty()).then_some(path));
+            }
+            // Cancelled
+            Ok(_) => return Ok(None),
+            // Not installed, so try the next one
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("Unable to open the file picker: {}", e)),
+        }
+    }
+    Err("No file picker found. Install zenity, or type the path instead.".to_string())
+}
+
+/// GNOME's 12/24-hour clock setting. Web views only know the language's default.
+pub(crate) fn desktop_uses_24h_clock() -> Option<bool> {
+    #[cfg(target_os = "linux")]
+    {
+        static CLOCK: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+        *CLOCK.get_or_init(|| {
+            let out = std::process::Command::new("gsettings")
+                .args(["get", "org.gnome.desktop.interface", "clock-format"])
+                .output()
+                .ok()?;
+            match String::from_utf8_lossy(&out.stdout).trim() {
+                "'24h'" => Some(true),
+                "'12h'" => Some(false),
+                _ => None,
+            }
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    None
+}
+
 #[tauri::command]
 async fn browse_cli_path(app: AppHandle) -> Result<Option<String>, String> {
     let state = app.state::<AppState>();
@@ -715,7 +796,7 @@ async fn browse_cli_path(app: AppHandle) -> Result<Option<String>, String> {
         }
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         {
-            Ok(None)
+            linux_open_file_dialog("Select CLI executable", None)
         }
     })
     .await
@@ -770,7 +851,7 @@ async fn browse_backup_json(app: AppHandle) -> Result<Option<String>, String> {
             }
             #[cfg(not(any(target_os = "macos", target_os = "windows")))]
             {
-                None
+                linux_open_file_dialog("Select AI Arsenal backup JSON", Some("*.json"))?
             }
         };
 
@@ -2350,7 +2431,7 @@ async fn set_mini_mode(app: AppHandle, enabled: bool, height_px: Option<f64>) {
         height_for_preset(&guard.settings.window_height_preset)
     };
     if let Some(window) = app.get_webview_window("main") {
-        let _ = window.set_size(LogicalSize::new(440.0, preset_h));
+        set_flyout_height(&window, preset_h);
         let resolved_rect = resolve_tray_rect(&app, None);
         position_flyout_window(&window, resolved_rect);
     }
@@ -2637,13 +2718,20 @@ pub fn run() {
             }
             app.manage(app_state);
 
+            // On Linux a click always opens this menu, so the way in goes first
+            #[cfg(target_os = "linux")]
+            let head: [&dyn IsMenuItem<tauri::Wry>; 4] =
+                [&open_item, &sep0, &summary_item, &reset_watch_item];
+            #[cfg(not(target_os = "linux"))]
+            let head: [&dyn IsMenuItem<tauri::Wry>; 4] =
+                [&summary_item, &reset_watch_item, &sep0, &open_item];
             let menu = Menu::with_items(
                 app,
                 &[
-                    &summary_item,
-                    &reset_watch_item,
-                    &sep0,
-                    &open_item,
+                    head[0],
+                    head[1],
+                    head[2],
+                    head[3],
                     &refresh_item,
                     &sep1,
                     &notifications_item,
@@ -2855,7 +2943,7 @@ pub fn run() {
                 apply_window_theme_effects(&window, &initial_theme, initial_acrylic);
                 apply_window_height_preset(&window, &initial_height_preset);
 
-                #[cfg(target_os = "macos")]
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
                 {
                     let _ = window.set_visible_on_all_workspaces(true);
                 }
@@ -2992,6 +3080,13 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flyout_is_placed_by_its_real_size_even_before_it_was_shown() {
+        assert_eq!(flyout_size_or_requested(Some((34.0, 56.0)), 660.0), (440.0, 660.0));
+        assert_eq!(flyout_size_or_requested(None, 196.0), (440.0, 196.0));
+        assert_eq!(flyout_size_or_requested(Some((440.0, 800.0)), 660.0), (440.0, 800.0));
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

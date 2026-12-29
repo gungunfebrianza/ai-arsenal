@@ -1,5 +1,5 @@
 import React, { useId, useState } from "react";
-import { sparklineOffsets } from "../utils/format";
+import { formatDateTime, sparklineOffsets } from "../utils/format";
 
 interface SparklineProps {
   points: number[];
@@ -17,7 +17,7 @@ interface SparklineProps {
 /** Clock time, with the date once the chart covers more than a day. */
 function formatPointTime(ts: number, firstTs: number): string {
   const spansDays = Date.now() - firstTs > 86_400_000;
-  return new Date(ts).toLocaleString([], {
+  return formatDateTime(ts, {
     ...(spansDays ? { month: "short", day: "numeric" } : {}),
     hour: "2-digit",
     minute: "2-digit",

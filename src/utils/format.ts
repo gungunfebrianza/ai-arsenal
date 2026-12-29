@@ -15,6 +15,23 @@ export function isUsageLimit(bucket: QuotaBucket): boolean {
   return hasReading(bucket) && bucket.window !== "prepaid";
 }
 
+/**
+ * Current readings that say how much of a provider is left to use.
+ *
+ * A provider can have separate pools, such as Antigravity's Gemini and partner
+ * models. A used-up pool is left out while another one still works; otherwise it
+ * would hold the whole provider at 0% until its weekly reset.
+ */
+export function usableReadings(provider: ProviderSnapshot): QuotaBucket[] {
+  const pools = provider.groups
+    .map((g) => g.buckets.filter(hasReading))
+    .filter((pool) => pool.length > 0);
+  const working = pools.filter((pool) =>
+    pool.every((b) => b.remainingFraction >= 0.005),
+  );
+  return (working.length > 0 ? working : pools).flat();
+}
+
 export function currencySymbol(currency?: string | null): string {
   if (!currency || currency === "USD") return "$";
   return currency === "CNY" ? "¥" : `${currency} `;
@@ -61,6 +78,25 @@ export function formatCountdownCompact(isoTime: string | null, nowMs: number): s
   return `${Math.max(1, mins)}m`;
 }
 
+let use24hClock: boolean | undefined;
+
+/** Follows the desktop's clock setting; `undefined` keeps the language's default. */
+export function setUse24hClock(value: boolean | null | undefined) {
+  use24hClock = value ?? undefined;
+}
+
+export function formatDateTime(
+  value: number | Date,
+  options: Intl.DateTimeFormatOptions,
+): string {
+  return new Date(value).toLocaleString([], {
+    ...options,
+    ...(use24hClock === undefined
+      ? {}
+      : { hourCycle: use24hClock ? "h23" : "h12" }),
+  });
+}
+
 export function formatLocalResetClock(isoTime: string | null): string | undefined {
   if (!isoTime) return undefined;
   const ts = Date.parse(isoTime);
@@ -79,7 +115,7 @@ export function formatLocalResetClock(isoTime: string | null): string | undefine
     target.getMonth() === tomorrow.getMonth() &&
     target.getDate() === tomorrow.getDate();
 
-  const timeStr = target.toLocaleTimeString([], {
+  const timeStr = formatDateTime(target, {
     hour: "2-digit",
     minute: "2-digit",
   });

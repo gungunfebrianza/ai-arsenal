@@ -44,6 +44,7 @@ import type {
   ResetCadence,
 } from "../types";
 import { formatUnitValue, isCycleMuted } from "../utils/format";
+import { keyStoreName } from "../utils/platform";
 import { ArsenalSlidebar } from "./ArsenalSlidebar";
 import {
   ClaudeBrandIcon,
@@ -1853,7 +1854,7 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
             <div className="drawer-subpanel">
               <div className="drawer-subpanel-head">
                 <KeyRound size={12} />
-                <span>Live API Balance Sync (OS Keychain)</span>
+                <span>Live API Balance Sync</span>
               </div>
               <label className="field">
                 <span>Provider API</span>
@@ -1880,7 +1881,7 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
                       className="settings-input"
                       placeholder={
                         editingService?.hasApiKey
-                          ? "API key stored in OS Keychain (enter to replace)"
+                          ? `API key stored in ${keyStoreName()} (enter to replace)`
                           : `Paste read-only ${form.apiProvider} API key...`
                       }
                       value={apiKeyDraft}
@@ -1900,7 +1901,7 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
                         className="mini-save-btn is-danger-text"
                         disabled={savingApiKey}
                         onClick={handleClearApiKey}
-                        title="Remove API key from OS Keychain"
+                        title={`Remove API key from ${keyStoreName()}`}
                       >
                         Clear
                       </button>
@@ -1911,7 +1912,7 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
               {form.apiProvider && !form.id && (
                 <span className="drawer-hint">
                   Save this service first, then open Edit to store your API key
-                  securely in OS Keychain / DPAPI.
+                  securely in your {keyStoreName()}.
                 </span>
               )}
             </div>

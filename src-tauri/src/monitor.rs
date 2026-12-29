@@ -26,7 +26,7 @@ use crate::providers::claude::{
     is_bridge_installed, telemetry_file_path, TELEMETRY_FILENAME,
 };
 use crate::providers::manual_sync::{
-    delete_api_key, fetch_manual_api_balance, has_api_key, load_api_key, store_api_key,
+    delete_api_key, fetch_manual_api_balance, has_api_key, load_api_key, missing_key_message, store_api_key,
     ApiBalanceReading,
 };
 use crate::providers::{build_live_providers, collect_cli_diagnostics, UsageProvider};
@@ -45,7 +45,7 @@ const RESET_CYCLE_TOLERANCE_SECS: i64 = 1_800;
 #[derive(Default)]
 struct TrayRenderCache {
     icon_key: Option<(Option<u32>, bool, bool, u32, u32)>,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     title: Option<String>,
     tooltip: Option<String>,
     summary_text: Option<String>,
@@ -306,6 +306,7 @@ impl AppState {
             autostart_enabled,
             claude_bridge_installed: guard.claude_bridge_installed_cache,
             supports_windows_acrylic: crate::is_windows11_or_newer(),
+            uses_24h_clock: crate::desktop_uses_24h_clock(),
             has_deepseek_api_key: guard.has_deepseek_api_key_cache,
             has_openrouter_api_key: guard.has_openrouter_api_key_cache,
             notices: guard.notices.clone(),
@@ -1078,16 +1079,39 @@ pub fn dispatch_notification(
         })
 }
 
+/// Current usage-limit readings that say how much of a provider is left to use.
+///
+/// A provider can have separate pools, such as Antigravity's Gemini and partner
+/// models. A used-up pool is left out while another one still works; otherwise it
+/// would hold the whole provider at 0% until its weekly reset.
+fn usable_limits(provider: &ProviderSnapshot) -> Vec<&QuotaBucket> {
+    let pools: Vec<Vec<&QuotaBucket>> = provider
+        .groups
+        .iter()
+        .map(|g| {
+            g.buckets
+                .iter()
+                // A prepaid balance has no limit window, so its percentage isn't comparable
+                .filter(|b| b.has_reading() && b.window != "prepaid")
+                .collect::<Vec<_>>()
+        })
+        .filter(|pool| !pool.is_empty())
+        .collect();
+    let is_used_up = |pool: &[&QuotaBucket]| pool.iter().any(|b| b.remaining_fraction < 0.005);
+    let any_usable = pools.iter().any(|pool| !is_used_up(pool));
+    pools
+        .into_iter()
+        .filter(|pool| !any_usable || !is_used_up(pool))
+        .flatten()
+        .collect()
+}
+
 fn lowest_bucket_in(providers: &[ProviderSnapshot], provider_filter: Option<&str>) -> Option<f64> {
     let min = providers
         .iter()
         .filter(|p| p.status == "ok")
         .filter(|p| provider_filter.map(|f| p.id == f).unwrap_or(true))
-        .flat_map(|p| p.groups.iter())
-        .flat_map(|g| g.buckets.iter())
-        .filter(|b| b.has_reading())
-        // A prepaid balance has no limit window, so its percentage isn't comparable
-        .filter(|b| b.window != "prepaid")
+        .flat_map(usable_limits)
         .map(|b| b.remaining_fraction)
         .fold(f64::INFINITY, f64::min);
 
@@ -1112,11 +1136,8 @@ fn summarize_providers(providers: &[ProviderSnapshot]) -> String {
         }
         let short_name = short_provider_name(&provider.id, &provider.name);
 
-        let min_p = provider
-            .groups
-            .iter()
-            .flat_map(|g| g.buckets.iter())
-            .filter(|b| b.has_reading() && b.window != "prepaid")
+        let min_p = usable_limits(provider)
+            .into_iter()
             .map(|b| b.remaining_fraction)
             .fold(f64::INFINITY, f64::min);
 
@@ -1253,11 +1274,8 @@ fn build_menu_bar_title(
                 if p.status != "ok" {
                     continue;
                 }
-                let min_p = p
-                    .groups
-                    .iter()
-                    .flat_map(|g| g.buckets.iter())
-                    .filter(|b| b.has_reading() && b.window != "prepaid")
+                let min_p = usable_limits(p)
+                    .into_iter()
                     .map(|b| b.remaining_fraction)
                     .fold(f64::INFINITY, f64::min);
                 if min_p.is_finite() {
@@ -1331,7 +1349,7 @@ pub fn update_tray_appearance(
             let _ = tray.set_icon(Some(icon));
             cache.icon_key = Some(icon_key);
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
             if cache.title.as_deref() != Some(title_str.as_str()) {
                 let title_opt = (!title_str.is_empty()).then_some(title_str.as_str());
@@ -1339,7 +1357,7 @@ pub fn update_tray_appearance(
                 cache.title = Some(title_str);
             }
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
             let _ = title_str;
         }
@@ -1916,11 +1934,11 @@ pub async fn sync_manual_service_by_id(
         return Err("This service does not have an API balance provider configured.".to_string());
     };
     let sid_clone = service_id.to_string();
-    let api_key = tokio::task::spawn_blocking(move || load_api_key(&sid_clone))
-        .await
-        .ok()
-        .flatten()
-        .ok_or_else(|| "No API key stored for this service.".to_string())?;
+    let api_key = tokio::task::spawn_blocking(move || {
+        load_api_key(&sid_clone).ok_or_else(|| missing_key_message(&sid_clone).to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
 
     let result = fetch_manual_api_balance(&api_provider, &api_key).await;
 
@@ -2034,14 +2052,19 @@ pub async fn purge_deleted_service_keys(app: &AppHandle, after_restart: bool) {
     if pending.is_empty() {
         return;
     }
-    let (to_delete, keep) =
-        split_pending_key_deletes(pending, &live_ids, Utc::now().timestamp(), after_restart);
-    let _ = tokio::task::spawn_blocking(move || {
-        for id in to_delete {
-            let _ = delete_api_key(&id);
-        }
+    let now_epoch = Utc::now().timestamp();
+    let (to_delete, mut keep) =
+        split_pending_key_deletes(pending, &live_ids, now_epoch, after_restart);
+    let failed = tokio::task::spawn_blocking(move || {
+        to_delete
+            .into_iter()
+            .filter(|id| delete_api_key(id).is_err())
+            .collect::<Vec<_>>()
     })
-    .await;
+    .await
+    .unwrap_or_default();
+    // For example a locked keyring; try again at the next start
+    keep.extend(failed.into_iter().map(|id| (id, now_epoch)));
     let _ = storage.save_pending_key_deletes_async(keep).await;
 }
 
@@ -2529,6 +2552,21 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
+
+    #[test]
+    fn a_used_up_pool_does_not_hide_the_pools_that_still_work() {
+        let mut agy = make_provider("antigravity", "Antigravity", "gemini-5h", "5h", 0.68, None);
+        let partner = make_provider("x", "x", "3p-weekly", "weekly", 0.0, None);
+        agy.groups.extend(partner.groups);
+        assert_eq!(lowest_bucket_in(&[agy.clone()], None), Some(0.68));
+
+        // Low but not empty still counts, and so does an empty pool when nothing else is left
+        agy.groups[1].buckets[0].remaining_fraction = 0.04;
+        assert_eq!(lowest_bucket_in(&[agy.clone()], None), Some(0.04));
+        agy.groups[0].buckets[0].remaining_fraction = 0.0;
+        agy.groups[1].buckets[0].remaining_fraction = 0.0;
+        assert_eq!(lowest_bucket_in(&[agy], None), Some(0.0));
+    }
 
     #[test]
     fn prepaid_balances_show_money_instead_of_a_percentage() {

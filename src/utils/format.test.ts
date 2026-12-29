@@ -1,9 +1,12 @@
 import { describe, expect, it } from "vitest";
 import {
+  setUse24hClock,
+  usableReadings,
   buildFleetStatusReport,
   computeSafePacePctPerHr,
   formatCountdown,
   formatCountdownCompact,
+  formatDateTime,
   formatHoursShort,
   formatRelativeTime,
   formatUnitDelta,
@@ -167,5 +170,35 @@ describe("format utilities", () => {
     expect(sparklineOffsets(3)).toEqual([0, 0.5, 1]);
     expect(sparklineOffsets(2, [5, 5])).toEqual([0, 1]);
     expect(sparklineOffsets(3, [1, 2])).toEqual([0, 0.5, 1]);
+  });
+});
+
+describe("clock format", () => {
+  it("follows the desktop's 12 or 24-hour setting", () => {
+    const evening = new Date(2026, 11, 29, 21, 46);
+    const time = { hour: "2-digit", minute: "2-digit" } as const;
+    setUse24hClock(true);
+    expect(formatDateTime(evening, time)).toBe("21:46");
+    expect(formatDateTime(new Date(2026, 11, 29, 0, 5), time)).toBe("00:05");
+    setUse24hClock(false);
+    expect(formatDateTime(evening, time)).toMatch(/09:46/);
+    setUse24hClock(null);
+  });
+});
+
+describe("usableReadings", () => {
+  const provider = (...pools: number[][]) =>
+    ({
+      groups: pools.map((pool) => ({
+        buckets: pool.map((remainingFraction) => ({ remainingFraction })),
+      })),
+    }) as unknown as Parameters<typeof usableReadings>[0];
+  const left = (...pools: number[][]) =>
+    usableReadings(provider(...pools)).map((b) => b.remainingFraction);
+
+  it("leaves out a used-up pool only while another pool still works", () => {
+    expect(left([0.98, 0.68], [1, 0])).toEqual([0.98, 0.68]);
+    expect(left([0.68], [0.04])).toEqual([0.68, 0.04]);
+    expect(left([0, 1], [1, 0])).toEqual([0, 1, 1, 0]);
   });
 });

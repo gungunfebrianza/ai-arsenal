@@ -82,8 +82,10 @@ import {
   buildFleetStatusReport,
   formatUnitValue,
   getHealthColor,
-  hasReading,
   isCycleMuted,
+  isUsageLimit,
+  usableReadings,
+  setUse24hClock,
 } from "./utils/format";
 import { isMacOS } from "./utils/platform";
 
@@ -175,6 +177,7 @@ export const App: React.FC = () => {
     string | null
   >(null);
   const [paletteOpen, setPaletteOpen] = useState(false);
+  setUse24hClock(data.uses24hClock);
   const [miniMode, setMiniModeState] = useState(false);
   const [previewTheme, setPreviewTheme] = useState<ThemeMode | null>(null);
   const [focusedManualId, setFocusedManualId] = useState<string | null>(null);
@@ -1019,9 +1022,8 @@ export const App: React.FC = () => {
   const fleetSpectrum = useMemo(() => {
     const activeFracs = data.providers
       .filter((p) => p.status === "ok")
-      .flatMap((p) => p.groups)
-      .flatMap((g) => g.buckets)
-      .filter((b) => hasReading(b) && b.window !== "prepaid")
+      .flatMap(usableReadings)
+      .filter(isUsageLimit)
       .map((b) => Math.max(0, Math.min(1, b.remainingFraction)));
     const hasExpiring =
       data.settings.notificationsEnabled &&

@@ -1,3 +1,5 @@
+#[cfg(target_os = "linux")]
+pub mod linux_secrets;
 pub mod antigravity;
 pub mod balances;
 pub mod claude;

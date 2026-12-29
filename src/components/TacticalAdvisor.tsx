@@ -16,6 +16,7 @@ import {
   computeSafePacePctPerHr,
   formatHoursShort,
   isUsageLimit,
+  usableReadings,
 } from "../utils/format";
 import { CountdownText, useMinuteClockMs } from "./ClockText";
 
@@ -132,7 +133,7 @@ export const TacticalAdvisor: React.FC<TacticalAdvisorProps> = React.memo(
       // Context-aware mode when a single provider is focused
       if (activeFilterId !== "all" && healthy.length === 1) {
         const p = healthy[0];
-        const buckets = p.groups.flatMap((g) => g.buckets).filter(isUsageLimit);
+        const buckets = usableReadings(p).filter(isUsageLimit);
         if (buckets.length === 0) {
           return {
             tone: "emerald",
@@ -181,9 +182,7 @@ export const TacticalAdvisor: React.FC<TacticalAdvisorProps> = React.memo(
       // Multi-provider mode: compute each healthy provider's minimum active remaining fraction
       const reserves = healthy
         .map((p) => {
-          const active = p.groups
-            .flatMap((g) => g.buckets)
-            .filter(isUsageLimit);
+          const active = usableReadings(p).filter(isUsageLimit);
           if (active.length === 0) return null;
           const minFrac = active.reduce(
             (acc, b) => Math.min(acc, b.remainingFraction),
@@ -201,33 +200,31 @@ export const TacticalAdvisor: React.FC<TacticalAdvisorProps> = React.memo(
 
       // Priority 2: Hot burn rate or low quota on one provider while another has headroom
       for (const p of healthy) {
-        for (const g of p.groups) {
-          for (const b of g.buckets) {
-            if (!isUsageLimit(b)) continue;
-            const stats = burnMap.get(b.id);
-            const isHot =
-              stats &&
-              stats.percentPerHour > 0.5 &&
-              stats.estimatedHoursLeft !== null &&
-              stats.estimatedHoursLeft < 2.2;
-            const isLow = b.remainingFraction <= lowFrac;
-            if ((isHot || isLow) && reserves.length > 0) {
-              const alt = reserves.find(
-                (r) => r.provider.id !== p.id && r.minFrac >= 0.45,
-              );
-              if (alt) {
-                const reason =
-                  isHot && stats?.estimatedHoursLeft !== null
-                    ? `${shortName(p.id, p.name)} -${stats!.percentPerHour.toFixed(1)}%/hr (~${formatHoursShort(stats!.estimatedHoursLeft)} left)`
-                    : `${shortName(p.id, p.name)} at ${Math.round(b.remainingFraction * 100)}%`;
-                return {
-                  tone: "cyan",
-                  badge: "SWITCH TO",
-                  headline: `${shortName(alt.provider.id, alt.provider.name)} (${Math.round(alt.minFrac * 100)}%)`,
-                  detail: reason,
-                  targetProviderId: alt.provider.id,
-                };
-              }
+        for (const b of usableReadings(p)) {
+          if (!isUsageLimit(b)) continue;
+          const stats = burnMap.get(b.id);
+          const isHot =
+            stats &&
+            stats.percentPerHour > 0.5 &&
+            stats.estimatedHoursLeft !== null &&
+            stats.estimatedHoursLeft < 2.2;
+          const isLow = b.remainingFraction <= lowFrac;
+          if ((isHot || isLow) && reserves.length > 0) {
+            const alt = reserves.find(
+              (r) => r.provider.id !== p.id && r.minFrac >= 0.45,
+            );
+            if (alt) {
+              const reason =
+                isHot && stats?.estimatedHoursLeft !== null
+                  ? `${shortName(p.id, p.name)} -${stats!.percentPerHour.toFixed(1)}%/hr (~${formatHoursShort(stats!.estimatedHoursLeft)} left)`
+                  : `${shortName(p.id, p.name)} at ${Math.round(b.remainingFraction * 100)}%`;
+              return {
+                tone: "cyan",
+                badge: "SWITCH TO",
+                headline: `${shortName(alt.provider.id, alt.provider.name)} (${Math.round(alt.minFrac * 100)}%)`,
+                detail: reason,
+                targetProviderId: alt.provider.id,
+              };
             }
           }
         }
@@ -236,11 +233,16 @@ export const TacticalAdvisor: React.FC<TacticalAdvisorProps> = React.memo(
       // Priority 3: Nominal — point to strongest reserve
       if (reserves.length > 0) {
         const best = reserves[0];
+        const usedUp = healthy
+          .flatMap((p) => p.groups)
+          .find((g) =>
+            g.buckets.some((b) => isUsageLimit(b) && b.remainingFraction < 0.005),
+          );
         return {
           tone: "emerald",
           badge: "OPTIMAL",
           headline: `${shortName(best.provider.id, best.provider.name)} leads`,
-          detail: `${Math.round(best.minFrac * 100)}% reserve · all agents healthy`,
+          detail: `${Math.round(best.minFrac * 100)}% reserve · ${usedUp ? `${usedUp.name.replace(/ \(.*\)$/, "")} used up` : "all agents healthy"}`,
           targetProviderId: best.provider.id,
         };
       }
@@ -280,9 +282,7 @@ export const TacticalAdvisor: React.FC<TacticalAdvisorProps> = React.memo(
       const parts = providers
         .filter((p) => p.status === "ok")
         .map((p) => {
-          const buckets = p.groups
-            .flatMap((g) => g.buckets)
-            .filter(isUsageLimit);
+          const buckets = usableReadings(p).filter(isUsageLimit);
           if (buckets.length === 0) return `${shortName(p.id, p.name)}: OK`;
           const min = Math.round(
             buckets.reduce((m, b) => Math.min(m, b.remainingFraction), 1) * 100,

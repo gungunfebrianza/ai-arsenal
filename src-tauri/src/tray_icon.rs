@@ -114,7 +114,12 @@ pub fn render_quota_tray_icon(
         [56, 189, 248]
     };
 
-    let track_color: [u8; 3] = [38, 47, 64];
+    // An empty ring would otherwise vanish on a dark panel just when it matters most
+    let track_color: [u8; 3] = if pct_val.is_some_and(|p| p <= crit) {
+        [127, 29, 29]
+    } else {
+        [38, 47, 64]
+    };
     let bg_color: [u8; 3] = [11, 15, 24];
     let sweep_limit = fraction.unwrap_or(0.0).clamp(0.0, 1.0) as f32 * std::f32::consts::TAU;
 

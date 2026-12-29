@@ -4,6 +4,8 @@ use std::sync::{Mutex as StdMutex, OnceLock};
 use serde_json::Value;
 
 use crate::providers::balances::http_client;
+#[cfg(target_os = "linux")]
+use crate::providers::linux_secrets;
 
 #[cfg(target_os = "macos")]
 const KEYCHAIN_SERVICE: &str = "com.aiarsenal.monitor.apikeys";
@@ -256,10 +258,13 @@ pub fn store_api_key(service_id: &str, api_key: &str) -> Result<bool, String> {
         Ok(true)
     }
 
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(target_os = "linux")]
     {
-        let _ = (service_id, trimmed);
-        Err("Secure API key storage is supported on macOS and Windows.".to_string())
+        linux_secrets::store(service_id, trimmed)?;
+        if let Ok(mut cache) = key_cache().lock() {
+            cache.insert(service_id.to_string(), Some(trimmed.to_string()));
+        }
+        Ok(true)
     }
 }
 
@@ -270,6 +275,14 @@ pub fn load_api_key(service_id: &str) -> Option<String> {
         }
     }
 
+    // A locked keyring says nothing about whether the key exists, so ask again next time
+    #[cfg(target_os = "linux")]
+    let loaded = match linux_secrets::load(service_id) {
+        linux_secrets::Lookup::Found(key) => Some(key),
+        linux_secrets::Lookup::Missing => None,
+        linux_secrets::Lookup::Unavailable => return None,
+    };
+    #[cfg(not(target_os = "linux"))]
     let loaded = load_api_key_uncached(service_id);
     if let Ok(mut cache) = key_cache().lock() {
         cache.insert(service_id.to_string(), loaded.clone());
@@ -277,6 +290,7 @@ pub fn load_api_key(service_id: &str) -> Option<String> {
     loaded
 }
 
+#[cfg(not(target_os = "linux"))]
 fn load_api_key_uncached(service_id: &str) -> Option<String> {
     #[cfg(target_os = "macos")]
     {
@@ -305,10 +319,14 @@ fn load_api_key_uncached(service_id: &str) -> Option<String> {
         win_dpapi::unprotect_file_bytes(&raw)
     }
 
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    {
-        let _ = service_id;
-        None
+}
+
+/// Why `load_api_key` found nothing for a service that should have a key.
+pub fn missing_key_message(service_id: &str) -> &'static str {
+    if cfg!(target_os = "linux") && has_api_key(service_id) {
+        "Your login keyring is locked. Unlock it to sync this balance."
+    } else {
+        "No API key stored for this service."
     }
 }
 
@@ -343,10 +361,9 @@ pub fn has_api_key(service_id: &str) -> bool {
             .unwrap_or(false)
     }
 
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(target_os = "linux")]
     {
-        let _ = service_id;
-        false
+        linux_secrets::exists(service_id)
     }
 }
 
@@ -379,10 +396,16 @@ pub fn delete_api_key(service_id: &str) -> Result<(), String> {
         Ok(())
     }
 
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(target_os = "linux")]
     {
-        let _ = service_id;
-        Ok(())
+        let deleted = linux_secrets::delete(service_id);
+        if deleted.is_err() {
+            // The key is still there, so don't remember it as gone
+            if let Ok(mut cache) = key_cache().lock() {
+                cache.remove(service_id);
+            }
+        }
+        deleted
     }
 }
 
