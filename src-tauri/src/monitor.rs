@@ -20,13 +20,14 @@ use crate::models::{
     ResetReminderState,
 };
 use crate::providers::balances::{
-    fetch_optional_api_balances, LIVE_DEEPSEEK_KEY_ID, LIVE_OPENROUTER_KEY_ID,
+    apply_balance_peak, fetch_optional_api_balances, LIVE_DEEPSEEK_KEY_ID, LIVE_OPENROUTER_KEY_ID,
 };
 use crate::providers::claude::{
-    is_bridge_installed, telemetry_file_path, upgrade_bridge_plugin_if_outdated, TELEMETRY_FILENAME,
+    is_bridge_installed, telemetry_file_path, TELEMETRY_FILENAME,
 };
 use crate::providers::manual_sync::{
-    fetch_manual_api_balance, has_api_key, load_api_key, store_api_key,
+    delete_api_key, fetch_manual_api_balance, has_api_key, load_api_key, store_api_key,
+    ApiBalanceReading,
 };
 use crate::providers::{build_live_providers, collect_cli_diagnostics};
 use crate::sound::{play_notification_sound, SoundCue};
@@ -78,6 +79,9 @@ pub struct SharedInner {
     pub manual_services: Vec<ManualService>,
     pub history: Vec<HistorySample>,
     pub last_cleared_history: Option<Vec<HistorySample>>,
+    /// Data-loading problems to show in the UI until dismissed
+    pub notices: Vec<String>,
+    pub balance_peaks: HashMap<String, f64>,
     pub cached_burn_rates: Vec<BurnRateStats>,
     pub cli_diagnostics: Vec<CliDiagnostic>,
     pub settings: AppSettings,
@@ -122,7 +126,7 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(storage: AppStorage) -> Self {
-        let mut settings = storage.load_settings();
+        let (mut settings, settings_notice) = storage.load_settings();
         // Auto-migrate any legacy plaintext API keys from settings.json into OS DPAPI / Keychain
         let mut settings_migrated = false;
         if let Some(raw_ds) = settings.deepseek_api_key.take() {
@@ -158,7 +162,8 @@ impl AppState {
         let has_openrouter_api_key_cache =
             has_api_key(LIVE_OPENROUTER_KEY_ID) || settings.openrouter_api_key.is_some();
 
-        let manual_services = storage.load_manual_services();
+        let (manual_services, vault_notice) = storage.load_manual_services();
+        let balance_peaks = storage.load_balance_peaks();
         let history = storage.load_history();
         let cached_burn_rates = compute_burn_rates(&history);
         let cli_diagnostics = collect_cli_diagnostics(&settings);
@@ -169,7 +174,6 @@ impl AppState {
             Some(c) => (order_and_filter_providers(c.providers, &settings), c.last_poll_at),
             None => (Vec::new(), None),
         };
-        upgrade_bridge_plugin_if_outdated();
         let claude_bridge_installed_cache = is_bridge_installed();
         Self {
             inner: Mutex::new(SharedInner {
@@ -179,6 +183,8 @@ impl AppState {
                 manual_services,
                 history,
                 last_cleared_history: None,
+                notices: [settings_notice, vault_notice].into_iter().flatten().collect(),
+                balance_peaks,
                 cached_burn_rates,
                 cli_diagnostics,
                 settings,
@@ -226,16 +232,26 @@ impl AppState {
         DashboardPayload {
             revision: guard.revision,
             providers,
-            manual_services: guard.manual_services.clone(),
+            manual_services: guard
+                .manual_services
+                .iter()
+                .map(with_current_month_spend)
+                .collect(),
             burn_rates: guard.cached_burn_rates.clone(),
             expiring_quotas,
             cli_diagnostics: guard.cli_diagnostics.clone(),
-            settings: guard.settings.clone(),
+            settings: AppSettings {
+                // Legacy plaintext keys stay in the backend
+                deepseek_api_key: None,
+                openrouter_api_key: None,
+                ..guard.settings.clone()
+            },
             autostart_enabled,
             claude_bridge_installed: guard.claude_bridge_installed_cache,
             supports_windows_acrylic: crate::is_windows11_or_newer(),
             has_deepseek_api_key: guard.has_deepseek_api_key_cache,
             has_openrouter_api_key: guard.has_openrouter_api_key_cache,
+            notices: guard.notices.clone(),
             last_poll_at: guard.last_poll_at.clone(),
         }
     }
@@ -291,37 +307,173 @@ pub fn is_alert_silenced(settings: &AppSettings, now_utc: DateTime<Utc>) -> bool
         || is_in_quiet_hours(settings, now_utc)
 }
 
-fn advance_reset_timestamp(current: DateTime<Utc>, cadence: &str, now: DateTime<Utc>) -> DateTime<Utc> {
-    let mut next = current;
-    let step_days: i64 = match cadence {
-        "daily" => 1,
-        "weekly" => 7,
-        "monthly" => 30,
-        _ => return current,
+pub fn current_month_key() -> String {
+    Local::now().format("%Y-%m").to_string()
+}
+
+/// Adds to this month's spend, starting over when the calendar month changed.
+fn add_monthly_spend(svc: &mut ManualService, amount: f64) {
+    let month_key = current_month_key();
+    if svc.spent_month_key.as_deref() != Some(month_key.as_str()) {
+        svc.spent_this_month = 0.0;
+        svc.spent_month_key = Some(month_key);
+    }
+    if amount > 0.0 && amount.is_finite() {
+        svc.spent_this_month = ((svc.spent_this_month + amount) * 100.0).round() / 100.0;
+    }
+}
+
+pub fn accumulate_monthly_spend(svc: &mut ManualService, prev_val: f64, next_val: f64) {
+    let spent = if svc.display_mode == "used" {
+        next_val - prev_val
+    } else {
+        prev_val - next_val
     };
-    let mut safety = 0;
-    while next <= now && safety < 400 {
-        if cadence == "monthly" {
-            let local = next.with_timezone(&Local);
+    add_monthly_spend(svc, spent);
+}
+
+/// A copy for display, with spend from a previous calendar month shown as zero.
+fn with_current_month_spend(svc: &ManualService) -> ManualService {
+    let mut shown = svc.clone();
+    if shown.spent_month_key.as_deref() != Some(current_month_key().as_str()) {
+        shown.spent_this_month = 0.0;
+    }
+    shown
+}
+
+/// Writes a synced API balance into a card and counts any drop since the last sync as spend.
+fn apply_balance_reading(svc: &mut ManualService, reading: &ApiBalanceReading, now: String) {
+    let is_used_mode = svc.display_mode == "used";
+    let prev_remaining = if is_used_mode {
+        svc.max_value - svc.current_value
+    } else {
+        svc.current_value
+    };
+
+    if svc.currency != reading.currency {
+        // Amounts in different currencies can't be compared or added up
+        svc.currency = reading.currency.clone();
+        svc.max_value = reading.remaining.max(1.0);
+        svc.spent_this_month = 0.0;
+        svc.last_synced_at = None;
+    }
+    svc.max_value = svc
+        .max_value
+        .max(reading.total.unwrap_or(0.0))
+        .max(reading.remaining)
+        .max(1.0);
+    svc.current_value = if is_used_mode {
+        (svc.max_value - reading.remaining).clamp(0.0, svc.max_value)
+    } else {
+        reading.remaining.clamp(0.0, svc.max_value)
+    };
+    // Before the first sync the old value was only the user's estimate
+    let spent = if svc.last_synced_at.is_some() {
+        prev_remaining - reading.remaining
+    } else {
+        0.0
+    };
+    add_monthly_spend(svc, spent);
+    svc.last_sync_error = None;
+    svc.last_synced_at = Some(now.clone());
+    svc.updated_at = now;
+}
+
+fn days_in_month(year: i32, month: u32) -> u32 {
+    let (next_year, next_month) = if month == 12 { (year + 1, 1) } else { (year, month + 1) };
+    chrono::NaiveDate::from_ymd_opt(next_year, next_month, 1)
+        .and_then(|d| d.pred_opt())
+        .map(|d| d.day())
+        .unwrap_or(28)
+}
+
+/// Local day of month a reset date falls on.
+pub fn local_reset_day(iso: Option<&str>) -> Option<u32> {
+    let dt = DateTime::parse_from_rfc3339(iso?).ok()?;
+    Some(dt.with_timezone(&Local).day())
+}
+
+/// Moves a reset forward by one cycle, keeping the local clock time. Monthly resets return
+/// to `anchor_day` whenever the month is long enough for it.
+fn next_reset_step(
+    current: DateTime<Utc>,
+    cadence: &str,
+    anchor_day: Option<u32>,
+) -> Option<DateTime<Utc>> {
+    let local = current.with_timezone(&Local);
+    let date = match cadence {
+        "daily" => local.date_naive() + chrono::Duration::days(1),
+        "weekly" => local.date_naive() + chrono::Duration::days(7),
+        "monthly" => {
             let (year, month) = if local.month() == 12 {
                 (local.year() + 1, 1)
             } else {
                 (local.year(), local.month() + 1)
             };
-            let day = local.day().min(28);
-            if let Some(naive_date) = chrono::NaiveDate::from_ymd_opt(year, month, day) {
-                let naive_dt = naive_date.and_time(local.time());
-                if let Some(dt_local) = naive_dt.and_local_timezone(Local).earliest() {
-                    next = dt_local.with_timezone(&Utc);
-                    safety += 1;
-                    continue;
-                }
-            }
+            let day = anchor_day
+                .unwrap_or(local.day())
+                .clamp(1, days_in_month(year, month));
+            chrono::NaiveDate::from_ymd_opt(year, month, day)?
         }
-        next += chrono::Duration::days(step_days);
+        _ => return None,
+    };
+    let naive = date.and_time(local.time());
+    naive
+        .and_local_timezone(Local)
+        .earliest()
+        // The clock time is skipped by a DST change that day
+        .or_else(|| {
+            (naive + chrono::Duration::hours(1))
+                .and_local_timezone(Local)
+                .earliest()
+        })
+        .map(|dt| dt.with_timezone(&Utc))
+}
+
+fn advance_reset_timestamp(
+    current: DateTime<Utc>,
+    cadence: &str,
+    anchor_day: Option<u32>,
+    now: DateTime<Utc>,
+) -> DateTime<Utc> {
+    let mut next = current;
+    let mut safety = 0;
+    while next <= now && safety < 4_000 {
+        let Some(stepped) = next_reset_step(next, cadence, anchor_day) else {
+            break;
+        };
+        next = stepped;
         safety += 1;
     }
     next
+}
+
+/// Refills a card and rolls its reset date forward by one cycle (monthly if it has no
+/// cadence), then past any cycles that were missed.
+pub fn renew_service(svc: &mut ManualService, now: DateTime<Utc>) {
+    svc.current_value = if svc.display_mode == "used" {
+        0.0
+    } else {
+        svc.max_value
+    };
+    svc.updated_at = now.to_rfc3339();
+    let reset = svc.reset_at.clone().or_else(|| svc.next_reset_at.clone());
+    let Some(current) = reset
+        .as_deref()
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| dt.with_timezone(&Utc))
+    else {
+        return;
+    };
+    let cadence = svc.reset_cadence.clone().unwrap_or_else(|| "monthly".to_string());
+    if svc.reset_anchor_day.is_none() {
+        svc.reset_anchor_day = local_reset_day(reset.as_deref());
+    }
+    if let Some(first) = next_reset_step(current, &cadence, svc.reset_anchor_day) {
+        let next = advance_reset_timestamp(first, &cadence, svc.reset_anchor_day, now).to_rfc3339();
+        svc.reset_at = Some(next.clone());
+        svc.next_reset_at = Some(next);
+    }
 }
 
 pub fn process_manual_service_resets(services: &mut [ManualService], now: DateTime<Utc>) -> bool {
@@ -346,7 +498,12 @@ pub fn process_manual_service_resets(services: &mut [ManualService], now: DateTi
             };
             svc.updated_at = now_str.clone();
             if let Some(ref cadence) = svc.reset_cadence {
-                let advanced = advance_reset_timestamp(next_utc, cadence, now).to_rfc3339();
+                if svc.reset_anchor_day.is_none() {
+                    svc.reset_anchor_day = Some(next_utc.with_timezone(&Local).day());
+                }
+                let advanced =
+                    advance_reset_timestamp(next_utc, cadence, svc.reset_anchor_day, now)
+                        .to_rfc3339();
                 svc.next_reset_at = Some(advanced.clone());
                 svc.reset_at = Some(advanced);
             } else {
@@ -415,7 +572,11 @@ pub fn compute_reset_milestone_hour(secs_until_reset: i64) -> Option<u8> {
 
 fn format_manual_remaining_label(svc: &ManualService, remaining_val: f64) -> String {
     match svc.unit.as_str() {
-        "usd" => format!("${:.2} left", remaining_val),
+        "usd" => match svc.currency.as_deref() {
+            None => format!("${:.2} left", remaining_val),
+            Some("CNY") => format!("¥{:.2} left", remaining_val),
+            Some(code) => format!("{:.2} {} left", remaining_val, code),
+        },
         "credits" => format!("{} cr left", remaining_val.round() as i64),
         "requests" => format!("{} req left", remaining_val.round() as i64),
         _ => format!("{:.0}% left", remaining_val),
@@ -439,7 +600,7 @@ pub fn collect_all_expiring_quotas(
         }
         for group in &provider.groups {
             for bucket in &group.buckets {
-                if bucket.expired || !is_long_reset_window(bucket) {
+                if !bucket.has_reading() || !is_long_reset_window(bucket) {
                     continue;
                 }
                 let rem_pct = (bucket.remaining_fraction * 100.0).clamp(0.0, 100.0);
@@ -848,7 +1009,7 @@ fn lowest_bucket_in(providers: &[ProviderSnapshot], provider_filter: Option<&str
         .filter(|p| provider_filter.map(|f| p.id == f).unwrap_or(true))
         .flat_map(|p| p.groups.iter())
         .flat_map(|g| g.buckets.iter())
-        .filter(|b| !b.expired)
+        .filter(|b| b.has_reading())
         // Exclude synthetic prepaid API balance ref-scale ratios from overall `lowest_all`
         .filter(|b| provider_filter.is_some() || b.window != "prepaid")
         .map(|b| b.remaining_fraction)
@@ -873,7 +1034,7 @@ fn summarize_providers(providers: &[ProviderSnapshot]) -> String {
             .groups
             .iter()
             .flat_map(|g| g.buckets.iter())
-            .filter(|b| !b.expired)
+            .filter(|b| b.has_reading())
             .map(|b| b.remaining_fraction)
             .fold(f64::INFINITY, f64::min);
 
@@ -961,7 +1122,7 @@ fn find_tray_metric(
         "lowest_claude" => lowest_bucket_in(providers, Some("claude")),
         specific_id => all_buckets
             .iter()
-            .find(|b| b.id == specific_id)
+            .find(|b| b.id == specific_id && !b.unknown)
             .map(|b| b.remaining_fraction)
             .or_else(|| lowest_bucket_in(providers, None)),
     };
@@ -1010,7 +1171,7 @@ fn build_menu_bar_title(
                     .groups
                     .iter()
                     .flat_map(|g| g.buckets.iter())
-                    .filter(|b| !b.expired)
+                    .filter(|b| b.has_reading())
                     .map(|b| b.remaining_fraction)
                     .fold(f64::INFINITY, f64::min);
                 if min_p.is_finite() {
@@ -1243,6 +1404,27 @@ pub async fn evaluate_manual_reminders_now(app: &AppHandle) {
     }
 }
 
+/// Refills cards whose scheduled reset has passed. Takes `write_lock` like every other
+/// Vault change, so it can neither overwrite nor be overwritten by a concurrent edit.
+async fn apply_due_manual_resets(state: &AppState, now: DateTime<Utc>) {
+    let _write_guard = state.write_lock.lock().await;
+    let (storage, next) = {
+        let guard = state.inner.lock().await;
+        let mut next = guard.manual_services.clone();
+        if !process_manual_service_resets(&mut next, now) {
+            return;
+        }
+        (guard.storage.clone(), next)
+    };
+    // Keep the old state if it can't be saved; the next poll tries again
+    if storage.save_manual_services_async(next.clone()).await.is_err() {
+        return;
+    }
+    let mut guard = state.inner.lock().await;
+    guard.manual_services = next;
+    guard.revision = guard.revision.wrapping_add(1);
+}
+
 async fn apply_snapshots(
     app: &AppHandle,
     snapshots: Vec<ProviderSnapshot>,
@@ -1252,12 +1434,12 @@ async fn apply_snapshots(
     let now_utc = Utc::now();
     let now_str = now_utc.to_rfc3339();
     let mut alerts_to_send: Vec<(String, String, SoundCue)> = Vec::new();
+    apply_due_manual_resets(&state, now_utc).await;
     let (
         storage_handle,
         history_delta_to_save,
         reminders_to_save,
         checkins_to_save,
-        manual_to_save,
         cached_snap_to_save,
         settings_snapshot,
         manual_snapshot,
@@ -1267,9 +1449,6 @@ async fn apply_snapshots(
         guard.revision = guard.revision.wrapping_add(1);
         guard.providers = snapshots.clone();
         guard.last_poll_at = Some(now_str.clone());
-
-        let manual_reset_changed = process_manual_service_resets(&mut guard.manual_services, now_utc);
-        let manual_to_save = manual_reset_changed.then(|| guard.manual_services.clone());
 
         // Only record history and evaluate alerts against providers that were freshly fetched
         // on this poll (prevents fast-path Claude refreshes from acting on stale AGY/Codex data).
@@ -1305,7 +1484,7 @@ async fn apply_snapshots(
                 }
                 for group in &provider.groups {
                     for bucket in &group.buckets {
-                        if bucket.window == "prepaid" {
+                        if bucket.window == "prepaid" || bucket.unknown {
                             continue;
                         }
                         if bucket.expired {
@@ -1436,7 +1615,6 @@ async fn apply_snapshots(
             history_delta_to_save,
             reminders_to_save,
             checkins_to_save,
-            manual_to_save,
             cached_snap,
             guard.settings.clone(),
             manual_copy,
@@ -1454,9 +1632,6 @@ async fn apply_snapshots(
     }
     if let Some(checkins) = checkins_to_save {
         let _ = storage_handle.save_stale_checkins_async(checkins).await;
-    }
-    if let Some(man) = manual_to_save {
-        let _ = storage_handle.save_manual_services_async(man).await;
     }
     let _ = storage_handle
         .save_last_snapshot_async(cached_snap_to_save)
@@ -1536,23 +1711,7 @@ pub async fn sync_manual_service_by_id(
         let mut matched = None;
         if let Some(slot) = next.iter_mut().find(|s| s.id == service_id) {
             match &result {
-                Ok(reading) => {
-                    if let Some(total) = reading.total_usd {
-                        if total > slot.max_value {
-                            slot.max_value = total;
-                        }
-                    }
-                    if reading.remaining_usd > slot.max_value {
-                        slot.max_value = reading.remaining_usd.max(1.0);
-                    }
-                    slot.current_value = if slot.display_mode == "used" {
-                        (slot.max_value - reading.remaining_usd).clamp(0.0, slot.max_value)
-                    } else {
-                        reading.remaining_usd.clamp(0.0, slot.max_value)
-                    };
-                    slot.last_sync_error = None;
-                    slot.updated_at = now;
-                }
+                Ok(reading) => apply_balance_reading(slot, reading, now),
                 Err(err) => {
                     slot.last_sync_error = Some(err.clone());
                 }
@@ -1563,9 +1722,9 @@ pub async fn sync_manual_service_by_id(
     };
 
     if updated_svc.is_some() {
-        let _ = storage
+        storage
             .save_manual_services_async(services_to_save.clone())
-            .await;
+            .await?;
         let (providers_snap, manual_snap, settings_snap, tray_handles) = {
             let mut guard = state.inner.lock().await;
             guard.manual_services = services_to_save;
@@ -1613,6 +1772,78 @@ pub async fn sync_manual_service_by_id(
         state.pending_ui_sync.store(true, Ordering::Release);
     }
     Ok(payload)
+}
+
+/// How long a deleted card's API key is kept, comfortably longer than the Undo toast.
+const KEY_DELETE_GRACE_SECS: i64 = 60;
+
+/// Removes the stored API keys of deleted cards once they can no longer be restored.
+/// The list is saved, so quitting within the grace period doesn't leave keys behind.
+pub fn schedule_key_cleanup(app: &AppHandle, service_ids: Vec<String>) {
+    if service_ids.is_empty() {
+        return;
+    }
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        {
+            let state = handle.state::<AppState>();
+            let _write_guard = state.write_lock.lock().await;
+            let storage = state.inner.lock().await.storage.clone();
+            let due = Utc::now().timestamp() + KEY_DELETE_GRACE_SECS;
+            let mut pending = storage.load_pending_key_deletes();
+            pending.extend(service_ids.into_iter().map(|id| (id, due)));
+            let _ = storage.save_pending_key_deletes_async(pending).await;
+        }
+        tokio::time::sleep(Duration::from_secs(KEY_DELETE_GRACE_SECS as u64 + 1)).await;
+        purge_deleted_service_keys(&handle, false).await;
+    });
+}
+
+/// `after_restart` ignores the grace period, since Undo doesn't survive a restart.
+pub async fn purge_deleted_service_keys(app: &AppHandle, after_restart: bool) {
+    let state = app.state::<AppState>();
+    let _write_guard = state.write_lock.lock().await;
+    let (storage, live_ids) = {
+        let guard = state.inner.lock().await;
+        let ids: HashSet<String> = guard.manual_services.iter().map(|s| s.id.clone()).collect();
+        (guard.storage.clone(), ids)
+    };
+    let pending = storage.load_pending_key_deletes();
+    if pending.is_empty() {
+        return;
+    }
+    let (to_delete, keep) =
+        split_pending_key_deletes(pending, &live_ids, Utc::now().timestamp(), after_restart);
+    let _ = tokio::task::spawn_blocking(move || {
+        for id in to_delete {
+            let _ = delete_api_key(&id);
+        }
+    })
+    .await;
+    let _ = storage.save_pending_key_deletes_async(keep).await;
+}
+
+/// Splits pending deletions into keys to remove now and entries to keep waiting.
+/// Cards that were restored drop out of both.
+fn split_pending_key_deletes(
+    pending: HashMap<String, i64>,
+    live_ids: &HashSet<String>,
+    now_epoch: i64,
+    after_restart: bool,
+) -> (Vec<String>, HashMap<String, i64>) {
+    let mut to_delete = Vec::new();
+    let mut keep = HashMap::new();
+    for (id, due) in pending {
+        if live_ids.contains(&id) {
+            continue;
+        }
+        if after_restart || due <= now_epoch {
+            to_delete.push(id);
+        } else {
+            keep.insert(id, due);
+        }
+    }
+    (to_delete, keep)
 }
 
 async fn sync_linked_manual_services(app: AppHandle) {
@@ -1729,8 +1960,19 @@ async fn poll_once_inner(app: &AppHandle, force_diagnostics: bool) -> DashboardP
 
         // Remove stale optional API balance cards before appending freshly fetched ones
         existing_snapshots.retain(|p| p.id != "deepseek-api" && p.id != "openrouter-api");
-        if let Ok(extra_snaps) = balances_handle.await {
-            existing_snapshots.extend(extra_snaps);
+        if let Ok(mut fetched) = balances_handle.await {
+            let peaks_to_save = {
+                let mut guard = state.inner.lock().await;
+                let mut changed = false;
+                for fetch in &mut fetched {
+                    changed |= apply_balance_peak(fetch, &mut guard.balance_peaks);
+                }
+                changed.then(|| (guard.storage.clone(), guard.balance_peaks.clone()))
+            };
+            if let Some((storage, peaks)) = peaks_to_save {
+                let _ = storage.save_balance_peaks_async(peaks).await;
+            }
+            existing_snapshots.extend(fetched.into_iter().map(|f| f.snapshot));
         }
 
         if let Some(dh) = diag_handle {
@@ -1953,7 +2195,7 @@ pub fn spawn_background_poller(app: AppHandle) {
                 let any_low_or_soon = guard.providers.iter().any(|p| {
                     p.status != "ok"
                         || p.groups.iter().flat_map(|g| g.buckets.iter()).any(|b| {
-                            if b.expired {
+                            if !b.has_reading() {
                                 return false;
                             }
                             if b.remaining_fraction <= warn_frac {
@@ -2009,7 +2251,172 @@ pub fn spawn_background_poller(app: AppHandle) {
 mod tests {
     use super::*;
     use crate::models::QuotaGroup;
-    use chrono::Duration as ChronoDuration;
+    use chrono::{Duration as ChronoDuration, TimeZone};
+
+    fn make_service(id: &str, value: f64, max: f64) -> ManualService {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "name": id, "subtitle": "", "iconKey": "x", "accentColor": "#fff",
+            "unit": "usd", "displayMode": "remaining", "currentValue": value, "maxValue": max,
+            "resetLabel": null, "notes": "", "updatedAt": ""
+        }))
+        .unwrap()
+    }
+
+    fn local_ts(y: i32, mo: u32, d: u32) -> DateTime<Utc> {
+        Local
+            .with_ymd_and_hms(y, mo, d, 23, 59, 0)
+            .unwrap()
+            .with_timezone(&Utc)
+    }
+
+    fn local_date(iso: Option<&String>) -> String {
+        DateTime::parse_from_rfc3339(iso.unwrap())
+            .unwrap()
+            .with_timezone(&Local)
+            .format("%Y-%m-%d %H:%M")
+            .to_string()
+    }
+
+    fn reading(remaining: f64, currency: Option<&str>) -> ApiBalanceReading {
+        ApiBalanceReading {
+            remaining,
+            total: None,
+            currency: currency.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn monthly_auto_reset_returns_to_its_original_day() {
+        let mut services = vec![ManualService {
+            reset_at: Some(local_ts(2026, 1, 31).to_rfc3339()),
+            reset_cadence: Some("monthly".to_string()),
+            auto_reset_enabled: true,
+            ..make_service("flow", 5.0, 50.0)
+        }];
+        let mut seen = Vec::new();
+        for (month, day) in [(1, 31), (2, 28), (3, 31), (4, 30)] {
+            let now = local_ts(2026, month, day) + ChronoDuration::minutes(1);
+            assert!(process_manual_service_resets(&mut services, now));
+            seen.push(local_date(services[0].reset_at.as_ref()));
+        }
+        assert_eq!(
+            seen,
+            ["2026-02-28 23:59", "2026-03-31 23:59", "2026-04-30 23:59", "2026-05-31 23:59"]
+        );
+        assert_eq!(services[0].current_value, 50.0);
+    }
+
+    #[test]
+    fn renew_follows_the_cadence_and_skips_missed_cycles() {
+        let now = local_ts(2026, 3, 10) + ChronoDuration::minutes(1);
+        let renew = |cadence: Option<&str>, reset: DateTime<Utc>| {
+            let mut svc = ManualService {
+                reset_at: Some(reset.to_rfc3339()),
+                reset_cadence: cadence.map(str::to_string),
+                ..make_service("x", 5.0, 50.0)
+            };
+            renew_service(&mut svc, now);
+            assert_eq!(svc.current_value, 50.0);
+            assert_eq!(svc.reset_at, svc.next_reset_at);
+            local_date(svc.reset_at.as_ref())
+        };
+        assert_eq!(renew(Some("daily"), local_ts(2026, 3, 10)), "2026-03-11 23:59");
+        assert_eq!(renew(Some("weekly"), local_ts(2026, 3, 10)), "2026-03-17 23:59");
+        assert_eq!(renew(Some("weekly"), local_ts(2026, 2, 17)), "2026-03-17 23:59");
+        assert_eq!(renew(None, local_ts(2026, 3, 10)), "2026-04-10 23:59");
+        // Renewing early still moves exactly one cycle ahead
+        assert_eq!(renew(Some("weekly"), local_ts(2026, 3, 12)), "2026-03-19 23:59");
+    }
+
+    #[test]
+    fn synced_balance_drops_count_as_spend_after_the_first_sync() {
+        let mut svc = make_service("ds", 38.5, 50.0);
+        apply_balance_reading(&mut svc, &reading(12.0, None), "t1".to_string());
+        assert_eq!(svc.spent_this_month, 0.0, "the first sync only corrects the estimate");
+        apply_balance_reading(&mut svc, &reading(9.5, None), "t2".to_string());
+        assert_eq!(svc.spent_this_month, 2.5);
+        apply_balance_reading(&mut svc, &reading(60.0, None), "t3".to_string());
+        assert_eq!((svc.spent_this_month, svc.max_value), (2.5, 60.0), "top-ups aren't spend");
+
+        svc.spent_month_key = Some("2000-01".to_string());
+        assert_eq!(with_current_month_spend(&svc).spent_this_month, 0.0);
+    }
+
+    #[test]
+    fn synced_balance_in_another_currency_is_not_mixed_with_usd() {
+        let mut svc = make_service("ds", 40.0, 50.0);
+        apply_balance_reading(&mut svc, &reading(10.0, None), "t1".to_string());
+        apply_balance_reading(&mut svc, &reading(8.0, Some("CNY")), "t2".to_string());
+        assert_eq!(svc.currency.as_deref(), Some("CNY"));
+        assert_eq!((svc.current_value, svc.max_value, svc.spent_this_month), (8.0, 8.0, 0.0));
+        assert_eq!(format_manual_remaining_label(&svc, 8.0), "¥8.00 left");
+    }
+
+    #[test]
+    fn deleted_card_keys_wait_for_undo_and_restored_cards_keep_theirs() {
+        let pending = HashMap::from([
+            ("due".to_string(), 100),
+            ("waiting".to_string(), 500),
+            ("restored".to_string(), 100),
+        ]);
+        let live = HashSet::from(["restored".to_string()]);
+        let (delete, keep) = split_pending_key_deletes(pending.clone(), &live, 200, false);
+        assert_eq!(delete, ["due"]);
+        assert_eq!(keep.keys().collect::<Vec<_>>(), ["waiting"]);
+        let (mut delete, keep) = split_pending_key_deletes(pending, &live, 200, true);
+        delete.sort();
+        assert_eq!(delete, ["due", "waiting"]);
+        assert!(keep.is_empty());
+    }
+
+    #[tokio::test]
+    async fn scheduled_reset_waits_for_a_vault_edit_and_keeps_both() {
+        let dir = std::env::temp_dir().join(format!("ai-arsenal-test-{}", uuid::Uuid::new_v4()));
+        let storage = AppStorage::new(dir.clone());
+        let now = Utc::now();
+        storage
+            .save_manual_services(&[ManualService {
+                reset_at: Some((now - ChronoDuration::hours(1)).to_rfc3339()),
+                reset_cadence: Some("weekly".to_string()),
+                auto_reset_enabled: true,
+                ..make_service("flow", 5.0, 50.0)
+            }])
+            .unwrap();
+        let state = Arc::new(AppState::new(storage.clone()));
+
+        let edit_guard = state.write_lock.lock().await;
+        let task_state = state.clone();
+        let reset = tokio::spawn(async move { apply_due_manual_resets(&task_state, now).await });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        // An edit in progress: read, save, commit
+        let mut edited = state.inner.lock().await.manual_services.clone();
+        assert_eq!(edited[0].current_value, 5.0, "reset must wait for the lock");
+        edited[0].notes = "edited".to_string();
+        storage.save_manual_services(&edited).unwrap();
+        state.inner.lock().await.manual_services = edited;
+        drop(edit_guard);
+        reset.await.unwrap();
+
+        let (on_disk, _) = storage.load_manual_services();
+        let in_memory = state.inner.lock().await.manual_services.clone();
+        for services in [on_disk, in_memory] {
+            assert_eq!(services[0].notes, "edited");
+            assert_eq!(services[0].current_value, 50.0);
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn unknown_reading_is_left_out_of_the_tray_and_reminders() {
+        let reset = (Utc::now() + ChronoDuration::hours(5)).to_rfc3339();
+        let mut provider =
+            make_provider("antigravity", "Antigravity", "gemini-weekly", "weekly", 0.0, Some(reset));
+        provider.groups[0].buckets[0].unknown = true;
+        assert_eq!(lowest_bucket_in(&[provider.clone()], None), None);
+        let (fraction, _, _) = find_tray_metric(&[provider.clone()], "gemini-weekly", &[], false);
+        assert_eq!(fraction, None);
+        assert!(collect_expiring_quotas(&[provider], &AppSettings::default(), Utc::now()).is_empty());
+    }
 
     fn make_provider(
         id: &str,
@@ -2045,6 +2452,7 @@ mod tests {
                     remaining_fraction,
                     reset_time,
                     expired: false,
+                    unknown: false,
                 }],
             }],
             metrics: Vec::new(),
@@ -2353,6 +2761,9 @@ mod tests {
             api_provider: None,
             has_api_key: false,
             last_sync_error: None,
+            last_synced_at: None,
+            currency: None,
+            reset_anchor_day: None,
             notes: String::new(),
             alert_below_pct: Some(15),
             updated_at: now.to_rfc3339(),
@@ -2382,6 +2793,9 @@ mod tests {
             api_provider: None,
             has_api_key: false,
             last_sync_error: None,
+            last_synced_at: None,
+            currency: None,
+            reset_anchor_day: None,
             notes: String::new(),
             alert_below_pct: Some(15),
             updated_at: now.to_rfc3339(),
@@ -2506,6 +2920,9 @@ mod tests {
             api_provider: None,
             has_api_key: false,
             last_sync_error: None,
+            last_synced_at: None,
+            currency: None,
+            reset_anchor_day: None,
             notes: String::new(),
             alert_below_pct: Some(20),
             updated_at: (now - ChronoDuration::days(1)).to_rfc3339(),

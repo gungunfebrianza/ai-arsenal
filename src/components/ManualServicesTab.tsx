@@ -67,6 +67,7 @@ interface ManualServicesTabProps {
   onClearFocusedService?: () => void;
   onUpsert: (input: ManualServiceInput) => Promise<void>;
   onUpdateValue: (id: string, value: number) => Promise<void>;
+  onRenew: (id: string) => Promise<void>;
   onReorder: (orderedIds: string[]) => Promise<void>;
   onDelete: (service: ManualService, index: number) => Promise<void>;
   onSetApiKey: (serviceId: string, apiKey: string) => Promise<void>;
@@ -86,7 +87,6 @@ interface ServicePreset {
   unit: ManualUnit;
   displayMode: ManualDisplayMode;
   maxValue: number;
-  currentValue: number;
   resetLabel: string;
   defaultResetDays?: number;
   remindBeforeReset: boolean;
@@ -129,17 +129,14 @@ function isoFirstOfNextMonth(): string {
   return next.toISOString();
 }
 
-function isoPlusOneMonth(iso: string | null): string {
-  const base =
-    iso && !Number.isNaN(Date.parse(iso)) ? new Date(iso) : new Date();
-  const next = new Date(base);
-  next.setMonth(next.getMonth() + 1);
-  if (next.getTime() <= Date.now()) {
-    const fallback = new Date();
-    fallback.setMonth(fallback.getMonth() + 1);
-    return fallback.toISOString();
-  }
-  return next.toISOString();
+const CADENCE_STEP: Record<ResetCadence, string> = {
+  daily: "+1 day",
+  weekly: "+1 wk",
+  monthly: "+1 mo",
+};
+
+function cadenceStep(cadence: ResetCadence | null | undefined): string {
+  return CADENCE_STEP[cadence ?? "monthly"];
 }
 
 const PRESETS: ServicePreset[] = [
@@ -153,7 +150,6 @@ const PRESETS: ServicePreset[] = [
     unit: "credits",
     displayMode: "remaining",
     maxValue: 1000,
-    currentValue: 1000,
     resetLabel: "Monthly credits",
     defaultResetDays: 30,
     remindBeforeReset: true,
@@ -172,7 +168,6 @@ const PRESETS: ServicePreset[] = [
     unit: "credits",
     displayMode: "remaining",
     maxValue: 600,
-    currentValue: 600,
     resetLabel: "Monthly credits",
     defaultResetDays: 30,
     remindBeforeReset: true,
@@ -191,7 +186,6 @@ const PRESETS: ServicePreset[] = [
     unit: "usd",
     displayMode: "remaining",
     maxValue: 50,
-    currentValue: 35,
     resetLabel: "Prepaid balance",
     remindBeforeReset: false,
     reminderLeadHours: 24,
@@ -209,7 +203,6 @@ const PRESETS: ServicePreset[] = [
     unit: "usd",
     displayMode: "remaining",
     maxValue: 50,
-    currentValue: 35,
     resetLabel: "Prepaid balance",
     remindBeforeReset: false,
     reminderLeadHours: 24,
@@ -227,7 +220,6 @@ const PRESETS: ServicePreset[] = [
     unit: "usd",
     displayMode: "remaining",
     maxValue: 20,
-    currentValue: 17.5,
     resetLabel: "No expiry",
     remindBeforeReset: false,
     reminderLeadHours: 24,
@@ -246,7 +238,6 @@ const PRESETS: ServicePreset[] = [
     unit: "usd",
     displayMode: "remaining",
     maxValue: 50,
-    currentValue: 40,
     resetLabel: "Prepaid / GCP",
     remindBeforeReset: false,
     reminderLeadHours: 24,
@@ -264,7 +255,6 @@ const PRESETS: ServicePreset[] = [
     unit: "requests",
     displayMode: "remaining",
     maxValue: 500,
-    currentValue: 420,
     resetLabel: "Monthly cycle",
     defaultResetDays: 30,
     remindBeforeReset: true,
@@ -284,7 +274,6 @@ const PRESETS: ServicePreset[] = [
     unit: "usd",
     displayMode: "remaining",
     maxValue: 50,
-    currentValue: 38.5,
     resetLabel: "Prepaid balance",
     remindBeforeReset: false,
     reminderLeadHours: 24,
@@ -303,7 +292,6 @@ const PRESETS: ServicePreset[] = [
     unit: "credits",
     displayMode: "remaining",
     maxValue: 900,
-    currentValue: 740,
     resetLabel: "Monthly renewal",
     defaultResetDays: 30,
     remindBeforeReset: true,
@@ -323,7 +311,6 @@ const PRESETS: ServicePreset[] = [
     unit: "percent",
     displayMode: "remaining",
     maxValue: 100,
-    currentValue: 90,
     resetLabel: "Daily rolling",
     remindBeforeReset: false,
     reminderLeadHours: 24,
@@ -403,7 +390,7 @@ const DEFAULT_FORM: ManualServiceInput = {
   accentColor: "#06b6d4",
   unit: "credits",
   displayMode: "remaining",
-  currentValue: 1000,
+  currentValue: 0,
   maxValue: 1000,
   resetLabel: "Monthly",
   resetAt: null,
@@ -610,7 +597,7 @@ const ManualServiceCard: React.FC<ManualServiceCardProps> = React.memo(
                     <span className="manual-spent-inline">
                       {" · "}
                       <TrendingDown size={9} style={{ verticalAlign: "-1px" }} />{" "}
-                      {formatUnitValue(spentThisMonth, svc.unit)}/mo
+                      {formatUnitValue(spentThisMonth, svc.unit, svc.currency)}/mo
                     </span>
                   )}
                 </p>
@@ -647,7 +634,7 @@ const ManualServiceCard: React.FC<ManualServiceCardProps> = React.memo(
               onClick={() => onReset(svc)}
               title={
                 svc.resetAt
-                  ? "Refill & roll reset date +1 month"
+                  ? `Refill & roll reset date ${cadenceStep(svc.resetCadence)}`
                   : svc.displayMode === "remaining"
                     ? "Refill to 100%"
                     : "Reset usage to 0"
@@ -687,7 +674,7 @@ const ManualServiceCard: React.FC<ManualServiceCardProps> = React.memo(
               ) : (
                 <>
                   Cycle ended · Refill {svc.name} to{" "}
-                  <strong>{formatUnitValue(svc.maxValue, svc.unit)}</strong>?
+                  <strong>{formatUnitValue(svc.maxValue, svc.unit, svc.currency)}</strong>?
                 </>
               )}
             </span>
@@ -697,7 +684,7 @@ const ManualServiceCard: React.FC<ManualServiceCardProps> = React.memo(
               onClick={() => onReset(svc)}
             >
               <RotateCcw size={10} />
-              <span>Renew +1 mo</span>
+              <span>Renew {cadenceStep(svc.resetCadence)}</span>
             </button>
           </div>
         )}
@@ -707,6 +694,7 @@ const ManualServiceCard: React.FC<ManualServiceCardProps> = React.memo(
           value={activeValue}
           max={svc.maxValue}
           unit={svc.unit}
+          currency={svc.currency}
           displayMode={svc.displayMode}
           accentColor={svc.accentColor}
           alertThresholdPct={svc.alertBelowPct}
@@ -737,6 +725,7 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
   onClearFocusedService,
   onUpsert,
   onUpdateValue,
+  onRenew,
   onReorder,
   onDelete,
   onSetApiKey,
@@ -753,6 +742,9 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
   const [form, setForm] = useState<ManualServiceInput>(DEFAULT_FORM);
   const [editingSpentThisMonth, setEditingSpentThisMonth] = useState(0);
   const initialFormSnapshotRef = useRef<string>("");
+  /** Text of the balance field; empty until the user enters a real number. */
+  const [balanceDraft, setBalanceDraft] = useState("");
+  const balanceInputRef = useRef<HTMLInputElement>(null);
   const [confirmDiscard, setConfirmDiscard] = useState(false);
   const [apiKeyDraft, setApiKeyDraft] = useState("");
   const [savingApiKey, setSavingApiKey] = useState(false);
@@ -827,7 +819,7 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
           accentColor: preset.accentColor,
           unit: preset.unit,
           displayMode: preset.displayMode,
-          currentValue: preset.currentValue,
+          currentValue: 0,
           maxValue: preset.maxValue,
           resetLabel: preset.resetLabel,
           resetAt: preset.defaultResetDays
@@ -848,9 +840,13 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
       : { ...DEFAULT_FORM };
     initialFormSnapshotRef.current = JSON.stringify(nextForm);
     setForm(nextForm);
+    setBalanceDraft("");
     setApiKeyDraft("");
     setConfirmDiscard(false);
     setDrawerOpen(true);
+    if (preset) {
+      window.requestAnimationFrame(() => balanceInputRef.current?.focus());
+    }
   }, []);
 
   const openEdit = useCallback((svc: ManualService) => {
@@ -872,6 +868,7 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
       dashboardUrl: svc.dashboardUrl ?? null,
       staleCheckinDays: svc.staleCheckinDays ?? null,
       autoRenewPrompt: svc.autoRenewPrompt ?? true,
+      resetAnchorDay: svc.resetAnchorDay ?? null,
       resetSpentThisMonth: false,
       resetCadence: svc.resetCadence ?? null,
       nextResetAt: svc.nextResetAt ?? null,
@@ -882,6 +879,7 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
     };
     initialFormSnapshotRef.current = JSON.stringify(nextForm);
     setForm(nextForm);
+    setBalanceDraft(String(svc.currentValue));
     setApiKeyDraft("");
     setConfirmDiscard(false);
     setDrawerOpen(true);
@@ -958,7 +956,7 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
     }
   };
 
-  const handleQuickPresetClick = async (preset: ServicePreset) => {
+  const handleQuickPresetClick = (preset: ServicePreset) => {
     // Guard against duplicate cards: clicking an already-tracked preset opens it for editing
     const existing = services.find(
       (s) => s.name.trim().toLowerCase() === preset.name.trim().toLowerCase(),
@@ -967,32 +965,8 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
       openEdit(existing);
       return;
     }
-    await onUpsert({
-      id: null,
-      name: preset.name,
-      subtitle: preset.subtitle,
-      iconKey: preset.iconKey,
-      accentColor: preset.accentColor,
-      unit: preset.unit,
-      displayMode: preset.displayMode,
-      currentValue: preset.currentValue,
-      maxValue: preset.maxValue,
-      resetLabel: preset.resetLabel,
-      resetAt: preset.defaultResetDays
-        ? isoDateOffsetDays(preset.defaultResetDays)
-        : null,
-      remindBeforeReset: preset.remindBeforeReset,
-      reminderLeadHours: preset.reminderLeadHours,
-      dashboardUrl: preset.dashboardUrl,
-      staleCheckinDays: preset.staleCheckinDays,
-      autoRenewPrompt: preset.autoRenewPrompt,
-      resetCadence: preset.resetCadence ?? null,
-      nextResetAt: null,
-      autoResetEnabled: false,
-      apiProvider: preset.apiProvider ?? null,
-      notes: "",
-      alertBelowPct: 20,
-    });
+    // Never save made-up numbers: the drawer asks for the real balance first
+    openCreate(preset);
   };
 
   const handleSlideChange = useCallback((id: string, val: number) => {
@@ -1020,36 +994,13 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
         ...prev,
         [svc.id]: (prev[svc.id] ?? 0) + 1,
       }));
-      if (svc.resetAt) {
-        await onUpsert({
-          id: svc.id,
-          name: svc.name,
-          subtitle: svc.subtitle,
-          iconKey: svc.iconKey,
-          accentColor: svc.accentColor,
-          unit: svc.unit,
-          displayMode: svc.displayMode,
-          currentValue: target,
-          maxValue: svc.maxValue,
-          resetLabel: svc.resetLabel,
-          resetAt: isoPlusOneMonth(svc.resetAt),
-          remindBeforeReset: svc.remindBeforeReset,
-          reminderLeadHours: svc.reminderLeadHours ?? 24,
-          dashboardUrl: svc.dashboardUrl ?? null,
-          staleCheckinDays: svc.staleCheckinDays ?? null,
-          autoRenewPrompt: svc.autoRenewPrompt ?? true,
-          resetCadence: svc.resetCadence ?? null,
-          nextResetAt: svc.nextResetAt ?? null,
-          autoResetEnabled: Boolean(svc.autoResetEnabled),
-          apiProvider: svc.apiProvider ?? null,
-          notes: svc.notes,
-          alertBelowPct: svc.alertBelowPct,
-        });
+      if (svc.resetAt || svc.nextResetAt) {
+        await onRenew(svc.id);
       } else {
         await handleSlideCommit(svc.id, target);
       }
     },
-    [handleSlideCommit, onUpsert],
+    [handleSlideCommit, onRenew],
   );
 
   const handleSync = useCallback(
@@ -1168,7 +1119,7 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
       if (s.alertBelowPct !== null && s.alertBelowPct > 0) {
         if (remRatio * 100 <= s.alertBelowPct) lowCount += 1;
       }
-      if (s.unit === "usd") {
+      if (s.unit === "usd" && !s.currency) {
         usdCount += 1;
         usdSpentMonth += s.spentThisMonth ?? 0;
         usdRemaining +=
@@ -1286,8 +1237,8 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
             )}
           </div>
           <p className="manual-empty-copy">
-            One tap adds Google Flow, Higgsfield AI, Claude, OpenAI, DeepSeek,
-            or Gemini with expiry alerts, check-in nudges, auto-refills, and live
+            Pick a tool and enter your balance. Google Flow, Higgsfield AI,
+            Claude, OpenAI, DeepSeek, and Gemini come with expiry alerts, check-in nudges, auto-refills, and live
             OpenRouter/DeepSeek API key sync.
           </p>
 
@@ -1577,8 +1528,9 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
                       ...form,
                       unit: nextUnit,
                       maxValue: defaultMax,
-                      currentValue: defaultMax,
+                      currentValue: 0,
                     });
+                    setBalanceDraft("");
                   }}
                 >
                   <option value="credits">Credits (cr)</option>
@@ -1616,11 +1568,11 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
                   disabled={form.unit === "percent"}
                   onChange={(e) => {
                     const m = Math.max(1, parseFloat(e.target.value) || 1);
-                    setForm({
-                      ...form,
-                      maxValue: m,
-                      currentValue: Math.min(form.currentValue, m),
-                    });
+                    const capped = Math.min(form.currentValue, m);
+                    setForm({ ...form, maxValue: m, currentValue: capped });
+                    if (balanceDraft && capped !== form.currentValue) {
+                      setBalanceDraft(String(capped));
+                    }
                   }}
                 />
               </label>
@@ -1670,6 +1622,7 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
                       ...form,
                       resetAt: iso,
                       nextResetAt: iso,
+                      resetAnchorDay: null,
                       remindBeforeReset: iso ? true : form.remindBeforeReset,
                     });
                   }}
@@ -1684,6 +1637,7 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
                         ...form,
                         resetAt: iso,
                         nextResetAt: iso,
+                        resetAnchorDay: null,
                         remindBeforeReset: true,
                       });
                     }}
@@ -1699,6 +1653,7 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
                         ...form,
                         resetAt: iso,
                         nextResetAt: iso,
+                        resetAnchorDay: 31,
                         resetCadence: form.resetCadence ?? "monthly",
                         remindBeforeReset: true,
                       });
@@ -1715,6 +1670,7 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
                         ...form,
                         resetAt: iso,
                         nextResetAt: iso,
+                        resetAnchorDay: 1,
                         resetCadence: form.resetCadence ?? "monthly",
                         remindBeforeReset: true,
                       });
@@ -1814,16 +1770,54 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
             </div>
 
             <div className="field">
-              <span>Current Level (Slide to Set)</span>
+              <label className="field">
+                <span>
+                  {form.displayMode === "remaining"
+                    ? "Current Balance"
+                    : "Amount Used So Far"}{" "}
+                  (type or slide)
+                </span>
+                <input
+                  ref={balanceInputRef}
+                  type="number"
+                  required
+                  min={0}
+                  step="any"
+                  placeholder={
+                    form.apiProvider
+                      ? "Your balance now (API sync will correct it)"
+                      : "Enter what your account shows now"
+                  }
+                  value={balanceDraft}
+                  onChange={(e) => {
+                    setBalanceDraft(e.target.value);
+                    const parsed = parseFloat(e.target.value);
+                    const val = Number.isFinite(parsed) ? Math.max(0, parsed) : 0;
+                    setForm({
+                      ...form,
+                      currentValue:
+                        form.unit === "percent" ? Math.min(100, val) : val,
+                      maxValue:
+                        form.unit === "percent"
+                          ? form.maxValue
+                          : Math.max(form.maxValue, val),
+                    });
+                  }}
+                />
+              </label>
               <ArsenalSlidebar
                 value={form.currentValue}
                 max={Math.max(1, form.maxValue)}
                 unit={form.unit}
+                currency={editingService?.currency}
                 displayMode={form.displayMode}
                 accentColor={form.accentColor}
                 alertThresholdPct={form.alertBelowPct}
                 compact
-                onChange={(v) => setForm({ ...form, currentValue: v })}
+                onChange={(v) => {
+                  setForm({ ...form, currentValue: v });
+                  setBalanceDraft(String(v));
+                }}
               />
             </div>
 
@@ -1845,8 +1839,8 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
                   }
                 >
                   <option value="">Manual Only</option>
-                  <option value="openrouter">OpenRouter Credits API (USD)</option>
-                  <option value="deepseek">DeepSeek Balance API (USD)</option>
+                  <option value="openrouter">OpenRouter Credits API</option>
+                  <option value="deepseek">DeepSeek Balance API</option>
                 </select>
               </label>
 
@@ -1998,7 +1992,11 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
                 <span>
                   Logged this month:{" "}
                   <strong>
-                    {formatUnitValue(editingSpentThisMonth, form.unit)}
+                    {formatUnitValue(
+                      editingSpentThisMonth,
+                      form.unit,
+                      editingService?.currency,
+                    )}
                   </strong>
                 </span>
                 <label className="reminder-check">

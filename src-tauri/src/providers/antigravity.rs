@@ -114,6 +114,21 @@ fn slugify(input: &str) -> String {
         .to_string()
 }
 
+/// Converts one reported limit. A missing or invalid number becomes "unknown", never 0%.
+fn bucket_from_raw(raw: AgyUsageBucket) -> QuotaBucket {
+    let reading = raw.remaining_fraction.filter(|f| f.is_finite());
+    QuotaBucket {
+        id: raw.id,
+        name: raw.name,
+        description: raw.description,
+        window: raw.window.unwrap_or_else(|| "custom".to_string()),
+        remaining_fraction: reading.unwrap_or(0.0).clamp(0.0, 1.0),
+        reset_time: raw.reset_time.filter(|s| !s.trim().is_empty()),
+        expired: false,
+        unknown: reading.is_none(),
+    }
+}
+
 fn parse_tsv_fallback(tsv: &str) -> Vec<QuotaGroup> {
     let mut groups: Vec<QuotaGroup> = Vec::new();
     for line in tsv.lines() {
@@ -124,10 +139,11 @@ fn parse_tsv_fallback(tsv: &str) -> Vec<QuotaGroup> {
         let group_name = parts[0].trim().to_string();
         let bucket_name = parts[1].trim().to_string();
         let pct_str = parts[2].trim().trim_end_matches('%');
-        let remaining_fraction = pct_str
+        let reading = pct_str
             .parse::<f64>()
-            .map(|p| (p / 100.0).clamp(0.0, 1.0))
-            .unwrap_or(0.0);
+            .ok()
+            .filter(|p| p.is_finite())
+            .map(|p| (p / 100.0).clamp(0.0, 1.0));
         let reset_time = parts
             .get(3)
             .map(|s| s.trim().to_string())
@@ -148,9 +164,10 @@ fn parse_tsv_fallback(tsv: &str) -> Vec<QuotaGroup> {
             name: bucket_name,
             description: None,
             window,
-            remaining_fraction,
+            remaining_fraction: reading.unwrap_or(0.0),
             reset_time,
             expired: false,
+            unknown: reading.is_none(),
         };
 
         if let Some(existing) = groups.iter_mut().find(|g| g.name == group_name) {
@@ -285,18 +302,7 @@ async fn fetch_antigravity(settings: &AppSettings) -> ProviderSnapshot {
                         let mut buckets = Vec::new();
                         if let Some(raw_buckets) = rg.buckets {
                             for rb in raw_buckets {
-                                buckets.push(QuotaBucket {
-                                    id: rb.id,
-                                    name: rb.name,
-                                    description: rb.description,
-                                    window: rb.window.unwrap_or_else(|| "custom".to_string()),
-                                    remaining_fraction: rb
-                                        .remaining_fraction
-                                        .unwrap_or(0.0)
-                                        .clamp(0.0, 1.0),
-                                    reset_time: rb.reset_time.filter(|s| !s.trim().is_empty()),
-                                    expired: false,
-                                });
+                                buckets.push(bucket_from_raw(rb));
                             }
                         }
                         // Sort 5h before weekly for crisp at-a-glance scanning
@@ -372,6 +378,24 @@ impl UsageProvider for AntigravityProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_reading_is_unknown_not_zero_percent() {
+        let raw: AgyUsageBucket =
+            serde_json::from_str(r#"{"id":"gemini-5h","name":"Five Hour"}"#).unwrap();
+        let bucket = bucket_from_raw(raw);
+        assert!(bucket.unknown);
+        assert!(!bucket.has_reading());
+
+        let raw: AgyUsageBucket =
+            serde_json::from_str(r#"{"id":"gemini-5h","name":"Five Hour","remaining_fraction":0}"#)
+                .unwrap();
+        assert!(bucket_from_raw(raw).has_reading(), "a reported 0 is a real reading");
+
+        let groups = parse_tsv_fallback("Gemini\tFive Hour\tn/a\nGemini\tWeekly\t40%");
+        assert!(groups[0].buckets[0].unknown);
+        assert!(groups[0].buckets[1].has_reading());
+    }
 
     #[test]
     fn parses_tsv_fallback_cleanly() {

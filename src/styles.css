@@ -425,6 +425,25 @@ html.is-macos .app-shell.is-revealing {
   color: var(--emerald);
 }
 
+.notice-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  margin: 8px 14px 0;
+  padding: 7px 10px;
+  border-radius: 8px;
+  font-size: 11px;
+  line-height: 1.4;
+  background: rgba(245, 158, 11, 0.12);
+  border: 1px solid rgba(245, 158, 11, 0.36);
+  color: var(--text-primary);
+}
+
+.notice-banner .toast-icon {
+  margin-top: 1px;
+  color: var(--amber);
+}
+
 .toast-icon {
   flex-shrink: 0;
 }

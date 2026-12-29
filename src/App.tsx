@@ -23,6 +23,7 @@ import {
   browseCliPath,
   clearUsageHistory,
   deleteManualService,
+  dismissNotices,
   exportBackupJson,
   exportBackupToDownloads,
   getDashboardState,
@@ -35,6 +36,7 @@ import {
   quitApp,
   refreshNow,
   refreshProvider,
+  renewManualService,
   reorderManualServices,
   restoreManualService,
   restoreUsageHistory,
@@ -75,7 +77,11 @@ import {
   SettingsTab,
   type SettingsSection,
 } from "./components/SettingsTab";
-import { buildFleetStatusReport, getHealthColor } from "./utils/format";
+import {
+  buildFleetStatusReport,
+  getHealthColor,
+  hasReading,
+} from "./utils/format";
 import { isMacOS } from "./utils/platform";
 
 type ActiveTab = "live" | "manual" | "settings";
@@ -767,6 +773,13 @@ export const App: React.FC = () => {
     [runPayloadAction],
   );
 
+  const handleRenewManual = useCallback(
+    async (id: string) => {
+      await runPayloadAction(() => renewManualService(id));
+    },
+    [runPayloadAction],
+  );
+
   const handleReorderManual = useCallback(
     async (orderedIds: string[]) => {
       // Optimistic reorder for zero-latency drag & drop
@@ -943,7 +956,7 @@ export const App: React.FC = () => {
       .filter((p) => p.status === "ok")
       .flatMap((p) => p.groups)
       .flatMap((g) => g.buckets)
-      .filter((b) => !b.expired && b.window !== "prepaid")
+      .filter((b) => hasReading(b) && b.window !== "prepaid")
       .map((b) => Math.max(0, Math.min(1, b.remainingFraction)));
     const hasExpiring =
       data.settings.notificationsEnabled &&
@@ -1190,6 +1203,25 @@ export const App: React.FC = () => {
         </div>
       )}
 
+      {data.notices && data.notices.length > 0 && !miniMode && (
+        <div className="notice-banner" role="alert">
+          <AlertCircle size={13} className="toast-icon" />
+          <div className="toast-message">
+            {data.notices.map((notice) => (
+              <p key={notice}>{notice}</p>
+            ))}
+          </div>
+          <button
+            type="button"
+            className="icon-ghost-btn"
+            onClick={() => runPayloadAction(dismissNotices)}
+            aria-label="Dismiss data notice"
+          >
+            <X size={12} />
+          </button>
+        </div>
+      )}
+
       <main ref={mainScrollRef} className="main-scroll">
         {(miniMode || tab === "live") && (
           <LiveProvidersTab
@@ -1233,6 +1265,7 @@ export const App: React.FC = () => {
             onClearFocusedService={() => setFocusedManualId(null)}
             onUpsert={handleUpsertManual}
             onUpdateValue={handleUpdateManualVal}
+            onRenew={handleRenewManual}
             onReorder={handleReorderManual}
             onDelete={handleDeleteManual}
             onSetApiKey={handleSetManualApiKey}

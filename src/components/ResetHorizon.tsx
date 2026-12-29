@@ -1,7 +1,7 @@
 import React, { useMemo, useState } from "react";
 import { ChevronDown, ChevronRight, Clock } from "lucide-react";
 import type { ManualService, ProviderSnapshot } from "../types";
-import { formatLocalResetClock } from "../utils/format";
+import { formatLocalResetClock, hasReading } from "../utils/format";
 import { CountdownText, useMinuteClockMs } from "./ClockText";
 
 interface ResetHorizonProps {
@@ -83,7 +83,7 @@ export const ResetHorizon: React.FC<ResetHorizonProps> = React.memo(
 
         for (const g of p.groups) {
           for (const b of g.buckets) {
-            if (b.expired || !b.resetTime) continue;
+            if (!hasReading(b) || !b.resetTime) continue;
             const ts = Date.parse(b.resetTime);
             if (Number.isNaN(ts)) continue;
             const secsLeft = Math.floor((ts - nowMs) / 1000);

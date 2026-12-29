@@ -484,6 +484,7 @@ fn snapshot_to_group(key: &str, snap: &RateLimitSnapshot) -> QuotaGroup {
             remaining_fraction: rem,
             reset_time: epoch_to_rfc3339(primary.resets_at),
             expired: false,
+            unknown: false,
         });
     }
 
@@ -502,6 +503,7 @@ fn snapshot_to_group(key: &str, snap: &RateLimitSnapshot) -> QuotaGroup {
             remaining_fraction: rem,
             reset_time: epoch_to_rfc3339(secondary.resets_at),
             expired: false,
+            unknown: false,
         });
     }
 

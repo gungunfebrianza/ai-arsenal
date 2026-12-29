@@ -225,6 +225,22 @@ impl AppStorage {
             .unwrap_or_else(|| "Failed to save file".to_string()))
     }
 
+    fn stamped_sibling(path: &Path, tag: &str) -> PathBuf {
+        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("data");
+        let stamp = Utc::now().format("%Y%m%d-%H%M%S%3f");
+        path.with_file_name(format!("{}.{}.{}.json", stem, tag, stamp))
+    }
+
+    /// Moves (not copies) a corrupt primary away so the next save cannot copy it over
+    /// our known-good `.bak` file.
+    fn quarantine_file(path: &Path) {
+        let corrupt_path = Self::stamped_sibling(path, "corrupt");
+        if fs::rename(path, &corrupt_path).is_err() {
+            let _ = fs::copy(path, &corrupt_path);
+            let _ = fs::remove_file(path);
+        }
+    }
+
     /// Loads JSON with automatic `.bak` fallback and corrupt-file quarantine so a
     /// truncated or hand-edited malformed file is never silently wiped on the next save.
     fn load_json_with_recovery<T: DeserializeOwned + Default>(
@@ -236,22 +252,7 @@ impl AppStorage {
                 return parsed;
             }
             if quarantine_on_corrupt && !raw.trim().is_empty() {
-                let stamp = Utc::now().format("%Y%m%d-%H%M%S");
-                let stem = path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("data");
-                let corrupt_name = format!("{}.corrupt.{}.json", stem, stamp);
-                let corrupt_path = match path.parent() {
-                    Some(parent) => parent.join(corrupt_name),
-                    None => PathBuf::from(corrupt_name),
-                };
-                // Move (not copy) the corrupt primary away so the next save cannot
-                // accidentally copy the corrupt primary over our known-good `.bak` file.
-                if fs::rename(path, &corrupt_path).is_err() {
-                    let _ = fs::copy(path, &corrupt_path);
-                    let _ = fs::remove_file(path);
-                }
+                Self::quarantine_file(path);
             } else {
                 let _ = fs::remove_file(path);
             }
@@ -267,8 +268,28 @@ impl AppStorage {
         T::default()
     }
 
-    pub fn load_settings(&self) -> AppSettings {
-        Self::load_json_with_recovery(&self.settings_path(), true)
+    /// Loads settings, keeping every readable field when one has an invalid value.
+    /// Returns a user-facing notice if anything had to be reset.
+    pub fn load_settings(&self) -> (AppSettings, Option<String>) {
+        let path = self.settings_path();
+        if let Ok(raw) = fs::read_to_string(&path) {
+            if let Ok(parsed) = serde_json::from_str::<AppSettings>(&raw) {
+                return (parsed, None);
+            }
+            if let Ok(serde_json::Value::Object(fields)) = serde_json::from_str(&raw) {
+                let (settings, reset) = merge_readable_settings(fields);
+                let _ = fs::copy(&path, Self::stamped_sibling(&path, "corrupt"));
+                let _ = self.save_settings(&settings);
+                let notice = (!reset.is_empty()).then(|| {
+                    format!(
+                        "Some settings were unreadable and went back to defaults: {}.",
+                        reset.join(", ")
+                    )
+                });
+                return (settings, notice);
+            }
+        }
+        (Self::load_json_with_recovery(&path, true), None)
     }
 
     pub fn save_settings(&self, settings: &AppSettings) -> Result<(), String> {
@@ -283,8 +304,69 @@ impl AppStorage {
             .map_err(|e| format!("Storage task failed: {}", e))?
     }
 
-    pub fn load_manual_services(&self) -> Vec<ManualService> {
-        Self::load_json_with_recovery(&self.manual_services_path(), true)
+    /// Loads the Vault row by row so one malformed entry never discards the others.
+    /// Unreadable rows are recovered from `.bak` by id when possible, otherwise saved to a
+    /// `manual_services.rejected.*.json` file. Returns a user-facing notice if rows were lost.
+    pub fn load_manual_services(&self) -> (Vec<ManualService>, Option<String>) {
+        let path = self.manual_services_path();
+        let backup_rows = || {
+            fs::read_to_string(Self::backup_path(&path))
+                .ok()
+                .and_then(|raw| parse_service_rows(&raw))
+                .map(|rows| rows.into_iter().filter_map(Result::ok).collect::<Vec<_>>())
+        };
+
+        if let Ok(raw) = fs::read_to_string(&path) {
+            if let Some(rows) = parse_service_rows(&raw) {
+                if rows.iter().all(Result::is_ok) {
+                    return (rows.into_iter().filter_map(Result::ok).collect(), None);
+                }
+                let backup = backup_rows().unwrap_or_default();
+                let mut services = Vec::with_capacity(rows.len());
+                let mut rejected = Vec::new();
+                for row in rows {
+                    match row {
+                        Ok(svc) => services.push(svc),
+                        Err(value) => {
+                            let id = value.get("id").and_then(|v| v.as_str());
+                            match backup.iter().find(|b| Some(b.id.as_str()) == id) {
+                                Some(good) => services.push(good.clone()),
+                                None => rejected.push(value),
+                            }
+                        }
+                    }
+                }
+                if rejected.is_empty() {
+                    let _ = self.save_manual_services(&services);
+                    return (services, None);
+                }
+                let rejected_path = Self::stamped_sibling(&path, "rejected");
+                // Only drop the bad rows from the live file once they are safely stored
+                if Self::write_json_atomic(&rejected_path, &rejected, true, false).is_ok() {
+                    let _ = self.save_manual_services(&services);
+                }
+                let notice = format!(
+                    "{} Vault card{} could not be read and {} set aside in {}. The other {} loaded normally.",
+                    rejected.len(),
+                    if rejected.len() == 1 { "" } else { "s" },
+                    if rejected.len() == 1 { "was" } else { "were" },
+                    rejected_path.display(),
+                    services.len()
+                );
+                return (services, Some(notice));
+            }
+            if !raw.trim().is_empty() {
+                Self::quarantine_file(&path);
+                let restored = backup_rows().unwrap_or_default();
+                let notice = format!(
+                    "The Vault file was damaged. {} card{} restored from the last backup.",
+                    restored.len(),
+                    if restored.len() == 1 { "" } else { "s" }
+                );
+                return (restored, Some(notice));
+            }
+        }
+        (backup_rows().unwrap_or_default(), None)
     }
 
     pub fn save_manual_services(&self, services: &[ManualService]) -> Result<(), String> {
@@ -322,6 +404,7 @@ impl AppStorage {
                     ((b.remaining_fraction * 10_000.0).round() as i64).hash(&mut hasher);
                     b.reset_time.hash(&mut hasher);
                     b.expired.hash(&mut hasher);
+                    b.unknown.hash(&mut hasher);
                 }
             }
             for m in &p.metrics {
@@ -427,7 +510,7 @@ impl AppStorage {
             }
             for group in &provider.groups {
                 for bucket in &group.buckets {
-                    if bucket.expired {
+                    if !bucket.has_reading() {
                         continue;
                     }
                     let should_record = match latest_by_bucket.get(bucket.id.as_str()) {
@@ -653,6 +736,45 @@ impl AppStorage {
             .map_err(|e| format!("Storage task failed: {}", e))?
     }
 
+    fn json_state_path(&self, name: &str) -> PathBuf {
+        self.base_dir.join(name)
+    }
+
+    /// Highest prepaid balance seen per account currency, used as the gauge's 100% mark.
+    pub fn load_balance_peaks(&self) -> HashMap<String, f64> {
+        Self::load_json_with_recovery(&self.json_state_path("balance_peaks.json"), false)
+    }
+
+    pub async fn save_balance_peaks_async(&self, peaks: HashMap<String, f64>) -> Result<(), String> {
+        self.save_state_async("balance_peaks.json", peaks).await
+    }
+
+    /// API keys of deleted cards, mapped to the epoch second they may be removed at.
+    pub fn load_pending_key_deletes(&self) -> HashMap<String, i64> {
+        Self::load_json_with_recovery(&self.json_state_path("pending_key_deletes.json"), false)
+    }
+
+    pub async fn save_pending_key_deletes_async(
+        &self,
+        pending: HashMap<String, i64>,
+    ) -> Result<(), String> {
+        self.save_state_async("pending_key_deletes.json", pending).await
+    }
+
+    async fn save_state_async<T: serde::Serialize + Send + 'static>(
+        &self,
+        name: &'static str,
+        value: T,
+    ) -> Result<(), String> {
+        let storage = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let _guard = storage.io_state.lock().unwrap_or_else(|e| e.into_inner());
+            Self::write_json_atomic(&storage.json_state_path(name), &value, false, false)
+        })
+        .await
+        .map_err(|e| format!("Storage task failed: {}", e))?
+    }
+
     pub fn load_stale_checkins(&self) -> HashMap<String, i64> {
         Self::load_json_with_recovery(&self.stale_checkins_path(), false)
     }
@@ -671,6 +793,39 @@ impl AppStorage {
             .await
             .map_err(|e| format!("Storage task failed: {}", e))?
     }
+}
+
+/// Splits a Vault file into readable services and raw unreadable rows.
+/// Returns `None` when the file is not a JSON array at all.
+fn parse_service_rows(raw: &str) -> Option<Vec<Result<ManualService, serde_json::Value>>> {
+    let rows = serde_json::from_str::<Vec<serde_json::Value>>(raw).ok()?;
+    Some(
+        rows.into_iter()
+            .map(|v| serde_json::from_value(v.clone()).map_err(|_| v))
+            .collect(),
+    )
+}
+
+/// Applies each saved field on top of the defaults, skipping the ones that don't parse.
+fn merge_readable_settings(
+    fields: serde_json::Map<String, serde_json::Value>,
+) -> (AppSettings, Vec<String>) {
+    let mut settings = AppSettings::default();
+    let mut reset = Vec::new();
+    for (key, value) in fields {
+        let Ok(mut candidate) = serde_json::to_value(&settings) else {
+            continue;
+        };
+        if candidate.get(&key).is_none() {
+            continue;
+        }
+        candidate[key.as_str()] = value;
+        match serde_json::from_value(candidate) {
+            Ok(next) => settings = next,
+            Err(_) => reset.push(key),
+        }
+    }
+    (settings, reset)
 }
 
 /// Retains at most `max_per_bucket` newest samples for each `bucket_id` while
@@ -822,6 +977,77 @@ fn downsample_points(points: &[(i64, f64)], max_len: usize) -> Vec<f64> {
 mod tests {
     use super::*;
 
+    fn temp_storage() -> (AppStorage, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("ai-arsenal-test-{}", Uuid::new_v4()));
+        (AppStorage::new(dir.clone()), dir)
+    }
+
+    fn service_json(id: &str, value: &str) -> String {
+        format!(
+            r##"{{"id":"{id}","name":"{id}","subtitle":"","iconKey":"x","accentColor":"#fff","unit":"usd","displayMode":"remaining","currentValue":{value},"maxValue":50,"resetLabel":null,"notes":"","updatedAt":""}}"##
+        )
+    }
+
+    #[test]
+    fn one_malformed_vault_row_keeps_the_others_and_is_set_aside() {
+        let (storage, dir) = temp_storage();
+        let file = format!("[{},{}]", service_json("good", "10"), service_json("bad", "\"oops\""));
+        fs::write(dir.join("manual_services.json"), file).unwrap();
+
+        let (services, notice) = storage.load_manual_services();
+        assert_eq!(services.len(), 1);
+        assert_eq!(services[0].id, "good");
+        assert!(notice.unwrap().starts_with("1 Vault card "));
+        let rejected = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .find(|e| e.file_name().to_string_lossy().starts_with("manual_services.rejected."))
+            .expect("bad row is kept in its own file");
+        assert!(fs::read_to_string(rejected.path()).unwrap().contains("oops"));
+
+        // The next launch starts clean
+        let (services, notice) = storage.load_manual_services();
+        assert_eq!((services.len(), notice), (1, None));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn malformed_vault_row_is_recovered_from_backup() {
+        let (storage, dir) = temp_storage();
+        fs::write(
+            dir.join("manual_services.json"),
+            format!("[{}]", service_json("a", "null")),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("manual_services.json.bak"),
+            format!("[{}]", service_json("a", "7")),
+        )
+        .unwrap();
+        let (services, notice) = storage.load_manual_services();
+        assert_eq!(services[0].current_value, 7.0);
+        assert_eq!(notice, None);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn one_bad_setting_does_not_reset_the_rest() {
+        let (storage, dir) = temp_storage();
+        let mut value = serde_json::to_value(AppSettings {
+            theme: "cyber".to_string(),
+            ..AppSettings::default()
+        })
+        .unwrap();
+        value["pollIntervalSecs"] = serde_json::json!("fast");
+        fs::write(dir.join("settings.json"), value.to_string()).unwrap();
+
+        let (settings, notice) = storage.load_settings();
+        assert_eq!(settings.theme, "cyber");
+        assert_eq!(settings.poll_interval_secs, 60);
+        assert!(notice.unwrap().contains("pollIntervalSecs"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn burn_rate_ignores_upward_resets() {
         let now = Utc::now();
@@ -883,6 +1109,7 @@ mod tests {
                     remaining_fraction: 0.90,
                     reset_time: None,
                     expired: false,
+                    unknown: false,
                 }],
             }],
             metrics: Vec::new(),
@@ -932,7 +1159,7 @@ mod tests {
         // Corrupt primary settings.json
         fs::write(tmp_dir.join("settings.json"), "{ invalid json").unwrap();
 
-        let loaded = storage.load_settings();
+        let (loaded, _) = storage.load_settings();
         assert_eq!(loaded.poll_interval_secs, 120);
         assert_eq!(loaded.theme, "midnight");
 

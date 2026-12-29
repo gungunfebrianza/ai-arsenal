@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import type { ManualDisplayMode, ManualUnit } from "../types";
 import {
+  currencySymbol,
   formatUnitDelta,
   formatUnitValue,
   getHealthColor,
@@ -11,6 +12,8 @@ interface ArsenalSlidebarProps {
   min?: number;
   max: number;
   unit: ManualUnit;
+  /** ISO currency for `usd`-type balances; empty means USD */
+  currency?: string | null;
   displayMode?: ManualDisplayMode;
   accentColor?: string;
   step?: number;
@@ -40,6 +43,7 @@ export const ArsenalSlidebar: React.FC<ArsenalSlidebarProps> = React.memo(
     min = 0,
     max,
     unit,
+    currency = null,
     displayMode = "remaining",
     accentColor,
     step,
@@ -328,13 +332,14 @@ export const ArsenalSlidebar: React.FC<ArsenalSlidebarProps> = React.memo(
       if (unit === "usd") {
         const big = safeMax >= 100 ? 10 : safeMax >= 25 ? 5 : 2;
         const small = safeMax >= 25 ? 1 : 0.5;
+        const symbol = currencySymbol(currency);
         return {
           bigDelta: big,
           smallDelta: small,
-          negBig: `-$${big}`,
-          negSmall: `-$${small}`,
-          posSmall: `+$${small}`,
-          posBig: `+$${big}`,
+          negBig: `-${symbol}${big}`,
+          negSmall: `-${symbol}${small}`,
+          posSmall: `+${symbol}${small}`,
+          posBig: `+${symbol}${big}`,
         };
       }
       if (unit === "credits") {
@@ -484,11 +489,11 @@ export const ArsenalSlidebar: React.FC<ArsenalSlidebarProps> = React.memo(
                 style={{ transform: `translateX(${pillTranslateX})` }}
               >
                 <span className="sb-float-val">
-                  {formatUnitValue(clamped, unit)}
+                  {formatUnitValue(clamped, unit, currency)}
                 </span>
                 {Math.abs(dragDelta) >= 0.01 && (
                   <span className="sb-float-delta">
-                    {formatUnitDelta(dragDelta, unit)}
+                    {formatUnitDelta(dragDelta, unit, currency)}
                   </span>
                 )}
               </div>
@@ -580,11 +585,11 @@ export const ArsenalSlidebar: React.FC<ArsenalSlidebarProps> = React.memo(
                   title="Click to type exact balance"
                 >
                   <span className="sb-value-main">
-                    {formatUnitValue(clamped, unit)}
+                    {formatUnitValue(clamped, unit, currency)}
                   </span>
                   {unit !== "percent" && (
                     <span className="sb-value-max">
-                      / {formatUnitValue(safeMax, unit)}
+                      / {formatUnitValue(safeMax, unit, currency)}
                     </span>
                   )}
                   <span
@@ -609,7 +614,7 @@ export const ArsenalSlidebar: React.FC<ArsenalSlidebarProps> = React.memo(
               >
                 {displayMode === "remaining" ? "-" : "+"}
                 {unit === "usd"
-                  ? "$"
+                  ? currencySymbol(currency).trim()
                   : unit === "credits"
                     ? "cr"
                     : unit === "requests"

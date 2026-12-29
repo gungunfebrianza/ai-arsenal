@@ -10,6 +10,7 @@ import {
   formatUnitValue,
   getHealthColor,
   getHealthColorHex,
+  hasReading,
 } from "./format";
 
 describe("format utilities", () => {
@@ -136,5 +137,25 @@ describe("format utilities", () => {
     );
     expect(report).toContain("OpenAI Codex: 5h 85% (3h)");
     expect(report).toContain("My Arsenal: Cursor 420 req/500 req");
+  });
+
+  it("shows synced balances in their own currency", () => {
+    expect(formatUnitValue(12.5, "usd")).toBe("$12.50");
+    expect(formatUnitValue(12.5, "usd", "CNY")).toBe("¥12.50");
+    expect(formatUnitDelta(-3, "usd", "CNY")).toBe("-¥3.00");
+    expect(formatUnitValue(12, "credits", "CNY")).toBe("12 cr");
+  });
+
+  it("does not treat an unknown reading as a number", () => {
+    const bucket = {
+      id: "b",
+      name: "5h",
+      window: "5h",
+      remainingFraction: 0,
+      expired: false,
+    };
+    expect(hasReading(bucket)).toBe(true);
+    expect(hasReading({ ...bucket, unknown: true })).toBe(false);
+    expect(hasReading({ ...bucket, expired: true })).toBe(false);
   });
 });

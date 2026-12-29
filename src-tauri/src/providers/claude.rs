@@ -804,6 +804,7 @@ fn build_claude_bucket(
         remaining_fraction,
         reset_time,
         expired: is_expired,
+        unknown: false,
     })
 }
 

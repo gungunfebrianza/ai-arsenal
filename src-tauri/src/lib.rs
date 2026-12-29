@@ -30,13 +30,17 @@ use crate::models::{
     PathValidationResult,
 };
 use crate::monitor::{
-    check_manual_service_alert, dispatch_notification, evaluate_manual_reminders_now, is_snoozed,
-    poll_once, poll_single_provider, spawn_background_poller, sync_manual_service_by_id,
+    accumulate_monthly_spend, check_manual_service_alert, current_month_key,
+    dispatch_notification, evaluate_manual_reminders_now, is_snoozed, local_reset_day, poll_once,
+    poll_single_provider, purge_deleted_service_keys, renew_service, schedule_key_cleanup,
+    spawn_background_poller, sync_manual_service_by_id,
     sync_on_flyout_open, update_tray_appearance, AppState, TrayMenuHandles,
     ACTION_TYPE_QUOTA_ALERT, EVENT_STATE_UPDATED, EVENT_VISIBILITY_CHANGED, TRAY_ID,
 };
 use crate::providers::balances::{LIVE_DEEPSEEK_KEY_ID, LIVE_OPENROUTER_KEY_ID};
-use crate::providers::claude::{install_bridge_plugin, remove_bridge_plugin};
+use crate::providers::claude::{
+    install_bridge_plugin, remove_bridge_plugin, upgrade_bridge_plugin_if_outdated,
+};
 use crate::providers::codex::{shutdown_codex_client, shutdown_codex_client_sync};
 use crate::providers::manual_sync::{delete_api_key, has_api_key, store_api_key};
 use crate::providers::{
@@ -873,26 +877,6 @@ fn sanitize_lead_hours(hours: u8) -> u8 {
     }
 }
 
-fn current_month_key() -> String {
-    chrono::Local::now().format("%Y-%m").to_string()
-}
-
-fn accumulate_monthly_spend(svc: &mut ManualService, prev_val: f64, next_val: f64) {
-    let month_key = current_month_key();
-    if svc.spent_month_key.as_deref() != Some(month_key.as_str()) {
-        svc.spent_this_month = 0.0;
-        svc.spent_month_key = Some(month_key);
-    }
-    let spent_delta = if svc.display_mode == "used" {
-        (next_val - prev_val).max(0.0)
-    } else {
-        (prev_val - next_val).max(0.0)
-    };
-    if spent_delta > 0.0 && spent_delta.is_finite() {
-        svc.spent_this_month = ((svc.spent_this_month + spent_delta) * 100.0).round() / 100.0;
-    }
-}
-
 fn sanitize_reset_at(raw: Option<String>) -> Option<String> {
     let trimmed = raw?.trim().to_string();
     if trimmed.is_empty() {
@@ -1034,12 +1018,13 @@ async fn update_settings(
     let state = app.state::<AppState>();
     let _write_guard = state.write_lock.lock().await;
     let mut cleaned = clean_settings(settings);
-    // Keep live API secrets exclusively in OS DPAPI / Keychain, never plaintext settings.json
-    cleaned.deepseek_api_key = None;
-    cleaned.openrouter_api_key = None;
 
     let (prev_shortcut, shortcut_changed, storage) = {
         let guard = state.inner.lock().await;
+        // The UI never sends API keys. A legacy key that couldn't be moved into the OS vault
+        // is still the only copy, so carry it over instead of erasing it.
+        cleaned.deepseek_api_key = guard.settings.deepseek_api_key.clone();
+        cleaned.openrouter_api_key = guard.settings.openrouter_api_key.clone();
         (
             guard.settings.global_shortcut.clone(),
             cleaned.global_shortcut != guard.settings.global_shortcut,
@@ -1240,6 +1225,8 @@ async fn upsert_manual_service(
         let auto_renew_prompt = input.auto_renew_prompt;
         let reset_cadence = sanitize_cadence(input.reset_cadence);
         let api_provider = sanitize_api_provider(input.api_provider);
+        let explicit_anchor = input.reset_anchor_day.filter(|d| (1..=31).contains(d));
+        let derived_anchor = explicit_anchor.or_else(|| local_reset_day(reset_at.as_deref()));
 
         let mut next_services = guard.manual_services.clone();
         let mut reset_schedule_changed = false;
@@ -1264,12 +1251,18 @@ async fn upsert_manual_service(
                 existing.current_value = cur_val;
                 existing.max_value = max_val;
                 existing.reset_label = reset_label;
+                if explicit_anchor.is_some() || existing.reset_at != reset_at {
+                    existing.reset_anchor_day = derived_anchor;
+                }
                 existing.reset_at = reset_at;
                 existing.remind_before_reset = remind_before_reset;
                 existing.reminder_lead_hours = reminder_lead_hours;
                 existing.dashboard_url = dashboard_url;
                 existing.stale_checkin_days = stale_checkin_days;
                 existing.auto_renew_prompt = auto_renew_prompt;
+                if !same_unit {
+                    existing.currency = None;
+                }
                 if input.reset_spent_this_month || !same_unit {
                     existing.spent_this_month = 0.0;
                     existing.spent_month_key = Some(current_month_key());
@@ -1281,6 +1274,7 @@ async fn upsert_manual_service(
                 existing.auto_reset_enabled = input.auto_reset_enabled;
                 if existing.api_provider != api_provider {
                     existing.last_sync_error = None;
+                    existing.last_synced_at = None;
                     if api_provider.is_none() && existing.has_api_key {
                         existing.has_api_key = false;
                         key_to_delete = Some(existing.id.clone());
@@ -1320,6 +1314,9 @@ async fn upsert_manual_service(
                 api_provider,
                 has_api_key: false,
                 last_sync_error: None,
+                last_synced_at: None,
+                currency: None,
+                reset_anchor_day: derived_anchor,
                 notes: input.notes,
                 alert_below_pct: alert_pct,
                 updated_at: now,
@@ -1446,6 +1443,61 @@ async fn update_manual_service_value(
     Ok(state.build_payload(&app).await)
 }
 
+/// Refills a card and rolls its reset date to the next cycle.
+#[tauri::command]
+async fn renew_manual_service(app: AppHandle, id: String) -> Result<DashboardPayload, String> {
+    let state = app.state::<AppState>();
+    let _write_guard = state.write_lock.lock().await;
+    let (storage, services_to_save, renewed) = {
+        let guard = state.inner.lock().await;
+        let mut next = guard.manual_services.clone();
+        let renewed = next.iter_mut().find(|s| s.id == id).map(|svc| {
+            renew_service(svc, Utc::now());
+            svc.clone()
+        });
+        (guard.storage.clone(), next, renewed)
+    };
+    let Some(svc) = renewed else {
+        return Err("Service not found.".to_string());
+    };
+    storage
+        .save_manual_services_async(services_to_save.clone())
+        .await?;
+
+    let (providers_snap, manual_snap, settings_snap, tray_handles) = {
+        let mut guard = state.inner.lock().await;
+        guard.manual_services = services_to_save;
+        guard.revision = guard.revision.wrapping_add(1);
+        let settings_clone = guard.settings.clone();
+        check_manual_service_alert(&app, &svc, &settings_clone, &mut guard.alert_levels_sent);
+        (
+            guard.providers.clone(),
+            guard.manual_services.clone(),
+            guard.settings.clone(),
+            guard.tray_handles.clone(),
+        )
+    };
+    update_tray_appearance(
+        &app,
+        &providers_snap,
+        &manual_snap,
+        &settings_snap,
+        &tray_handles,
+    );
+    Ok(state.build_payload(&app).await)
+}
+
+#[tauri::command]
+async fn dismiss_notices(app: AppHandle) -> Result<DashboardPayload, String> {
+    let state = app.state::<AppState>();
+    {
+        let mut guard = state.inner.lock().await;
+        guard.notices.clear();
+        guard.revision = guard.revision.wrapping_add(1);
+    }
+    Ok(state.build_payload(&app).await)
+}
+
 #[tauri::command]
 async fn reorder_manual_services(
     app: AppHandle,
@@ -1483,13 +1535,16 @@ async fn reorder_manual_services(
 async fn delete_manual_service(app: AppHandle, id: String) -> Result<DashboardPayload, String> {
     let state = app.state::<AppState>();
     let _write_guard = state.write_lock.lock().await;
-    let (storage, services_to_save, existed) = {
+    let (storage, services_to_save, existed, had_key) = {
         let guard = state.inner.lock().await;
         let mut next_services = guard.manual_services.clone();
         let before = next_services.len();
+        let had_key = next_services
+            .iter()
+            .any(|s| s.id == id && (s.has_api_key || s.api_provider.is_some()));
         next_services.retain(|s| s.id != id);
         let existed = next_services.len() != before;
-        (guard.storage.clone(), next_services, existed)
+        (guard.storage.clone(), next_services, existed, had_key)
     };
 
     if existed {
@@ -1526,6 +1581,9 @@ async fn delete_manual_service(app: AppHandle, id: String) -> Result<DashboardPa
         }
         if let Some(chk) = checkins_to_save {
             let _ = storage.save_stale_checkins_async(chk).await;
+        }
+        if had_key {
+            schedule_key_cleanup(&app, vec![id]);
         }
         update_tray_appearance(
             &app,
@@ -1607,9 +1665,27 @@ async fn set_live_api_key(
         .map_err(|e| format!("Secure vault task failed: {}", e))??;
 
     let state = app.state::<AppState>();
+    let is_deepseek = provider.trim() == "deepseek";
+    {
+        // Saving or clearing a key replaces any legacy plaintext copy in settings.json
+        let _write_guard = state.write_lock.lock().await;
+        let (storage, mut next) = {
+            let guard = state.inner.lock().await;
+            (guard.storage.clone(), guard.settings.clone())
+        };
+        let legacy = if is_deepseek {
+            next.deepseek_api_key.take()
+        } else {
+            next.openrouter_api_key.take()
+        };
+        if legacy.is_some() {
+            storage.save_settings_async(next.clone()).await?;
+            state.inner.lock().await.settings = next;
+        }
+    }
     {
         let mut guard = state.inner.lock().await;
-        if provider.trim() == "deepseek" {
+        if is_deepseek {
             guard.has_deepseek_api_key_cache = stored;
         } else {
             guard.has_openrouter_api_key_cache = stored;
@@ -1632,25 +1708,28 @@ async fn set_manual_api_key(
         .map_err(|e| format!("Keychain task failed: {}", e))??;
 
     let state = app.state::<AppState>();
-    let _write_guard = state.write_lock.lock().await;
-    let (storage, services_to_save) = {
-        let guard = state.inner.lock().await;
-        let mut next = guard.manual_services.clone();
-        if let Some(svc) = next.iter_mut().find(|s| s.id == service_id) {
-            svc.has_api_key = stored;
-            if !stored {
-                svc.last_sync_error = None;
-            }
-        }
-        (guard.storage.clone(), next)
-    };
-    storage
-        .save_manual_services_async(services_to_save.clone())
-        .await?;
+    // Scoped: the sync below takes `write_lock` itself and would otherwise wait forever
     {
-        let mut guard = state.inner.lock().await;
-        guard.manual_services = services_to_save;
-        guard.revision = guard.revision.wrapping_add(1);
+        let _write_guard = state.write_lock.lock().await;
+        let (storage, services_to_save) = {
+            let guard = state.inner.lock().await;
+            let mut next = guard.manual_services.clone();
+            if let Some(svc) = next.iter_mut().find(|s| s.id == service_id) {
+                svc.has_api_key = stored;
+                if !stored {
+                    svc.last_sync_error = None;
+                }
+            }
+            (guard.storage.clone(), next)
+        };
+        storage
+            .save_manual_services_async(services_to_save.clone())
+            .await?;
+        {
+            let mut guard = state.inner.lock().await;
+            guard.manual_services = services_to_save;
+            guard.revision = guard.revision.wrapping_add(1);
+        }
     }
 
     if stored {
@@ -2210,6 +2289,7 @@ pub fn run() {
                 .app_data_dir()
                 .expect("failed to resolve app data dir");
             let storage = AppStorage::new(app_data_dir);
+            upgrade_bridge_plugin_if_outdated();
             let app_state = AppState::new(storage);
             let (
                 initial_shortcut,
@@ -2646,6 +2726,11 @@ pub fn run() {
 
             spawn_background_poller(app.handle().clone());
 
+            let cleanup_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                purge_deleted_service_keys(&cleanup_handle, true).await;
+            });
+
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -2660,6 +2745,8 @@ pub fn run() {
             set_autostart,
             upsert_manual_service,
             update_manual_service_value,
+            renew_manual_service,
+            dismiss_notices,
             reorder_manual_services,
             delete_manual_service,
             restore_manual_service,
@@ -2744,6 +2831,9 @@ mod tests {
             api_provider: None,
             has_api_key: false,
             last_sync_error: None,
+            last_synced_at: None,
+            currency: None,
+            reset_anchor_day: None,
             notes: "".to_string(),
             alert_below_pct: Some(250),
             updated_at: "".to_string(),

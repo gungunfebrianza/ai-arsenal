@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -49,7 +50,46 @@ struct OpenRouterCreditsData {
     total_usage: Option<f64>,
 }
 
-pub async fn fetch_optional_api_balances(settings: &AppSettings) -> Vec<ProviderSnapshot> {
+/// Bucket id whose gauge is scaled against the highest balance seen.
+const DEEPSEEK_BUCKET_ID: &str = "deepseek-balance";
+
+pub struct BalanceFetch {
+    pub snapshot: ProviderSnapshot,
+    /// Peak-tracking key (provider + currency) and current amount, when the API reports
+    /// a bare balance without a total to compare it to.
+    pub bare_balance: Option<(String, f64)>,
+}
+
+/// Raises the stored peak if needed and scales the gauge against it, so spending can
+/// only ever move the gauge down. Returns `true` if the peak changed.
+pub fn apply_balance_peak(fetch: &mut BalanceFetch, peaks: &mut HashMap<String, f64>) -> bool {
+    let Some((key, amount)) = fetch.bare_balance.clone() else {
+        return false;
+    };
+    let previous = peaks.get(&key).copied().filter(|p| p.is_finite()).unwrap_or(0.0);
+    let peak = previous.max(amount);
+    let fraction = if peak > 0.0 {
+        (amount / peak).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    for group in &mut fetch.snapshot.groups {
+        for bucket in &mut group.buckets {
+            if bucket.id == DEEPSEEK_BUCKET_ID {
+                bucket.remaining_fraction = fraction;
+                let symbol = if key.ends_with(":CNY") { "¥" } else { "$" };
+                group.description = Some(format!("Highest balance seen {}{:.2}", symbol, peak));
+            }
+        }
+    }
+    if peak > previous {
+        peaks.insert(key, peak);
+        return true;
+    }
+    false
+}
+
+pub async fn fetch_optional_api_balances(settings: &AppSettings) -> Vec<BalanceFetch> {
     let fallback_ds = settings
         .deepseek_api_key
         .as_deref()
@@ -79,7 +119,10 @@ pub async fn fetch_optional_api_balances(settings: &AppSettings) -> Vec<Provider
     };
     let openrouter_fut = async {
         match openrouter_key.as_deref() {
-            Some(key) => Some(fetch_openrouter_credits(key).await),
+            Some(key) => Some(BalanceFetch {
+                snapshot: fetch_openrouter_credits(key).await,
+                bare_balance: None,
+            }),
             None => None,
         }
     };
@@ -88,7 +131,19 @@ pub async fn fetch_optional_api_balances(settings: &AppSettings) -> Vec<Provider
     [ds, or].into_iter().flatten().collect()
 }
 
-async fn fetch_deepseek_balance(api_key: &str) -> ProviderSnapshot {
+async fn fetch_deepseek_balance(api_key: &str) -> BalanceFetch {
+    let mut bare_balance = None;
+    let snapshot = fetch_deepseek_snapshot(api_key, &mut bare_balance).await;
+    BalanceFetch {
+        snapshot,
+        bare_balance,
+    }
+}
+
+async fn fetch_deepseek_snapshot(
+    api_key: &str,
+    bare_balance: &mut Option<(String, f64)>,
+) -> ProviderSnapshot {
     let now = Utc::now().to_rfc3339();
     let res = http_client()
         .get("https://api.deepseek.com/user/balance")
@@ -198,15 +253,10 @@ async fn fetch_deepseek_balance(api_key: &str) -> ProviderSnapshot {
                 },
             });
 
-            // Normalize balance ratio cleanly against a reference scale so the health gauge works
-            let scale = if total >= 50.0 {
-                100.0
-            } else if total >= 20.0 {
-                50.0
-            } else {
-                20.0
-            };
-            let frac = (total / scale).clamp(0.0, 1.0);
+            *bare_balance = Some((
+                format!("deepseek:{}", currency.to_ascii_uppercase()),
+                total,
+            ));
 
             ProviderSnapshot {
                 id: "deepseek-api".to_string(),
@@ -221,15 +271,16 @@ async fn fetch_deepseek_balance(api_key: &str) -> ProviderSnapshot {
                 groups: vec![QuotaGroup {
                     id: "deepseek-balance-group".to_string(),
                     name: "Prepaid API Pool".to_string(),
-                    description: Some(format!("Ref scale {}{:.0}", sym, scale)),
+                    description: None,
                     buckets: vec![QuotaBucket {
-                        id: "deepseek-balance".to_string(),
+                        id: DEEPSEEK_BUCKET_ID.to_string(),
                         name: format!("Balance ({}{:.2} {})", sym, total, currency),
                         description: None,
                         window: "prepaid".to_string(),
-                        remaining_fraction: frac,
+                        remaining_fraction: 1.0,
                         reset_time: None,
                         expired: false,
+                        unknown: false,
                     }],
                 }],
                 metrics,
@@ -347,6 +398,7 @@ async fn fetch_openrouter_credits(api_key: &str) -> ProviderSnapshot {
                         remaining_fraction: frac,
                         reset_time: None,
                         expired: false,
+                        unknown: false,
                     }],
                 }],
                 metrics: vec![
@@ -378,5 +430,60 @@ async fn fetch_openrouter_credits(api_key: &str) -> ProviderSnapshot {
             daily_activity: Vec::new(),
             updated_at: now,
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn deepseek_fetch(amount: f64) -> BalanceFetch {
+        BalanceFetch {
+            snapshot: ProviderSnapshot {
+                id: "deepseek-api".to_string(),
+                name: "DeepSeek API".to_string(),
+                kind: "live".to_string(),
+                status: "ok".to_string(),
+                badge: None,
+                source_label: None,
+                error: None,
+                description: None,
+                accent_color: String::new(),
+                groups: vec![QuotaGroup {
+                    id: "g".to_string(),
+                    name: "g".to_string(),
+                    description: None,
+                    buckets: vec![QuotaBucket {
+                        id: DEEPSEEK_BUCKET_ID.to_string(),
+                        name: String::new(),
+                        description: None,
+                        window: "prepaid".to_string(),
+                        remaining_fraction: 1.0,
+                        reset_time: None,
+                        expired: false,
+                        unknown: false,
+                    }],
+                }],
+                metrics: Vec::new(),
+                daily_activity: Vec::new(),
+                updated_at: String::new(),
+            },
+            bare_balance: Some(("deepseek:USD".to_string(), amount)),
+        }
+    }
+
+    #[test]
+    fn deepseek_gauge_never_rises_while_spending() {
+        let mut peaks = HashMap::new();
+        let mut previous = f64::INFINITY;
+        for amount in [80.0, 50.0, 49.99, 20.0, 19.99, 0.0] {
+            let mut fetch = deepseek_fetch(amount);
+            apply_balance_peak(&mut fetch, &mut peaks);
+            let fraction = fetch.snapshot.groups[0].buckets[0].remaining_fraction;
+            assert!(fraction < previous, "{} -> {}", amount, fraction);
+            previous = fraction;
+        }
+        assert_eq!(peaks["deepseek:USD"], 80.0);
+        assert_eq!(previous, 0.0);
     }
 }

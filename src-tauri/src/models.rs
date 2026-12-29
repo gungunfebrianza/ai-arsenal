@@ -11,6 +11,16 @@ pub struct QuotaBucket {
     pub reset_time: Option<String>,
     #[serde(default)]
     pub expired: bool,
+    /// The provider reported this limit without a usable reading. Never treated as 0%.
+    #[serde(default)]
+    pub unknown: bool,
+}
+
+impl QuotaBucket {
+    /// Whether `remaining_fraction` is a real, current reading.
+    pub fn has_reading(&self) -> bool {
+        !self.expired && !self.unknown
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -102,6 +112,15 @@ pub struct ManualService {
     pub has_api_key: bool,
     #[serde(default)]
     pub last_sync_error: Option<String>,
+    /// Set after the first successful API sync, so a later drop can count as spend.
+    #[serde(default)]
+    pub last_synced_at: Option<String>,
+    /// ISO currency of a synced balance. `None` means USD.
+    #[serde(default)]
+    pub currency: Option<String>,
+    /// Day of month a monthly reset belongs to (31 = month end), so short months don't shift it.
+    #[serde(default)]
+    pub reset_anchor_day: Option<u32>,
     pub notes: String,
     #[serde(default)]
     pub alert_below_pct: Option<u32>,
@@ -143,6 +162,8 @@ pub struct ManualServiceInput {
     pub auto_reset_enabled: bool,
     #[serde(default)]
     pub api_provider: Option<String>,
+    #[serde(default)]
+    pub reset_anchor_day: Option<u32>,
     pub notes: String,
     #[serde(default)]
     pub alert_below_pct: Option<u32>,
@@ -383,5 +404,8 @@ pub struct DashboardPayload {
     pub has_deepseek_api_key: bool,
     #[serde(default)]
     pub has_openrouter_api_key: bool,
+    /// Problems found while loading saved data, shown once per launch until dismissed.
+    #[serde(default)]
+    pub notices: Vec<String>,
     pub last_poll_at: Option<String>,
 }

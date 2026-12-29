@@ -175,6 +175,40 @@ export async function updateManualServiceValue(
   });
 }
 
+export async function renewManualService(
+  id: string,
+): Promise<DashboardPayload> {
+  if (isBrowserDemoMode()) {
+    const s = getDemoState();
+    s.revision += 1;
+    s.manualServices = s.manualServices.map((m) => {
+      if (m.id !== id) return m;
+      const next = m.resetAt ? new Date(m.resetAt) : null;
+      if (next && m.resetCadence === "daily") next.setDate(next.getDate() + 1);
+      else if (next && m.resetCadence === "weekly") next.setDate(next.getDate() + 7);
+      else next?.setMonth(next.getMonth() + 1);
+      return {
+        ...m,
+        currentValue: m.displayMode === "used" ? 0 : m.maxValue,
+        resetAt: next?.toISOString() ?? null,
+        updatedAt: new Date().toISOString(),
+      };
+    });
+    return structuredClone(s);
+  }
+  return invoke<DashboardPayload>("renew_manual_service", { id });
+}
+
+export async function dismissNotices(): Promise<DashboardPayload> {
+  if (isBrowserDemoMode()) {
+    const s = getDemoState();
+    s.revision += 1;
+    s.notices = [];
+    return structuredClone(s);
+  }
+  return invoke<DashboardPayload>("dismiss_notices");
+}
+
 export async function reorderManualServices(
   orderedIds: string[],
 ): Promise<DashboardPayload> {

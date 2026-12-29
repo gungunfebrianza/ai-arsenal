@@ -19,6 +19,8 @@ export interface QuotaBucket {
   remainingFraction: number;
   resetTime: string | null;
   expired: boolean;
+  /** The provider reported this limit without a usable number. */
+  unknown?: boolean;
 }
 
 export interface QuotaGroup {
@@ -84,6 +86,10 @@ export interface ManualService {
   apiProvider?: ManualApiProvider | null;
   hasApiKey?: boolean;
   lastSyncError?: string | null;
+  lastSyncedAt?: string | null;
+  /** ISO currency of a synced balance; empty means USD. */
+  currency?: string | null;
+  resetAnchorDay?: number | null;
   notes: string;
   alertBelowPct: number | null;
   updatedAt: string;
@@ -111,6 +117,8 @@ export interface ManualServiceInput {
   nextResetAt?: string | null;
   autoResetEnabled?: boolean;
   apiProvider?: ManualApiProvider | null;
+  /** Day of month for monthly resets (31 = month end). Empty derives it from the date. */
+  resetAnchorDay?: number | null;
   notes: string;
   alertBelowPct: number | null;
 }
@@ -191,5 +199,6 @@ export interface DashboardPayload {
   supportsWindowsAcrylic?: boolean;
   hasDeepseekApiKey?: boolean;
   hasOpenrouterApiKey?: boolean;
+  notices?: string[];
   lastPollAt: string | null;
 }

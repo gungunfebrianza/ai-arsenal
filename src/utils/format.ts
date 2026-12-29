@@ -1,4 +1,19 @@
-import type { ManualService, ManualUnit, ProviderSnapshot } from "../types";
+import type {
+  ManualService,
+  ManualUnit,
+  ProviderSnapshot,
+  QuotaBucket,
+} from "../types";
+
+/** Whether `remainingFraction` is a real, current reading. */
+export function hasReading(bucket: QuotaBucket): boolean {
+  return !bucket.expired && !bucket.unknown;
+}
+
+export function currencySymbol(currency?: string | null): string {
+  if (!currency || currency === "USD") return "$";
+  return currency === "CNY" ? "¥" : `${currency} `;
+}
 
 export function formatCountdown(isoTime: string | null, nowMs: number): string {
   if (!isoTime) return "No active timer";
@@ -143,12 +158,16 @@ export function computeSafePacePctPerHr(
   return remPct / hoursUntilReset;
 }
 
-export function formatUnitValue(value: number, unit: ManualUnit): string {
+export function formatUnitValue(
+  value: number,
+  unit: ManualUnit,
+  currency?: string | null,
+): string {
   switch (unit) {
     case "percent":
       return `${Math.round(value)}%`;
     case "usd":
-      return `$${value.toFixed(value >= 100 ? 0 : 2)}`;
+      return `${currencySymbol(currency)}${value.toFixed(value >= 100 ? 0 : 2)}`;
     case "credits":
       return `${Math.round(value).toLocaleString()} cr`;
     case "requests":
@@ -158,14 +177,18 @@ export function formatUnitValue(value: number, unit: ManualUnit): string {
   }
 }
 
-export function formatUnitDelta(delta: number, unit: ManualUnit): string {
+export function formatUnitDelta(
+  delta: number,
+  unit: ManualUnit,
+  currency?: string | null,
+): string {
   const sign = delta > 0 ? "+" : delta < 0 ? "-" : "";
   const abs = Math.abs(delta);
   switch (unit) {
     case "percent":
       return `${sign}${Math.round(abs)}%`;
     case "usd":
-      return `${sign}$${abs.toFixed(abs >= 100 ? 0 : 2)}`;
+      return `${sign}${currencySymbol(currency)}${abs.toFixed(abs >= 100 ? 0 : 2)}`;
     case "credits":
       return `${sign}${Math.round(abs).toLocaleString()}`;
     case "requests":
@@ -189,7 +212,7 @@ export function buildFleetStatusReport(
     const bucketBits: string[] = [];
     for (const g of p.groups) {
       for (const b of g.buckets) {
-        if (b.expired) continue;
+        if (!hasReading(b)) continue;
         const pct = Math.round(
           Math.max(0, Math.min(1, b.remainingFraction)) * 100,
         );
@@ -214,8 +237,8 @@ export function buildFleetStatusReport(
   }
   if (manualServices.length > 0) {
     const manualBits = manualServices.map((s) => {
-      const val = formatUnitValue(s.currentValue, s.unit);
-      const max = s.unit === "percent" ? "" : `/${formatUnitValue(s.maxValue, s.unit)}`;
+      const val = formatUnitValue(s.currentValue, s.unit, s.currency);
+      const max = s.unit === "percent" ? "" : `/${formatUnitValue(s.maxValue, s.unit, s.currency)}`;
       return `${s.name} ${val}${max}`;
     });
     lines.push(`• My Arsenal: ${manualBits.join(" · ")}`);

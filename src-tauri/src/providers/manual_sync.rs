@@ -403,8 +403,10 @@ fn windows_key_file(service_id: &str) -> Result<std::path::PathBuf, String> {
 
 #[derive(Debug, Clone)]
 pub struct ApiBalanceReading {
-    pub remaining_usd: f64,
-    pub total_usd: Option<f64>,
+    pub remaining: f64,
+    pub total: Option<f64>,
+    /// ISO currency code, `None` for USD.
+    pub currency: Option<String>,
 }
 
 /// Fetches JSON over the shared pooled `reqwest::Client` (HTTP/2 + TLS keep-alive,
@@ -437,7 +439,40 @@ async fn pooled_get_json(url: &str, api_key: &str) -> Result<Value, String> {
         .map_err(|e| format!("Invalid JSON from balance API: {}", e))
 }
 
-/// Fetches remaining USD balance from supported read-only AI credit endpoints.
+fn parse_deepseek_balance(v: &Value) -> Result<ApiBalanceReading, String> {
+    let infos = v
+        .get("balance_infos")
+        .and_then(|x| x.as_array())
+        .ok_or_else(|| "Missing balance_infos in DeepSeek response".to_string())?;
+    let currency_of = |item: &Value| {
+        item.get("currency")
+            .and_then(|c| c.as_str())
+            .unwrap_or("USD")
+            .to_ascii_uppercase()
+    };
+    let entry = infos
+        .iter()
+        .find(|item| currency_of(item) == "USD")
+        .or_else(|| infos.first())
+        .ok_or_else(|| "Empty balance_infos in DeepSeek response".to_string())?;
+    let bal_str = entry
+        .get("total_balance")
+        .and_then(|x| x.as_str())
+        .ok_or_else(|| "Missing total_balance in DeepSeek response".to_string())?;
+    let remaining = bal_str
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite())
+        .ok_or_else(|| format!("Invalid DeepSeek balance value: {}", bal_str))?
+        .max(0.0);
+    Ok(ApiBalanceReading {
+        remaining: (remaining * 100.0).round() / 100.0,
+        total: None,
+        currency: Some(currency_of(entry)).filter(|c| c != "USD"),
+    })
+}
+
+/// Fetches the remaining balance from supported read-only AI credit endpoints.
 pub async fn fetch_manual_api_balance(
     api_provider: &str,
     api_key: &str,
@@ -456,33 +491,14 @@ pub async fn fetch_manual_api_balance(
                 .unwrap_or(0.0);
             let remaining = (total - usage).max(0.0);
             Ok(ApiBalanceReading {
-                remaining_usd: (remaining * 100.0).round() / 100.0,
-                total_usd: (total > 0.0).then_some((total * 100.0).round() / 100.0),
+                remaining: (remaining * 100.0).round() / 100.0,
+                total: (total > 0.0).then_some((total * 100.0).round() / 100.0),
+                currency: None,
             })
         }
         "deepseek" => {
             let v = pooled_get_json("https://api.deepseek.com/user/balance", api_key).await?;
-            let infos = v
-                .get("balance_infos")
-                .and_then(|x| x.as_array())
-                .ok_or_else(|| "Missing balance_infos in DeepSeek response".to_string())?;
-            let usd_entry = infos
-                .iter()
-                .find(|item| item.get("currency").and_then(|c| c.as_str()) == Some("USD"))
-                .or_else(|| infos.first())
-                .ok_or_else(|| "Empty balance_infos in DeepSeek response".to_string())?;
-            let bal_str = usd_entry
-                .get("total_balance")
-                .and_then(|x| x.as_str())
-                .ok_or_else(|| "Missing total_balance in DeepSeek response".to_string())?;
-            let remaining = bal_str
-                .parse::<f64>()
-                .map_err(|_| format!("Invalid DeepSeek balance value: {}", bal_str))?
-                .max(0.0);
-            Ok(ApiBalanceReading {
-                remaining_usd: (remaining * 100.0).round() / 100.0,
-                total_usd: None,
-            })
+            parse_deepseek_balance(&v)
         }
         other => Err(format!("Unsupported API balance provider: {}", other)),
     }
@@ -490,6 +506,22 @@ pub async fn fetch_manual_api_balance(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn deepseek_balance_keeps_its_currency() {
+        let cny = serde_json::json!({"balance_infos": [{"currency": "CNY", "total_balance": "88.50"}]});
+        let reading = super::parse_deepseek_balance(&cny).unwrap();
+        assert_eq!(reading.remaining, 88.5);
+        assert_eq!(reading.currency.as_deref(), Some("CNY"));
+
+        let both = serde_json::json!({"balance_infos": [
+            {"currency": "CNY", "total_balance": "88.50"},
+            {"currency": "USD", "total_balance": "12.00"}
+        ]});
+        let reading = super::parse_deepseek_balance(&both).unwrap();
+        assert_eq!(reading.remaining, 12.0);
+        assert_eq!(reading.currency, None);
+    }
+
     #[cfg(target_os = "windows")]
     #[test]
     fn windows_dpapi_roundtrips_secret_without_powershell() {

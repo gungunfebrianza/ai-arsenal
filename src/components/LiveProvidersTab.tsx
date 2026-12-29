@@ -43,6 +43,7 @@ import {
   formatLocalResetClock,
   getHealthColor,
   getHealthColorHex,
+  hasReading,
 } from "../utils/format";
 import { CountdownText, useMinuteClockMs } from "./ClockText";
 import { ResetHorizon } from "./ResetHorizon";
@@ -278,15 +279,28 @@ const BucketCard: React.FC<{
     const [expanded, setExpanded] = useState(false);
 
     const pct = Math.max(0, Math.min(100, bucket.remainingFraction * 100));
-    const color = getHealthColor(
-      bucket.remainingFraction,
-      warnThresholdPct,
-      criticalThresholdPct,
-    );
-    const sparkColor = getHealthColorHex(
-      bucket.remainingFraction,
-      warnThresholdPct,
-      criticalThresholdPct,
+    const isUnknown = Boolean(bucket.unknown);
+    const color = isUnknown
+      ? "var(--text-muted)"
+      : getHealthColor(
+          bucket.remainingFraction,
+          warnThresholdPct,
+          criticalThresholdPct,
+        );
+    const sparkColor = isUnknown
+      ? "#64748b"
+      : getHealthColorHex(
+          bucket.remainingFraction,
+          warnThresholdPct,
+          criticalThresholdPct,
+        );
+    const pctLabel = isUnknown ? (
+      <span title="The provider did not report a number for this limit">—</span>
+    ) : (
+      <>
+        {pct.toFixed(pct < 10 ? 1 : 0)}
+        <span className="bucket-pct-sym">%</span>
+      </>
     );
     // Keep segment aspect ratio uniform: 12 segments only in 2-col grid, 20 when full-width
     const useCompactSegs = bento && !fullWidthBento;
@@ -420,8 +434,7 @@ const BucketCard: React.FC<{
               />
             </div>
             <div className="bucket-pct is-bento" style={{ color }}>
-              {pct.toFixed(pct < 10 ? 1 : 0)}
-              <span className="bucket-pct-sym">%</span>
+              {pctLabel}
             </div>
           </div>
 
@@ -550,8 +563,7 @@ const BucketCard: React.FC<{
             <span className="bucket-name">{bucket.name}</span>
           </div>
           <div className="bucket-pct" style={{ color }}>
-            {pct.toFixed(pct < 10 ? 1 : 0)}
-            <span className="bucket-pct-sym">%</span>
+            {pctLabel}
           </div>
         </div>
 
@@ -751,7 +763,7 @@ export const LiveProvidersTab: React.FC<LiveProvidersTabProps> = ({
         s.displayMode === "remaining"
           ? s.currentValue
           : Math.max(0, s.maxValue - s.currentValue);
-      if (s.unit === "usd") {
+      if (s.unit === "usd" && !s.currency) {
         usdCount += 1;
         usdLeft += rem;
       } else if (s.unit === "credits") {
@@ -815,7 +827,7 @@ export const LiveProvidersTab: React.FC<LiveProvidersTabProps> = ({
         {providers.map((p, idx) => {
           const activeBuckets = p.groups
             .flatMap((g) => g.buckets)
-            .filter((b) => !b.expired);
+            .filter(hasReading);
           const minFrac =
             activeBuckets.length > 0
               ? activeBuckets.reduce(

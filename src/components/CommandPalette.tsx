@@ -314,7 +314,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = React.memo(
           id: `vault-${svc.id}`,
           label: `Vault: ${svc.name}`,
           group: "Vault",
-          hint: formatUnitValue(svc.currentValue, svc.unit),
+          hint: formatUnitValue(svc.currentValue, svc.unit, svc.currency),
           keywords: `${svc.name} ${svc.subtitle} ${svc.unit} credit balance`,
           icon: <Wallet size={13} style={{ color: svc.accentColor }} />,
           run: () => onFocusManualService(svc.id),
