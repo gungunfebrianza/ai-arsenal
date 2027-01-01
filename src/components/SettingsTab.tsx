@@ -35,21 +35,23 @@ interface SettingsTabProps {
   claudeBridgeInstalled: boolean;
   cliDiagnostics: CliDiagnostic[];
   rescanning: boolean;
-  onUpdateSettings: (next: AppSettings) => Promise<void>;
-  onToggleAutostart: (enabled: boolean) => Promise<void>;
-  onToggleClaudeBridge: (enabled: boolean) => Promise<void>;
-  onRescanClis: () => Promise<void>;
+  // IPC-backed actions resolve `true` on success. On failure the parent has
+  // already shown an error toast, so callers must not show a success toast.
+  onPatchSettings: (patch: Partial<AppSettings>) => Promise<boolean>;
+  onToggleAutostart: (enabled: boolean) => Promise<boolean>;
+  onToggleClaudeBridge: (enabled: boolean) => Promise<boolean>;
+  onRescanClis: () => Promise<boolean>;
   onPlayTestSound: (options?: {
     style?: NotificationSoundStyle;
     volume?: number;
     cue?: "test" | "reset" | "urgent" | "warn" | "critical";
-  }) => Promise<void>;
-  onSendTestAlert: (kind?: "default" | "reset") => Promise<void>;
+  }) => Promise<boolean>;
+  onSendTestAlert: (kind?: "default" | "reset") => Promise<boolean>;
   onSaveBackupFile: () => Promise<string | null>;
   onCopyBackupJson: () => Promise<string | null>;
   onImportBackup: (jsonText: string) => Promise<boolean>;
   onNotify: (msg: string) => void;
-  onClearHistory: () => Promise<void>;
+  onClearHistory: () => Promise<boolean>;
   onQuit: () => Promise<void>;
 }
 
@@ -91,7 +93,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
   claudeBridgeInstalled,
   cliDiagnostics,
   rescanning,
-  onUpdateSettings,
+  onPatchSettings,
   onToggleAutostart,
   onToggleClaudeBridge,
   onRescanClis,
@@ -147,15 +149,14 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
 
   const flash = (msg: string) => onNotify(msg);
 
-  const patch = async (partial: Partial<AppSettings>) => {
-    await onUpdateSettings({ ...settings, ...partial });
-  };
+  // Only the changed fields are sent; the backend merges them (EXT-002).
+  const patch = (partial: Partial<AppSettings>) => onPatchSettings(partial);
 
   const triggerSoundPreview = async (options?: {
     style?: NotificationSoundStyle;
     volume?: number;
     cue?: "test" | "reset" | "urgent" | "warn" | "critical";
-  }) => {
+  }): Promise<boolean> => {
     setSoundPlaying(true);
     if (vizTimerRef.current !== null) {
       window.clearTimeout(vizTimerRef.current);
@@ -164,7 +165,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
       vizTimerRef.current = null;
       setSoundPlaying(false);
     }, 820);
-    await onPlayTestSound(options);
+    return onPlayTestSound(options);
   };
 
   const detectedCount = cliDiagnostics.filter((d) => d.found).length;
@@ -263,7 +264,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                 aria-checked={autostartEnabled}
                 className={`toggle-switch ${autostartEnabled ? "is-on" : ""}`}
                 onClick={async () => {
-                  await onToggleAutostart(!autostartEnabled);
+                  if (!(await onToggleAutostart(!autostartEnabled))) return;
                   flash(
                     !autostartEnabled ? "Auto-start enabled" : "Auto-start off",
                   );
@@ -369,7 +370,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                     type="button"
                     className={`seg-pill ${(settings.globalShortcut ?? null) === opt.value ? "is-active" : ""}`}
                     onClick={async () => {
-                      await patch({ globalShortcut: opt.value });
+                      if (!(await patch({ globalShortcut: opt.value }))) return;
                       flash(
                         opt.value
                           ? `Hotkey set to ${opt.label}`
@@ -463,8 +464,8 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
               className={`toggle-switch ${settings.notificationSoundEnabled ? "is-on" : ""}`}
               onClick={async () => {
                 const nextOn = !settings.notificationSoundEnabled;
-                await patch({ notificationSoundEnabled: nextOn });
-                if (nextOn) {
+                const ok = await patch({ notificationSoundEnabled: nextOn });
+                if (ok && nextOn) {
                   await triggerSoundPreview({
                     style: settings.notificationSoundStyle,
                     volume: volumeDraft,
@@ -493,7 +494,8 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                       type="button"
                       className={`seg-pill ${settings.notificationSoundStyle === st.id ? "is-active" : ""}`}
                       onClick={async () => {
-                        await patch({ notificationSoundStyle: st.id });
+                        if (!(await patch({ notificationSoundStyle: st.id })))
+                          return;
                         await triggerSoundPreview({
                           style: st.id,
                           volume: volumeDraft,
@@ -527,7 +529,8 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                     onChange={(v) => setVolumeDraft(Math.max(10, Math.round(v)))}
                     onCommit={async (v) => {
                       const nextVol = Math.max(10, Math.round(v));
-                      await patch({ notificationSoundVolume: nextVol });
+                      if (!(await patch({ notificationSoundVolume: nextVol })))
+                        return;
                       await triggerSoundPreview({
                         style: settings.notificationSoundStyle,
                         volume: nextVol,
@@ -649,12 +652,12 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
               type="button"
               className="secondary-btn"
               onClick={async () => {
-                await triggerSoundPreview({
+                const ok = await triggerSoundPreview({
                   style: settings.notificationSoundStyle,
                   volume: volumeDraft,
                   cue: "reset",
                 });
-                flash("Played sound preview");
+                if (ok) flash("Played sound preview");
               }}
               title="Preview the selected notification sound"
             >
@@ -666,7 +669,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
               type="button"
               className="secondary-btn"
               onClick={async () => {
-                await onSendTestAlert("reset");
+                if (!(await onSendTestAlert("reset"))) return;
                 flash(
                   isMac
                     ? "Reset preview sent (check System Settings → Notifications if hidden)"
@@ -683,7 +686,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
               type="button"
               className="secondary-btn"
               onClick={async () => {
-                await onSendTestAlert("default");
+                if (!(await onSendTestAlert("default"))) return;
                 flash(
                   isMac
                     ? "Test alert sent (check System Settings → Notifications if hidden)"
@@ -709,8 +712,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                 type="button"
                 className="head-inline-btn"
                 onClick={async () => {
-                  await onRescanClis();
-                  flash("Re-scanned local AI CLIs");
+                  if (await onRescanClis()) flash("Re-scanned local AI CLIs");
                 }}
                 disabled={rescanning}
                 title="Clear CLI cache and re-scan PATH / Homebrew / ~/.local/bin"
@@ -766,7 +768,8 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                 aria-checked={claudeBridgeInstalled}
                 className={`toggle-switch ${claudeBridgeInstalled ? "is-on" : ""}`}
                 onClick={async () => {
-                  await onToggleClaudeBridge(!claudeBridgeInstalled);
+                  if (!(await onToggleClaudeBridge(!claudeBridgeInstalled)))
+                    return;
                   flash(
                     !claudeBridgeInstalled
                       ? "Claude statusline bridge installed"
@@ -809,10 +812,10 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                   type="button"
                   className="mini-save-btn"
                   onClick={async () => {
-                    await patch({
+                    const ok = await patch({
                       agyPathOverride: agyPathDraft.trim() || null,
                     });
-                    flash("Antigravity path saved");
+                    if (ok) flash("Antigravity path saved");
                   }}
                 >
                   Save
@@ -844,10 +847,10 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                   type="button"
                   className="mini-save-btn"
                   onClick={async () => {
-                    await patch({
+                    const ok = await patch({
                       codexPathOverride: codexPathDraft.trim() || null,
                     });
-                    flash("Codex path saved");
+                    if (ok) flash("Codex path saved");
                   }}
                 >
                   Save
@@ -922,8 +925,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                 type="button"
                 className="secondary-btn"
                 onClick={async () => {
-                  await onClearHistory();
-                  flash("Usage history cleared");
+                  if (await onClearHistory()) flash("Usage history cleared");
                 }}
               >
                 <Trash2 size={13} />

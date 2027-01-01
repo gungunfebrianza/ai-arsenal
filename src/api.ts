@@ -34,16 +34,21 @@ export async function refreshNow(): Promise<DashboardPayload> {
   return invoke<DashboardPayload>("refresh_now");
 }
 
-export async function updateSettings(
-  settings: AppSettings,
+/**
+ * Sends only the changed fields. The backend merges them onto its current
+ * settings, so edits made elsewhere (tray menu, another in-flight change) are
+ * never reverted by a stale UI snapshot.
+ */
+export async function patchSettings(
+  patch: Partial<AppSettings>,
 ): Promise<DashboardPayload> {
   if (isBrowserDemoMode()) {
     const s = getDemoState();
     s.revision += 1;
-    s.settings = { ...settings };
+    s.settings = { ...s.settings, ...patch };
     return structuredClone(s);
   }
-  return invoke<DashboardPayload>("update_settings", { settings });
+  return invoke<DashboardPayload>("patch_settings", { patch });
 }
 
 export async function setAutostart(enabled: boolean): Promise<DashboardPayload> {

@@ -31,10 +31,10 @@ import { RelativeTimeText } from "./ClockText";
 
 interface ManualServicesTabProps {
   services: ManualService[];
-  onUpsert: (input: ManualServiceInput) => Promise<void>;
-  onUpdateValue: (id: string, value: number) => Promise<void>;
-  onReorder: (orderedIds: string[]) => Promise<void>;
-  onDelete: (id: string) => Promise<void>;
+  onUpsert: (input: ManualServiceInput) => Promise<boolean>;
+  onUpdateValue: (id: string, value: number) => Promise<boolean>;
+  onReorder: (orderedIds: string[]) => Promise<boolean>;
+  onDelete: (id: string) => Promise<boolean>;
 }
 
 interface ServicePreset {
@@ -253,7 +253,7 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
     if (!form.name.trim()) return;
     setSaving(true);
     try {
-      await onUpsert({
+      const ok = await onUpsert({
         ...form,
         maxValue: Math.max(1, form.maxValue),
         currentValue: Math.max(
@@ -262,7 +262,8 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
         ),
         resetLabel: form.resetLabel?.trim() ? form.resetLabel.trim() : null,
       });
-      setDrawerOpen(false);
+      // On failure the error toast is already shown; keep the user's input (EXT-030).
+      if (ok) setDrawerOpen(false);
     } finally {
       setSaving(false);
     }

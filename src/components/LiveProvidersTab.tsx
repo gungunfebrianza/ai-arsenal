@@ -42,7 +42,7 @@ interface LiveProvidersTabProps {
   filterId: string;
   onFilterChange: (id: string) => void;
   onRefresh: () => void;
-  onToggleClaudeBridge: (enabled: boolean) => Promise<void>;
+  onToggleClaudeBridge: (enabled: boolean) => Promise<boolean>;
   onJumpToManual: () => void;
 }
 

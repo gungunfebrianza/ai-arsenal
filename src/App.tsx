@@ -24,6 +24,7 @@ import {
   isWindowVisible,
   onDashboardUpdated,
   onVisibilityChanged,
+  patchSettings,
   playTestSound,
   quitApp,
   refreshNow,
@@ -32,7 +33,6 @@ import {
   setAutostart,
   setClaudeBridge,
   updateManualServiceValue,
-  updateSettings,
   upsertManualService,
 } from "./api";
 import type {
@@ -250,41 +250,45 @@ export const App: React.FC = () => {
     };
   }, [applyPayload, reportError]);
 
+  /** Runs an IPC action; resolves `true` on success, `false` after reporting the error. */
   const runPayloadAction = useCallback(
-    async (action: () => Promise<DashboardPayload>) => {
+    async (action: () => Promise<DashboardPayload>): Promise<boolean> => {
       try {
         const payload = await action();
         applyPayload(payload);
+        return true;
       } catch (err) {
         reportError(err);
+        return false;
       }
     },
     [applyPayload, reportError],
   );
 
-  const handleRefresh = useCallback(async () => {
+  const handleRefresh = useCallback(async (): Promise<boolean> => {
     setRefreshing(true);
     try {
       const payload = await refreshNow();
       applyPayload(payload);
+      return true;
     } catch (err) {
       reportError(err);
+      return false;
     } finally {
       setRefreshing(false);
     }
   }, [applyPayload, reportError]);
 
-  const handleUpdateSettings = useCallback(
-    (next: AppSettings) => runPayloadAction(() => updateSettings(next)),
+  const handlePatchSettings = useCallback(
+    (patch: Partial<AppSettings>) =>
+      runPayloadAction(() => patchSettings(patch)),
     [runPayloadAction],
   );
 
-  const handleTogglePin = useCallback(async () => {
-    await handleUpdateSettings({
-      ...data.settings,
-      pinWindow: !data.settings.pinWindow,
-    });
-  }, [data.settings, handleUpdateSettings]);
+  const handleTogglePin = useCallback(
+    () => handlePatchSettings({ pinWindow: !data.settings.pinWindow }),
+    [data.settings.pinWindow, handlePatchSettings],
+  );
 
   // Keyboard-first navigation: Esc hides flyout, Cmd/Ctrl+1/2/3/, switches tabs,
   // Cmd/Ctrl+R refreshes, Cmd/Ctrl+P pins, and 1/2/3/0 focuses providers on Live tab
@@ -430,22 +434,26 @@ export const App: React.FC = () => {
       style?: NotificationSoundStyle;
       volume?: number;
       cue?: "test" | "reset" | "urgent" | "warn" | "critical";
-    }) => {
+    }): Promise<boolean> => {
       try {
         await playTestSound(options);
+        return true;
       } catch (err) {
         reportError(err);
+        return false;
       }
     },
     [reportError],
   );
 
   const handleSendTestAlert = useCallback(
-    async (kind?: "default" | "reset") => {
+    async (kind?: "default" | "reset"): Promise<boolean> => {
       try {
         await sendTestNotification(kind);
+        return true;
       } catch (err) {
         reportError(err);
+        return false;
       }
     },
     [reportError],
@@ -630,7 +638,7 @@ export const App: React.FC = () => {
             claudeBridgeInstalled={data.claudeBridgeInstalled}
             cliDiagnostics={data.cliDiagnostics}
             rescanning={refreshing}
-            onUpdateSettings={handleUpdateSettings}
+            onPatchSettings={handlePatchSettings}
             onToggleAutostart={handleToggleAutostart}
             onToggleClaudeBridge={handleToggleClaudeBridge}
             onRescanClis={handleRefresh}

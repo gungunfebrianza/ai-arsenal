@@ -351,23 +351,65 @@ fn swap_global_shortcut(
     }
 }
 
+/// Merges a partial, camelCase settings object onto `current`.
+///
+/// Only the keys present in `patch` change, so a write built from a stale UI
+/// snapshot can no longer revert fields changed elsewhere (tray menu, another
+/// in-flight edit). Unknown keys and wrongly typed values are rejected instead
+/// of being silently ignored. `null` clears an optional field.
+fn merge_settings_patch(
+    current: &AppSettings,
+    patch: serde_json::Map<String, serde_json::Value>,
+) -> Result<AppSettings, String> {
+    let mut merged = serde_json::to_value(current).map_err(|e| e.to_string())?;
+    let fields = merged
+        .as_object_mut()
+        .ok_or_else(|| "Settings did not serialize to an object".to_string())?;
+    for (key, value) in patch {
+        if !fields.contains_key(&key) {
+            return Err(format!("Unknown setting: {key}"));
+        }
+        fields.insert(key, value);
+    }
+    serde_json::from_value(merged).map_err(|e| format!("Invalid settings patch: {e}"))
+}
+
+/// Full replacement of all settings. The bundled UI uses `patch_settings`;
+/// this command is kept for compatibility during the Phase 1 transition.
 #[tauri::command]
 async fn update_settings(
     app: AppHandle,
     settings: AppSettings,
 ) -> Result<DashboardPayload, String> {
+    commit_settings(&app, |_| Ok(settings)).await
+}
+
+/// Applies only the provided fields on top of the current settings.
+#[tauri::command]
+async fn patch_settings(
+    app: AppHandle,
+    patch: serde_json::Map<String, serde_json::Value>,
+) -> Result<DashboardPayload, String> {
+    commit_settings(&app, |current| merge_settings_patch(current, patch)).await
+}
+
+/// Shared write path for settings. `build` receives the settings as they are
+/// *under the write lock*, so every writer sees the latest committed state.
+async fn commit_settings<F>(app: &AppHandle, build: F) -> Result<DashboardPayload, String>
+where
+    F: FnOnce(&AppSettings) -> Result<AppSettings, String>,
+{
+    let app = app.clone();
     let state = app.state::<AppState>();
     let _write_guard = state.write_lock.lock().await;
-    let cleaned = clean_settings(settings);
 
-    let (prev_shortcut, shortcut_changed, storage) = {
+    let (current, storage) = {
         let guard = state.inner.lock().await;
-        (
-            guard.settings.global_shortcut.clone(),
-            cleaned.global_shortcut != guard.settings.global_shortcut,
-            guard.storage.clone(),
-        )
+        (guard.settings.clone(), guard.storage.clone())
     };
+    let cleaned = clean_settings(build(&current)?);
+    let prev_shortcut = current.global_shortcut.clone();
+    let shortcut_changed = cleaned.global_shortcut != current.global_shortcut;
 
     // Register BEFORE saving so a claimed shortcut never corrupts settings.json
     if shortcut_changed {
@@ -1316,6 +1358,7 @@ pub fn run() {
             get_dashboard_state,
             refresh_now,
             update_settings,
+            patch_settings,
             set_autostart,
             upsert_manual_service,
             update_manual_service_value,
@@ -1429,6 +1472,80 @@ mod tests {
         assert_eq!(cleaned.notification_sound_style, "chime");
         assert_eq!(cleaned.notification_sound_volume, 10);
         assert_eq!(cleaned.reset_reminder_min_remaining_pct, 95);
+    }
+
+    fn patch(json: serde_json::Value) -> serde_json::Map<String, serde_json::Value> {
+        json.as_object().cloned().expect("patch must be an object")
+    }
+
+    #[test]
+    fn settings_patch_changes_only_given_fields() {
+        let current = AppSettings {
+            notifications_enabled: false,
+            ..AppSettings::default()
+        };
+        let next =
+            merge_settings_patch(&current, patch(serde_json::json!({ "theme": "midnight" })))
+                .unwrap();
+        assert_eq!(next.theme, "midnight");
+        // A tray toggle committed earlier is not reverted by an unrelated UI edit.
+        assert!(!next.notifications_enabled);
+        assert_eq!(next.poll_interval_secs, current.poll_interval_secs);
+        assert_eq!(next.global_shortcut, current.global_shortcut);
+    }
+
+    #[test]
+    fn interleaved_settings_patches_both_persist() {
+        let base = AppSettings::default();
+        // Two edits built from the same snapshot, committed one after another.
+        let after_first =
+            merge_settings_patch(&base, patch(serde_json::json!({ "theme": "glass" }))).unwrap();
+        let after_second = merge_settings_patch(
+            &after_first,
+            patch(serde_json::json!({ "pinWindow": true })),
+        )
+        .unwrap();
+        assert_eq!(after_second.theme, "glass");
+        assert!(after_second.pin_window);
+    }
+
+    #[test]
+    fn settings_patch_null_clears_optional_fields() {
+        let current = AppSettings {
+            global_shortcut: Some("Ctrl+Shift+A".to_string()),
+            agy_path_override: Some("/opt/agy".to_string()),
+            ..AppSettings::default()
+        };
+        let next = merge_settings_patch(
+            &current,
+            patch(serde_json::json!({ "globalShortcut": null, "agyPathOverride": null })),
+        )
+        .unwrap();
+        assert_eq!(next.global_shortcut, None);
+        assert_eq!(next.agy_path_override, None);
+    }
+
+    #[test]
+    fn settings_patch_rejects_unknown_keys_and_bad_types() {
+        let current = AppSettings::default();
+        let unknown = merge_settings_patch(&current, patch(serde_json::json!({ "thme": "glass" })));
+        assert!(unknown.unwrap_err().contains("Unknown setting: thme"));
+        let bad_type =
+            merge_settings_patch(&current, patch(serde_json::json!({ "pinWindow": "yes" })));
+        assert!(bad_type.unwrap_err().starts_with("Invalid settings patch"));
+    }
+
+    #[test]
+    fn empty_settings_patch_is_a_no_op() {
+        let current = AppSettings {
+            theme: "light".to_string(),
+            ..AppSettings::default()
+        };
+        let next = merge_settings_patch(&current, serde_json::Map::new()).unwrap();
+        assert_eq!(
+            serde_json::to_value(&next).unwrap(),
+            serde_json::to_value(&current).unwrap()
+        );
     }
 
     #[test]
