@@ -35,7 +35,7 @@ import { formatUnitValue } from "../utils/format";
 import { parseQuickLog } from "../utils/quickLog";
 import type { HudDensity } from "./LiveProvidersTab";
 
-export interface PaletteCommand {
+interface PaletteCommand {
   id: string;
   label: string;
   group: "Navigate" | "Actions" | "Theme" | "Providers" | "Vault";
@@ -303,7 +303,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = React.memo(
           id: `focus-${p.id}`,
           label: `Focus ${p.name}`,
           group: "Providers",
-          hint: idx < 3 ? String(idx + 1) : undefined,
+          hint: idx < 5 ? String(idx + 1) : undefined,
           keywords: `${p.id} ${p.name} filter agent`,
           icon: <Sparkles size={13} style={{ color: p.accentColor }} />,
           run: () => {

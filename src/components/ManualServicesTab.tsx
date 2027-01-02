@@ -43,7 +43,12 @@ import type {
   ManualUnit,
   ResetCadence,
 } from "../types";
-import { formatUnitValue, isCycleMuted } from "../utils/format";
+import {
+  formatUnitValue,
+  getServiceResetAt,
+  isCycleMuted,
+  isServiceExpiringSoon,
+} from "../utils/format";
 import { keyStoreName } from "../utils/platform";
 import { ArsenalSlidebar } from "./ArsenalSlidebar";
 import {
@@ -482,19 +487,18 @@ const ManualServiceCard: React.FC<ManualServiceCardProps> = React.memo(
       }
     }, [highlighted]);
 
-    const effectiveResetAt = svc.resetAt ?? svc.nextResetAt ?? null;
+    const effectiveResetAt = getServiceResetAt(svc);
     const resetInfo = useMemo(() => {
       if (!effectiveResetAt) return null;
       const ts = Date.parse(effectiveResetAt);
       if (Number.isNaN(ts)) return null;
       const secsLeft = Math.floor((ts - nowMs) / 1000);
-      const leadSecs = Math.max(24, svc.reminderLeadHours || 24) * 3_600;
       return {
         expired: secsLeft <= 0,
-        expiringSoon: secsLeft > 0 && secsLeft <= leadSecs && svc.remindBeforeReset,
+        expiringSoon: isServiceExpiringSoon(svc, nowMs),
         secsLeft,
       };
-    }, [effectiveResetAt, svc.remindBeforeReset, svc.reminderLeadHours, nowMs]);
+    }, [effectiveResetAt, svc, nowMs]);
 
     const isStale = useMemo(() => {
       if (!svc.staleCheckinDays || svc.staleCheckinDays <= 0) return false;
@@ -1162,12 +1166,14 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
             ? val
             : Math.max(0, s.maxValue - val);
       }
-      if (s.resetAt && s.remindBeforeReset && remRatio > 0.01) {
-        const ts = Date.parse(s.resetAt);
-        if (!Number.isNaN(ts)) {
-          const secs = (ts - nowMs) / 1000;
-          if (secs > 0 && secs <= 7 * 86_400) expiringCount += 1;
-        }
+      if (
+        isServiceExpiringSoon(s, nowMs, {
+          windowSecs: 7 * 86_400,
+          minRemainingPct: 1,
+          currentValue: val,
+        })
+      ) {
+        expiringCount += 1;
       }
     }
     return {
@@ -1188,13 +1194,16 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
       if (vaultFilter === "credits")
         return s.unit === "credits" || s.unit === "requests";
       if (vaultFilter === "expiring") {
-        if (!s.resetAt) return false;
-        const ts = Date.parse(s.resetAt);
-        return !Number.isNaN(ts) && ts - nowMs <= 7 * 86_400_000;
+        return isServiceExpiringSoon(s, nowMs, {
+          windowSecs: 7 * 86_400,
+          minRemainingPct: 1,
+          currentValue:
+            draftValues[s.id] !== undefined ? draftValues[s.id] : s.currentValue,
+        });
       }
       return true;
     });
-  }, [services, vaultFilter, nowMs]);
+  }, [services, vaultFilter, draftValues, nowMs]);
 
   const trackedCountLabel = useMemo(() => {
     if (services.length === 0) return "Track Flow, Higgsfield & API balances";

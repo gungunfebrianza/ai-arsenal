@@ -14,15 +14,16 @@ use crate::models::{
     ProviderSnapshot, ResetReminderState,
 };
 
-/// Per-bucket cap prevents a fast-changing bucket from evicting other providers'
-/// 7-day sparkline & burn-rate history (288 samples/day at 5-min heartbeat -> ~3.5–7d).
-/// Enough for a full week of steady use (about 2,000 samples)
+/// Per-bucket cap (3,000 samples ≈ 7 days at 5-minute heartbeat + active bursts)
+/// prevents a fast-changing bucket from evicting other providers' 7-day history.
 const MAX_SAMPLES_PER_BUCKET: usize = 3_000;
 const HISTORY_RETENTION_DAYS: i64 = 7;
 /// Minimum interval before re-recording an unchanged quota reading.
 const HISTORY_HEARTBEAT_SECS: i64 = 300;
 /// Compact the append-only JSONL history log after this many delta appends.
 const HISTORY_COMPACT_EVERY: usize = 60;
+/// Minimum burn rate (%/hr) considered active for depletion projections (shared with frontend).
+pub const BURN_RATE_ACTIVE_THRESHOLD_PCT_PER_HR: f64 = 0.15;
 
 #[derive(Default)]
 struct StorageIoState {
@@ -86,8 +87,9 @@ impl AppStorage {
         }
     }
 
-    /// Seamlessly migrates user files from legacy `com.aiarsenal.app` data dir
-    /// to `com.aiarsenal.monitor` if present and destination files do not exist yet.
+    /// Intentionally retained one-way migration from pre-release `com.aiarsenal.app`
+    /// data directory to `com.aiarsenal.monitor` (EXT-021). Runs only when the legacy
+    /// directory exists and destination files are absent; kept dormant for upgrades.
     fn migrate_legacy_dir_if_needed(new_dir: &Path) {
         let Some(parent) = new_dir.parent() else {
             return;
@@ -393,12 +395,29 @@ impl AppStorage {
         Self::write_json_atomic(&self.manual_services_path(), &services, true, true)
     }
 
+    /// Saves `manual_services.json` without rotating `.bak` (used for transient sync
+    /// error metadata so network hiccups never overwrite a known-good user backup, EXT-036).
+    pub fn save_manual_services_no_backup(&self, services: &[ManualService]) -> Result<(), String> {
+        let _guard = self.io_state.lock().unwrap_or_else(|e| e.into_inner());
+        Self::write_json_atomic(&self.manual_services_path(), &services, true, false)
+    }
+
     pub async fn save_manual_services_async(
         &self,
         services: Vec<ManualService>,
     ) -> Result<(), String> {
         let storage = self.clone();
         tokio::task::spawn_blocking(move || storage.save_manual_services(&services))
+            .await
+            .map_err(|e| format!("Storage task failed: {}", e))?
+    }
+
+    pub async fn save_manual_services_no_backup_async(
+        &self,
+        services: Vec<ManualService>,
+    ) -> Result<(), String> {
+        let storage = self.clone();
+        tokio::task::spawn_blocking(move || storage.save_manual_services_no_backup(&services))
             .await
             .map_err(|e| format!("Storage task failed: {}", e))?
     }
@@ -434,12 +453,14 @@ impl AppStorage {
         let sig = hasher.finish();
 
         let mut guard = self.io_state.lock().unwrap_or_else(|e| e.into_inner());
-        // Unchanged data is rewritten every 5 minutes. Changes wait up to 20 seconds, so a
-        // busy Claude session doesn't force a disk sync on every prompt.
-        let min_age_secs = if guard.last_snapshot_sig == Some(sig) { 300 } else { 20 };
+        // Skip writing unchanged snapshots completely (EXT-013); changed snapshots wait up
+        // to 20 seconds so a busy Claude session doesn't fsync on every prompt.
+        if guard.last_snapshot_sig == Some(sig) {
+            return Ok(());
+        }
         let written_recently = guard
             .last_snapshot_written_at
-            .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(min_age_secs));
+            .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(20));
         if written_recently {
             return Ok(());
         }
@@ -616,6 +637,14 @@ impl AppStorage {
             guard.last_history_rev = rev;
         }
         Ok(())
+    }
+
+    /// Returns `true` when the next `append_history_delta` call will compact the JSONL
+    /// file and therefore needs a full snapshot clone (EXT-013).
+    pub fn needs_history_compact(&self, delta_len: usize) -> bool {
+        let guard = self.io_state.lock().unwrap_or_else(|e| e.into_inner());
+        !self.history_jsonl_path().exists()
+            || guard.appends_since_compact + delta_len >= HISTORY_COMPACT_EVERY
     }
 
     pub fn append_history_delta(
@@ -981,7 +1010,7 @@ pub fn compute_burn_rates(history: &[HistorySample]) -> Vec<BurnRateStats> {
         };
 
         let latest_pct = points.last().map(|(_, f)| f * 100.0).unwrap_or(0.0);
-        let estimated_hours_left = if percent_per_hour > 0.15 {
+        let estimated_hours_left = if percent_per_hour > BURN_RATE_ACTIVE_THRESHOLD_PCT_PER_HR {
             Some(latest_pct / percent_per_hour)
         } else {
             None
@@ -1295,6 +1324,8 @@ mod tests {
                     reset_time: None,
                     expired: false,
                     unknown: false,
+                    stale: false,
+                    is_long_window: false,
                 }],
             }],
             metrics: Vec::new(),
@@ -1304,11 +1335,11 @@ mod tests {
             updated_at: Utc::now().to_rfc3339(),
         };
 
-        storage.append_snapshot_history(&mut history, &[snap.clone()]);
+        storage.append_snapshot_history(&mut history, std::slice::from_ref(&snap));
         assert_eq!(history.len(), 1);
 
         // Identical sample immediately after should be skipped
-        storage.append_snapshot_history(&mut history, &[snap.clone()]);
+        storage.append_snapshot_history(&mut history, std::slice::from_ref(&snap));
         assert_eq!(history.len(), 1);
 
         // Changed sample should be recorded immediately
@@ -1428,6 +1459,46 @@ mod tests {
         storage.save_history(11, &sample).unwrap();
         assert_eq!(storage.load_history().len(), 1);
 
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn jsonl_append_and_compaction_round_trip_cleanly() {
+        let (storage, tmp_dir) = temp_storage();
+        let now_dt = Utc::now();
+        let mut full = Vec::new();
+        for i in 0..5 {
+            let sample = HistorySample {
+                timestamp: now_dt.to_rfc3339(),
+                ts_ms: now_dt.timestamp_millis() + i * 1_000,
+                bucket_id: "claude-5h".to_string(),
+                remaining_fraction: 1.0 - (i as f64) * 0.1,
+            };
+            full.push(sample.clone());
+            let compact = storage.needs_history_compact(1).then_some(full.as_slice());
+            storage
+                .append_history_delta(storage.next_history_seq(), &[sample], compact)
+                .unwrap();
+        }
+        assert!(!storage.needs_history_compact(1));
+        assert_eq!(storage.load_history().len(), 5);
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn save_last_snapshot_skips_identical_rewrites() {
+        let (storage, tmp_dir) = temp_storage();
+        let snap = CachedSnapshotFile {
+            providers: Vec::new(),
+            last_poll_at: Some(Utc::now().to_rfc3339()),
+        };
+        storage.save_last_snapshot(&snap).unwrap();
+        let path = storage.last_snapshot_path();
+        assert!(path.exists());
+        // Remove the file; calling save_last_snapshot with identical signature must skip rewriting
+        fs::remove_file(&path).unwrap();
+        storage.save_last_snapshot(&snap).unwrap();
+        assert!(!path.exists(), "unchanged snapshot should not rewrite disk");
         let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

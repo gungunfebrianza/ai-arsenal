@@ -16,16 +16,10 @@
 
 ## Executive Summary
 
-- **54 findings** at `429030f`. Status after Phase 1 merged (`9486ec1`): 49 **OPEN**, 1 **INVESTIGATING** (EXT-053), 2 **REMEDIATED** (EXT-001, 002) and 2 **VERIFIED CLOSED** (EXT-015, fixed upstream before `429030f`; EXT-030, closed by Phase 1). Ten earlier findings were partly fixed upstream and are narrowed (EXT-003, 007, 009, 013, 016, 018, 020, 025, 026, 027).
-- **No P0.**
-- **One P1 (EXT-001).** The UI shows a success message after a failed action in at least 17 places: 11 Settings actions plus 6 `App.tsx` handlers, reached from Settings, the command palette and the header. Users can be told a hotkey, login item, bridge, CLI path, theme, or notification toggle was applied when it was not.
-- **Dominant themes:**
-  1. **Silent or false-positive feedback:** EXT-001, 008, 030, 037, 038.
-  2. **Secret and backup integrity gaps** introduced with the API-key features: EXT-033, 034, 035, 043, 052.
-  3. **New outbound network traffic** with no backoff and two divergent clients: EXT-031, 032, 036.
-  4. **Duplication across the Rust/TS boundary** and inside `lib.rs`/`monitor.rs`, which has already produced diverging behaviour: EXT-005, 006, 023, 024.
-  5. **No Linux CI, and no UI or command tests:** EXT-022, 039.
-- **Progress:** Phase 1 (EXT-001, 002, 030) merged to `main` in `9486ec1` (PR #2). Phase 2, secret and backup integrity (EXT-033, 034, 035, 043, 052; EXT-053 investigated), is written and tested: commit `1b42733` on branch `phase-2-secret-backup-integrity`, not yet merged to `main`. Per the lifecycle rule those entries stay OPEN until merged. See [C8](#c8-reconciliation-roadmap).
+- **54 findings** at `429030f`. Status after Phase 1 (`9486ec1`) and Phase 2 (`a226517`) merged to `main`: **44 OPEN**, 1 **INVESTIGATING** (EXT-053), 5 **REMEDIATED** (EXT-001, 002, 034, 043, 052) and 4 **VERIFIED CLOSED** (EXT-015 upstream; EXT-030 in Phase 1; EXT-033, 035 in Phase 2).
+- **Phases 3–9 implementation pass (branch `phases-3-to-9-remediation`, commits `f4bd4b0`, `fc89000`, `c201537`, pending merge to `main`):** fixes and tests have been implemented for 37 additional entries across Verification & CI (EXT-014, 022, 039, 048, 051), Network & Disk (EXT-013, 031, 032, 036, 041, 042), Provider Contract & Policies (EXT-003, 004, 005, 006, 007, 012 TSV, 023, 038, 045), Observability & Hardening (EXT-008, 016, 017, 027, 037, 050, 054), Structural & Validation (EXT-024 dedup, 026, 044, 046), Documentation (EXT-009, 021, 025, 029), and Safe Removal / Isolation (EXT-010, 011, 019, 020, 047, 049). Per the lifecycle rule, these stay `OPEN (fix pending merge)` until merged to `main`.
+- **Remaining decisions / cross-OS follow-ups:** EXT-053 (Keychain ACL vs signed Security framework), EXT-028 (release/signing/updater pipeline), EXT-040 (Windows `.cmd` grandchild process job object), EXT-012 (bucket-id prefix migration), EXT-018 (manual refresh queueing measurement), and EXT-024 (full module split of `lib.rs`/`monitor.rs`).
+- **Progress:** Phase 1 merged in `9486ec1` (PR #2). Phase 2 merged in `a226517` (PR #3). Phases 3–9 implemented and verified locally (Vitest 35/35, `tsc` + Vite build OK, `cargo test --lib` 94 passed / 3 ignored, `cargo clippy --all-targets -- -D warnings` 0 warnings). See [C8](#c8-reconciliation-roadmap).
 
 ### Counts
 
@@ -55,58 +49,58 @@
 | ID | Title | Pri | Conf | Disposition | Status (at `429030f` unless noted) |
 | :--- | :--- | :---: | :---: | :--- | :--- |
 | EXT-001 | Success toast replaces the error after failed actions | P1 | High | REFACTOR | **REMEDIATED** in `9486ec1` |
-| EXT-002 | Full-object settings writes from stale snapshots | P2 | Medium | REFACTOR | **REMEDIATED** in `9486ec1` |
-| EXT-005 | Provider identity hardcoded across layers | P2 | High | CONSOLIDATE | OPEN (worse) |
-| EXT-006 | Hand-maintained TS ↔ Rust contract | P2 | High | CONSOLIDATE | OPEN |
-| EXT-008 | No logging; 158 discarded results; swallowed UI errors | P2 | High | COMPLETE INTEGRATION | OPEN (worse) |
-| EXT-016 | Statusline bridge silently overwritten; loader not verified | P2 | High | COMPLETE INTEGRATION | OPEN (narrowed) |
-| EXT-022 | No UI, IPC-command or async-path tests | P2 | High | COMPLETE INTEGRATION | OPEN |
-| EXT-024 | Low-cohesion `lib.rs`/`monitor.rs`; duplicated blocks already diverged | P2 | High | REFACTOR | OPEN (worse) |
+| EXT-002 | Full-object settings writes from stale snapshots | P2 | Medium | REFACTOR | **REMEDIATED** in `9486ec1` (concurrent `AppState` test pending merge) |
+| EXT-005 | Provider identity hardcoded across layers | P2 | High | CONSOLIDATE | OPEN (fix pending merge) |
+| EXT-006 | Hand-maintained TS ↔ Rust contract | P2 | High | CONSOLIDATE | OPEN (shared defaults & tests pending merge) |
+| EXT-008 | No logging; 158 discarded results; swallowed UI errors | P2 | High | COMPLETE INTEGRATION | OPEN (rotating `logging.rs` + critical paths pending merge) |
+| EXT-016 | Statusline bridge silently overwritten; loader not verified | P2 | High | COMPLETE INTEGRATION | OPEN (managed marker + unlink cleanup pending merge) |
+| EXT-022 | No UI, IPC-command or async-path tests | P2 | High | COMPLETE INTEGRATION | OPEN (21 new Rust/UI tests pending merge) |
+| EXT-024 | Low-cohesion `lib.rs`/`monitor.rs`; duplicated blocks already diverged | P2 | High | REFACTOR | OPEN (diverged clones unified pending merge; file split deferred) |
 | EXT-030 | Vault editor closes and discards input after a failed save | P2 | High | REFACTOR | **VERIFIED CLOSED** in `9486ec1` |
-| EXT-031 | Balance endpoints called every poll with no backoff | P2 | High | REFACTOR | OPEN (new) |
-| EXT-032 | Two divergent clients for the same balance APIs | P2 | High | CONSOLIDATE | OPEN (new) |
-| EXT-033 | Backup import accepts plaintext API keys; preview hides them | P2 | High | REFACTOR | OPEN (fix pending merge) |
-| EXT-038 | Hide/Retry/Refresh on API-balance cards do nothing but report success | P2 | High | REFACTOR | OPEN (new) |
-| EXT-039 | No Linux CI; no lint gates | P2 | High | COMPLETE INTEGRATION | OPEN (new) |
-| EXT-003 | Health thresholds still hardcoded in advisor / horizon / slidebar | P3 | High | CONSOLIDATE | OPEN (narrowed) |
-| EXT-004 | Divergent "long reset window" rules | P3 | High | CONSOLIDATE | OPEN |
-| EXT-007 | Tray-metric options the backend cannot resolve | P3 | High | REFACTOR | OPEN (changed) |
-| EXT-009 | README claims contradicted or unverified | P3 | High | DOCUMENT | OPEN (changed) |
-| EXT-010 | Unused JS plugin packages; capabilities exceed use | P3 | High | REMOVE CANDIDATE | OPEN |
-| EXT-011 | Content-Security-Policy disabled | P3 | Medium | INVESTIGATE | OPEN |
-| EXT-012 | Bucket ids as global keys; TSV heuristic | P3 | Medium | REFACTOR | OPEN |
-| EXT-014 | Clear-history vs poll race | P3 | Medium | INVESTIGATE | OPEN (reduced) |
-| EXT-017 | Codex child: sync-shutdown gap, hidden-but-alive, version literal | P3 | Medium | INVESTIGATE | OPEN |
-| EXT-020 | Dead-code and residue candidates | P3 | High | REMOVE CANDIDATE | OPEN (changed) |
-| EXT-023 | Duplicated forecasting and tolerance constants | P3 | High | CONSOLIDATE | OPEN |
-| EXT-025 | Platform asymmetry (Windows PATH, GNOME tray rect) | P3 | Medium | DOCUMENT | OPEN (changed) |
-| EXT-026 | Vault upsert of unknown id returns Ok; no delete confirm | P3 | High | REFACTOR | OPEN (narrowed) |
-| EXT-027 | Stale Claude readings still drive alerts, reminders and tray | P3 | Medium | REFACTOR | OPEN (narrowed) |
-| EXT-034 | Import undo consumed on refusal; late undo loses keys; checks race | P3 | Medium | REFACTOR | OPEN (fix pending merge) |
-| EXT-035 | Repair paths overwrite `.bak` with the malformed primary | P3 | High | REFACTOR | OPEN (fix pending merge) |
-| EXT-036 | Linked Vault sync rewrites `manual_services.json` + `.bak` every poll | P3 | High | REFACTOR | OPEN (new) |
-| EXT-037 | Notification delivery failures are unobservable | P3 | Medium | INVESTIGATE | OPEN (new) |
-| EXT-040 | Windows `.cmd` shims may orphan grandchild processes | P3 | Medium | INVESTIGATE | OPEN (new) |
-| EXT-041 | Blocking key-store and diagnostics work on the main thread at startup | P3 | Medium | MEASURE | OPEN (new) |
-| EXT-042 | Linux keyring: abandoned threads, uncached misses, cards silently hidden | P3 | Medium | REFACTOR | OPEN (new) |
-| EXT-043 | Key stored for a non-existent card; key deleted before the Vault save | P3 | High | REFACTOR | OPEN (fix pending merge) |
-| EXT-044 | Input validation gaps and divergent card sanitizers | P3 | High | CONSOLIDATE | OPEN (new) |
-| EXT-045 | Five definitions of "expiring"; redundant `reset_at`/`next_reset_at` | P3 | High | CONSOLIDATE | OPEN (new) |
-| EXT-046 | Single-provider refreshes advance `last_poll_at` | P3 | High | REFACTOR | OPEN (new) |
-| EXT-047 | macOS transparency config contradicts itself; Mini HUD below `minHeight` | P3 | Low | INVESTIGATE | OPEN (new) |
-| EXT-048 | Rust tests touch the real key store and home directory | P3 | High | REFACTOR | OPEN (new) |
-| EXT-049 | Linux install script hazards | P3 | Medium | REFACTOR | OPEN (new) |
-| EXT-050 | Claude scan: possible missed appends, `CLAUDE_CONFIG_DIR` ignored, cache location | P3 | Low | INVESTIGATE | OPEN (new) |
-| EXT-051 | Codex window labelling and strict integer contract | P3 | Medium | INVESTIGATE | OPEN (new) |
-| EXT-053 | Keychain items created via `/usr/bin/security`: ACL exposure unanalysed | P3 | Medium | INVESTIGATE | INVESTIGATING |
-| EXT-054 | Frontend state edge cases: gate bypass, IPC in state updaters | P3 | Medium | INVESTIGATE | OPEN (new) |
-| EXT-013 | History clone per delta; unchanged snapshot rewritten every 5 min | P4 | Medium | MEASURE | OPEN (mostly fixed) |
+| EXT-031 | Balance endpoints called every poll with no backoff | P2 | High | REFACTOR | OPEN (fix pending merge) |
+| EXT-032 | Two divergent clients for the same balance APIs | P2 | High | CONSOLIDATE | OPEN (fix pending merge) |
+| EXT-033 | Backup import accepts plaintext API keys; preview hides them | P2 | High | REFACTOR | **VERIFIED CLOSED** in `a226517` |
+| EXT-038 | Hide/Retry/Refresh on API-balance cards do nothing but report success | P2 | High | REFACTOR | OPEN (fix pending merge) |
+| EXT-039 | No Linux CI; no lint gates | P2 | High | COMPLETE INTEGRATION | OPEN (fix pending merge) |
+| EXT-003 | Health thresholds still hardcoded in advisor / horizon / slidebar | P3 | High | CONSOLIDATE | OPEN (fix pending merge) |
+| EXT-004 | Divergent "long reset window" rules | P3 | High | CONSOLIDATE | OPEN (fix pending merge) |
+| EXT-007 | Tray-metric options the backend cannot resolve | P3 | High | REFACTOR | OPEN (fix pending merge) |
+| EXT-009 | README claims contradicted or unverified | P3 | High | DOCUMENT | OPEN (fix pending merge) |
+| EXT-010 | Unused JS plugin packages; capabilities exceed use | P3 | High | REMOVE CANDIDATE | OPEN (fix pending merge) |
+| EXT-011 | Content-Security-Policy disabled | P3 | Medium | INVESTIGATE | OPEN (strict CSP pending merge) |
+| EXT-012 | Bucket ids as global keys; TSV heuristic | P3 | Medium | REFACTOR | OPEN (TSV heuristic fixed pending merge; id migration deferred) |
+| EXT-014 | Clear-history vs poll race | P3 | Medium | INVESTIGATE | OPEN (fix pending merge) |
+| EXT-017 | Codex child: sync-shutdown gap, hidden-but-alive, version literal | P3 | Medium | INVESTIGATE | OPEN (fix pending merge) |
+| EXT-020 | Dead-code and residue candidates | P3 | High | REMOVE CANDIDATE | OPEN (fix pending merge) |
+| EXT-023 | Duplicated forecasting and tolerance constants | P3 | High | CONSOLIDATE | OPEN (fix pending merge) |
+| EXT-025 | Platform asymmetry (Windows PATH, GNOME tray rect) | P3 | Medium | DOCUMENT | OPEN (platform matrix in README, pending merge) |
+| EXT-026 | Vault upsert of unknown id returns Ok; no delete confirm | P3 | High | REFACTOR | OPEN (unknown id now errors, pending merge) |
+| EXT-027 | Stale Claude readings still drive alerts, reminders and tray | P3 | Medium | REFACTOR | OPEN (fix pending merge) |
+| EXT-034 | Import undo consumed on refusal; late undo loses keys; checks race | P3 | Medium | REFACTOR | **REMEDIATED** in `a226517` |
+| EXT-035 | Repair paths overwrite `.bak` with the malformed primary | P3 | High | REFACTOR | **VERIFIED CLOSED** in `a226517` |
+| EXT-036 | Linked Vault sync rewrites `manual_services.json` + `.bak` every poll | P3 | High | REFACTOR | OPEN (fix pending merge) |
+| EXT-037 | Notification delivery failures are unobservable | P3 | Medium | INVESTIGATE | OPEN (permission state surfaced pending merge) |
+| EXT-040 | Windows `.cmd` shims may orphan grandchild processes | P3 | Medium | INVESTIGATE | OPEN (requires Windows validation) |
+| EXT-041 | Blocking key-store and diagnostics work on the main thread at startup | P3 | Medium | MEASURE | OPEN (off-main-thread hydration pending merge) |
+| EXT-042 | Linux keyring: abandoned threads, uncached misses, cards silently hidden | P3 | Medium | REFACTOR | OPEN (fix pending merge) |
+| EXT-043 | Key stored for a non-existent card; key deleted before the Vault save | P3 | High | REFACTOR | **REMEDIATED** in `a226517` |
+| EXT-044 | Input validation gaps and divergent card sanitizers | P3 | High | CONSOLIDATE | OPEN (fix pending merge) |
+| EXT-045 | Five definitions of "expiring"; redundant `reset_at`/`next_reset_at` | P3 | High | CONSOLIDATE | OPEN (fix pending merge) |
+| EXT-046 | Single-provider refreshes advance `last_poll_at` | P3 | High | REFACTOR | OPEN (fix pending merge) |
+| EXT-047 | macOS transparency config contradicts itself; Mini HUD below `minHeight` | P3 | Low | INVESTIGATE | OPEN (config deduplicated & `minHeight: 172` pending merge) |
+| EXT-048 | Rust tests touch the real key store and home directory | P3 | High | REFACTOR | OPEN (fix pending merge) |
+| EXT-049 | Linux install script hazards | P3 | Medium | REFACTOR | OPEN (fix pending merge) |
+| EXT-050 | Claude scan: possible missed appends, `CLAUDE_CONFIG_DIR` ignored, cache location | P3 | Low | INVESTIGATE | OPEN (fix pending merge) |
+| EXT-051 | Codex window labelling and strict integer contract | P3 | Medium | INVESTIGATE | OPEN (fix pending merge) |
+| EXT-053 | Keychain items created via `/usr/bin/security`: ACL exposure unanalysed | P3 | Medium | INVESTIGATE | INVESTIGATING (needs product decision) |
+| EXT-054 | Frontend state edge cases: gate bypass, IPC in state updaters | P3 | Medium | INVESTIGATE | OPEN (fix pending merge) |
+| EXT-013 | History clone per delta; unchanged snapshot rewritten every 5 min | P4 | Medium | MEASURE | OPEN (fix pending merge) |
 | EXT-018 | Manual refresh waits behind a running full poll | P4 | Medium | MEASURE | OPEN (largely fixed) |
-| EXT-019 | Demo-mode code and fixtures in the production bundle | P4 | High | ISOLATE | OPEN (grown) |
-| EXT-021 | Dormant legacy data-dir migration with a stale file list | P4 | Medium | RETAIN | OPEN |
-| EXT-028 | No release, signing or update pipeline; floating toolchain | P4 | High | INVESTIGATE | OPEN |
-| EXT-029 | Comment and label drift | P4 | High | DOCUMENT | OPEN (changed) |
-| EXT-052 | Windows key save can delete the previous key | P4 | Medium | REFACTOR | OPEN (fix pending merge) |
+| EXT-019 | Demo-mode code and fixtures in the production bundle | P4 | High | ISOLATE | OPEN (lazy-split chunk pending merge) |
+| EXT-021 | Dormant legacy data-dir migration with a stale file list | P4 | Medium | RETAIN | OPEN (documented pending merge) |
+| EXT-028 | No release, signing or update pipeline; floating toolchain | P4 | High | INVESTIGATE | OPEN (needs product decision) |
+| EXT-029 | Comment and label drift | P4 | High | DOCUMENT | OPEN (fix pending merge) |
+| EXT-052 | Windows key save can delete the previous key | P4 | Medium | REFACTOR | **REMEDIATED** in `a226517` |
 | EXT-015 | Threshold-alert dedup not persisted | — | High | — | **VERIFIED CLOSED** upstream |
 
 ---
@@ -802,46 +796,40 @@ No finding was raised to P0. EXT-033 is the closest, but it needs a hand-edited 
   - Still open: a manual taken-hotkey check on each OS; a concurrent `AppState` test (Phase 3).
   - Noted, not fixed: Hide on API-balance cards now saves cleanly but still has no effect (EXT-038, Phase 5).
 
-### Phase 2 — Secret & backup integrity ← **in review**
+### Phase 2 — Secret & backup integrity ✓ merged
 - **EXT:** 033, 034, 035, 043, 052; investigate 053.
 - **Acceptance:** Import never writes plaintext keys; the undo record survives a refusal; repair never overwrites a good `.bak`; key operations are ordered so that a failed save cannot lose a key.
-- **Outcome (2027-01-02, commit `1b42733` on branch `phase-2-secret-backup-integrity`, not yet merged to `main`):**
-  - The four acceptance points are met. Three new Rust tests ran against the old code first and failed with the recorded bugs (EXT-033, 035 ×2). Three more cover new functions (EXT-034 ×2, EXT-052). The command-level ordering in EXT-034 and EXT-043 is STATICALLY INSPECTED only.
-  - Checks after the change: `cargo test` 75 passed / 3 ignored (69 before) · `cargo check` 0 warnings · clippy 5 (unchanged) · Vitest 33/33 · `tsc` clean · build OK. The changed code adds no new rustfmt differences.
-  - Behaviour changes a user can see: an import undo is now also refused when settings changed after the import; storing a key for a deleted card returns "This card no longer exists."; the settings-repair notice names the fields restored from the backup.
+- **Outcome (2027-01-02, commit `1b42733`, merged to `main` in `a226517` via PR #3):**
+  - The four acceptance points are met. `EXT-033` and `EXT-035` are **VERIFIED CLOSED**; `EXT-034`, `EXT-043`, and `EXT-052` are **REMEDIATED** on `main` (command-level ordering statically inspected; Windows locked-file case compiled in CI).
   - EXT-053 investigated; a fix needs a product decision (see the entry).
-  - Not run: a Windows build locally (CI only), the running app, a real import on any OS.
 
-### Phase 3 — Verification & CI
-- **EXT:** 022, 039, 048, 051; tests for 014.
-- **Acceptance:** Ubuntu CI job; clippy and fmt gates; hermetic `AppState` tests; command-level tests for `apply_backup`, `finish_refresh` and the tray toggles.
+### Phases 3–9 — Comprehensive Remediation Pass ← **on branch `phases-3-to-9-remediation` (pending merge)**
+- **Phase 3 (Verification & CI — EXT-039, 022, 048, 051, 014, 002 residual):**
+  - Added `ubuntu-latest` CI job + strict `cargo clippy --all-targets -- -D warnings` gate in `.github/workflows/ci.yml`; resolved all 11 clippy warnings.
+  - Made `AppState::new` hermetic (no OS Keychain / D-Bus / PATH / `~/.claude` probes) and added 19 Rust tests + 2 frontend tests (total: **94 Rust + 35 Vitest = 129 passing tests**).
+  - Hardened Codex `used_percent` parsing (`Option<f64>`), tightened `window_meta` (4h/5h/6h), and serialized `clear_usage_history`/`restore_usage_history` under `commit_lock` while merging post-clear samples.
+- **Phase 4 (Network & Disk Efficiency — EXT-031, 032, 036, 041, 042, 013):**
+  - Unified DeepSeek & OpenRouter balance APIs onto one shared client (`manual_sync.rs` + `balances.rs`) with failure backoff, 120s minimum cadence, and per-key reading reuse across live & linked Vault cards.
+  - Eliminated unnecessary `manual_services.json` + `.bak` writes on unchanged sync ticks; added Linux keyring backoff + worker thread cap + locked balance card state; moved blocking startup probes off the main thread (`hydrate_startup_probes`); skipped unchanged `last_snapshot.json` rewrites and non-compacting full history clones.
+- **Phase 5 (Provider Contract & Policy Consolidation — EXT-005, 038, 003, 004, 006, 007, 023, 045, 012 TSV):**
+  - Added authoritative `ProviderMeta` catalog with capability flags in `DashboardPayload`; fixed Hide/Retry/Refresh on API-balance cards (including Settings re-enable and removing invalid "Copy CLI cmd").
+  - Consolidated `DEFAULT_SETTINGS`, health threshold defaults (20/10), `isLongWindow`, burn-rate/depletion helpers, dynamic `lowest_<provider>` tray metrics, unified Vault expiring helpers (`resetAt ?? nextResetAt`), and tightened Antigravity TSV window classifier.
+- **Phase 6 (Observability & Hardening — EXT-008, 037, 016, 027, 017, 050, 054):**
+  - Added rotating diagnostic logger (`src-tauri/src/logging.rs` → `ai-arsenal.log`) and `ErrorBoundary.componentDidCatch`.
+  - Surfaced OS `notificationPermission` status in Settings; protected user edits to Claude bridge via managed marker + cleaned stale telemetry on unlink; added 12h freshness cutoff (`stale`) for Claude alerts/reminders/tray; fixed Codex `clientInfo.version`, hidden-child shutdown, and RPC `method` filtering; honored `CLAUDE_CONFIG_DIR` / macOS `~/Library/Caches` / `XDG_CACHE_HOME`, cached all `.jsonl` paths in dir-mtime fast path, and added 15s scan timeout; fixed `App.tsx` revision gate rollback and StrictMode state-updater side effects.
+- **Phase 7 (Validation & Structural Cleanup — EXT-024 dedup, 044, 046, 026):**
+  - Unified `diff_settings_change` (fixing `apply_backup` failure-clearing divergence), tray boolean toggles, and graceful quit path; consolidated `sanitize_manual_service` across backup import & restore; validated `tray_metric`, `global_shortcut`, `snooze_until` (24h cap), and `muted_reset_cycles`; returned `Err` for `upsert_manual_service` on unknown id; restricted `last_poll_at` updates to full fleet polls.
+- **Phases 8–9 (Docs, CSP, Dead Code, Isolation, Scripts — EXT-009, 029, 021, 025, 010, 020, 019, 011, 047, 049):**
+  - Updated `README.md` (removed contradicted latency/wakeup/audit claims, added Platform Matrix, updated project tree), fixed code comments & tray labels, documented legacy migration intent.
+  - Enabled strict Tauri CSP (`tauri.conf.json`), deduplicated `tauri.macos.conf.json` and lowered `minHeight` to 172 for Mini HUD, removed unused `@tauri-apps/plugin-autostart` & `@tauri-apps/plugin-notification` npm deps + tightened `capabilities/default.json`, split `demoData.ts` into a lazy-loaded Vite chunk, removed orphan CSS rules & dead code/desktop-only crate types, and hardened `scripts/install-linux.sh` (surgical `/proc` stop, `256x256` icon path, `--purge`).
 
-### Phase 4 — Network & disk efficiency
-- **EXT:** 031, 032, 036, 041, 042, 013.
-- **Acceptance:** One balance client with backoff; at most one call per key per cadence; Vault writes only on a material change; startup work off the main thread (measured).
-
-### Phase 5 — Provider contract & policy consolidation
-- **EXT:** 005, 038, 003, 004, 006, 007, 023, 045, 012.
-- **Dependency:** Phase 3 tests.
-- **Acceptance:** Provider metadata in the payload; single-source thresholds and window classes; a DTO contract test.
-
-### Phase 6 — Observability & operational hardening
-- **EXT:** 008, 037, 016, 027, 017, 040, 050.
-
-### Phase 7 — Structural refactor
-- **EXT:** 024, 044, 046, 026.
-- **Dependency:** Phases 3 and 5.
-
-### Phase 8 — Documentation
-- **EXT:** 009, 029, 021, 025.
-
-### Phase 9 — Safe removal & isolation
-- **EXT:** 010, 020, 019, 011, 047 (investigate), 049.
-- **Dependency:** Phases 3 and 8. Run C2 first.
-
-### Phase 10 — Release
-- **EXT:** 028, 018 (measure).
-- **Dependency:** a product decision on distribution.
+### Phase 10 & Deferred Items (require product decisions or cross-OS verification)
+- **EXT-053** (`INVESTIGATING`): Decide whether to accept/document macOS `/usr/bin/security` Keychain ACL or migrate to `security-framework` + code signing.
+- **EXT-028** (`OPEN`): Product decision on release tagging, code signing, and auto-updater pipeline.
+- **EXT-040** (`OPEN`): Windows `.cmd` shim grandchild cleanup (Job Object) — requires Windows runtime verification.
+- **EXT-012** (partial): Global bucket-id prefixing with history migration (high-risk schema migration).
+- **EXT-024** (partial): Full multi-file module decomposition of `lib.rs` and `monitor.rs`.
+- **EXT-018** (`OPEN`): Measure manual refresh queueing behind an active full poll.
 
 ## Registry maintenance contract
 

@@ -10,11 +10,13 @@ import {
 import type {
   BurnRateStats,
   ExpiringQuotaInfo,
+  ProviderMeta,
   ProviderSnapshot,
 } from "../types";
 import {
   computeSafePacePctPerHr,
   formatHoursShort,
+  getProviderMeta,
   isUsageLimit,
   usableReadings,
 } from "../utils/format";
@@ -22,6 +24,7 @@ import { CountdownText, useMinuteClockMs } from "./ClockText";
 
 interface TacticalAdvisorProps {
   providers: ProviderSnapshot[];
+  providerCatalog?: ProviderMeta[];
   burnRates: BurnRateStats[];
   expiringQuotas: ExpiringQuotaInfo[];
   warnThresholdPct: number;
@@ -42,16 +45,19 @@ interface Advice {
   targetIsManual?: boolean;
 }
 
-function shortName(id: string, fallback: string): string {
-  if (id === "antigravity") return "Antigravity";
-  if (id === "codex") return "Codex";
-  if (id === "claude") return "Claude";
-  return fallback;
+function shortName(
+  catalog: ProviderMeta[] | undefined,
+  id: string,
+  fallback: string,
+): string {
+  const meta = getProviderMeta(catalog, id, fallback);
+  return id === "antigravity" ? meta.name : meta.shortName;
 }
 
 export const TacticalAdvisor: React.FC<TacticalAdvisorProps> = React.memo(
   ({
     providers,
+    providerCatalog,
     burnRates,
     expiringQuotas,
     warnThresholdPct,
@@ -106,7 +112,7 @@ export const TacticalAdvisor: React.FC<TacticalAdvisorProps> = React.memo(
           badge: "BURN FIRST",
           headline: isManual
             ? `${top.providerName} (${top.bucketName})`
-            : `${shortName(top.providerId, top.providerName)} ${top.remainingPct}%`,
+            : `${shortName(providerCatalog, top.providerId, top.providerName)} ${top.remainingPct}%`,
           detail: isManual ? "Resets in " : `${bucketTag} resets in `,
           countdownIso: top.resetTime,
           targetProviderId: isManual ? null : top.providerId,
@@ -124,7 +130,7 @@ export const TacticalAdvisor: React.FC<TacticalAdvisorProps> = React.memo(
           headline:
             activeFilterId === "all"
               ? "No live providers reachable"
-              : `${shortName(activeFilterId, activeFilterId)} is offline`,
+              : `${shortName(providerCatalog, activeFilterId, activeFilterId)} is offline`,
           detail: "Verify CLI login or path in Settings",
           targetProviderId: activeFilterId === "all" ? null : activeFilterId,
         };
@@ -138,7 +144,7 @@ export const TacticalAdvisor: React.FC<TacticalAdvisorProps> = React.memo(
           return {
             tone: "emerald",
             badge: "FOCUSED",
-            headline: shortName(p.id, p.name),
+            headline: shortName(providerCatalog, p.id, p.name),
             detail: p.badge ?? "Active · click to show all",
             targetProviderId: p.id,
           };
@@ -159,7 +165,7 @@ export const TacticalAdvisor: React.FC<TacticalAdvisorProps> = React.memo(
           return {
             tone: "amber",
             badge: "LOW RESERVE",
-            headline: `${shortName(p.id, p.name)} ${tightest.window} at ${remPct}%`,
+            headline: `${shortName(providerCatalog, p.id, p.name)} ${tightest.window} at ${remPct}%`,
             detail:
               stats && stats.estimatedHoursLeft !== null
                 ? `~${formatHoursShort(stats.estimatedHoursLeft)} left at current pace`
@@ -170,7 +176,7 @@ export const TacticalAdvisor: React.FC<TacticalAdvisorProps> = React.memo(
         return {
           tone: "emerald",
           badge: "SAFE PACE",
-          headline: `${shortName(p.id, p.name)} ${remPct}% min`,
+          headline: `${shortName(providerCatalog, p.id, p.name)} ${remPct}% min`,
           detail:
             safePace !== null
               ? `Up to ${safePace.toFixed(1)}%/h until ${tightest.window} reset`
@@ -216,12 +222,12 @@ export const TacticalAdvisor: React.FC<TacticalAdvisorProps> = React.memo(
             if (alt) {
               const reason =
                 isHot && stats?.estimatedHoursLeft !== null
-                  ? `${shortName(p.id, p.name)} -${stats!.percentPerHour.toFixed(1)}%/hr (~${formatHoursShort(stats!.estimatedHoursLeft)} left)`
-                  : `${shortName(p.id, p.name)} at ${Math.round(b.remainingFraction * 100)}%`;
+                  ? `${shortName(providerCatalog, p.id, p.name)} -${stats!.percentPerHour.toFixed(1)}%/hr (~${formatHoursShort(stats!.estimatedHoursLeft)} left)`
+                  : `${shortName(providerCatalog, p.id, p.name)} at ${Math.round(b.remainingFraction * 100)}%`;
               return {
                 tone: "cyan",
                 badge: "SWITCH TO",
-                headline: `${shortName(alt.provider.id, alt.provider.name)} (${Math.round(alt.minFrac * 100)}%)`,
+                headline: `${shortName(providerCatalog, alt.provider.id, alt.provider.name)} (${Math.round(alt.minFrac * 100)}%)`,
                 detail: reason,
                 targetProviderId: alt.provider.id,
               };
@@ -241,7 +247,7 @@ export const TacticalAdvisor: React.FC<TacticalAdvisorProps> = React.memo(
         return {
           tone: "emerald",
           badge: "OPTIMAL",
-          headline: `${shortName(best.provider.id, best.provider.name)} leads`,
+          headline: `${shortName(providerCatalog, best.provider.id, best.provider.name)} leads`,
           detail: `${Math.round(best.minFrac * 100)}% reserve · ${usedUp ? `${usedUp.name.replace(/ \(.*\)$/, "")} used up` : "all agents healthy"}`,
           targetProviderId: best.provider.id,
         };
@@ -250,6 +256,7 @@ export const TacticalAdvisor: React.FC<TacticalAdvisorProps> = React.memo(
       return null;
     }, [
       scopedProviders,
+      providerCatalog,
       burnRates,
       expiringQuotas,
       nowMs,
@@ -283,11 +290,11 @@ export const TacticalAdvisor: React.FC<TacticalAdvisorProps> = React.memo(
         .filter((p) => p.status === "ok")
         .map((p) => {
           const buckets = usableReadings(p).filter(isUsageLimit);
-          if (buckets.length === 0) return `${shortName(p.id, p.name)}: OK`;
+          if (buckets.length === 0) return `${shortName(providerCatalog, p.id, p.name)}: OK`;
           const min = Math.round(
             buckets.reduce((m, b) => Math.min(m, b.remainingFraction), 1) * 100,
           );
-          return `${shortName(p.id, p.name)}: ${min}%`;
+          return `${shortName(providerCatalog, p.id, p.name)}: ${min}%`;
         });
       return `AI Arsenal — ${parts.join(" · ")} (${advice.badge}: ${advice.headline})`;
     };

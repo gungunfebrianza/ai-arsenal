@@ -37,12 +37,17 @@ import type {
   ExpiringQuotaInfo,
   HistoryPoint,
   ManualService,
+  ProviderMeta,
   ProviderSnapshot,
   QuotaBucket,
   TokenTotals,
   TokenUsage,
 } from "../types";
 import {
+  BURN_RATE_ACTIVE_THRESHOLD,
+  computeDepletesBeforeReset,
+  getProviderMeta,
+  isLongResetWindow,
   usableReadings,
   formatDateTime,
   computeSafePacePctPerHr,
@@ -63,6 +68,7 @@ export type HudDensity = "bento" | "detailed";
 
 interface LiveProvidersTabProps {
   providers: ProviderSnapshot[];
+  providerCatalog?: ProviderMeta[];
   manualServices: ManualService[];
   burnRates: BurnRateStats[];
   expiringQuotas: ExpiringQuotaInfo[];
@@ -103,6 +109,8 @@ const EMPTY_EXPIRING: ExpiringQuotaInfo[] = [];
 
 function providerIcon(id: string) {
   switch (id) {
+    case "antigravity":
+      return <GeminiBrandIcon size={14} />;
     case "codex":
       return <OpenAIBrandIcon size={14} />;
     case "claude":
@@ -112,30 +120,16 @@ function providerIcon(id: string) {
     case "openrouter-api":
       return <OpenRouterBrandIcon size={14} />;
     default:
-      return <GeminiBrandIcon size={14} />;
+      return <Activity size={14} />;
   }
 }
 
-function shortProviderLabel(p: ProviderSnapshot): string {
-  if (p.id === "antigravity") return "Antigravity";
-  if (p.id === "codex") return "Codex";
-  if (p.id === "claude") return "Claude";
-  if (p.id === "deepseek-api") return "DeepSeek";
-  if (p.id === "openrouter-api") return "OpenRouter";
-  return p.name;
-}
-
-function installHintForProvider(id: string): string {
-  switch (id) {
-    case "antigravity":
-      return "agy auth login && agy usage --json";
-    case "codex":
-      return "codex login";
-    case "claude":
-      return "claude";
-    default:
-      return id;
-  }
+function shortProviderLabel(
+  catalog: ProviderMeta[] | undefined,
+  p: ProviderSnapshot,
+): string {
+  const meta = getProviderMeta(catalog, p.id, p.name);
+  return p.id === "antigravity" ? meta.name : meta.shortName;
 }
 
 const MiniRadialGauge: React.FC<{
@@ -271,7 +265,6 @@ const DailyActivityBars: React.FC<{
 });
 
 /** Providers that can send alerts; prepaid balances never do. */
-const LIVE_PROVIDER_IDS = new Set(["antigravity", "codex", "claude"]);
 
 const HISTORY_RANGES = [
   { hours: 24, label: "24h" },
@@ -460,12 +453,12 @@ const BucketCard: React.FC<{
       bucket.remainingFraction,
       hoursUntilReset,
     );
-    const depletesBeforeReset =
-      burnRate > 0.15 &&
-      stats?.estimatedHoursLeft !== null &&
-      stats?.estimatedHoursLeft !== undefined &&
-      hoursUntilReset !== null &&
-      stats.estimatedHoursLeft < hoursUntilReset;
+    const depletesBeforeReset = computeDepletesBeforeReset(
+      bucket.remainingFraction,
+      burnRate,
+      hoursUntilReset,
+      stats?.estimatedHoursLeft,
+    );
 
     const sparkTimes = stats?.sparkline.length ? stats.sparklineTs : undefined;
     const sparkPoints = useMemo(
@@ -524,7 +517,7 @@ const BucketCard: React.FC<{
               </span>
             )}
         </div>
-        {bucket.resetTime && !bucket.expired && bucket.window !== "5h" && (
+        {bucket.resetTime && !bucket.expired && isLongResetWindow(bucket) && (
           <button
             type="button"
             className="mute-cycle-btn"
@@ -617,7 +610,7 @@ const BucketCard: React.FC<{
                 className={`bento-stat-line ${depletesBeforeReset ? "is-danger" : "is-muted"}`}
               >
                 <Flame size={9} />
-                {burnRate > 0.15 ? (
+                {burnRate > BURN_RATE_ACTIVE_THRESHOLD ? (
                   <span>
                     -{burnRate.toFixed(1)}%/h
                     {depletesBeforeReset ? " !" : ""}
@@ -740,7 +733,7 @@ const BucketCard: React.FC<{
             </div>
             <div className="bucket-stat-line is-muted">
               <Flame size={11} />
-              {stats && burnRate > 0.15 ? (
+              {stats && burnRate > BURN_RATE_ACTIVE_THRESHOLD ? (
                 <span>
                   -{burnRate.toFixed(1)}%/hr
                   {stats.estimatedHoursLeft !== null
@@ -783,10 +776,11 @@ const BucketCard: React.FC<{
 
 const ExpiringResetBanner: React.FC<{
   items: ExpiringQuotaInfo[];
+  providerCatalog?: ProviderMeta[];
   filterId: string;
   onToggleFilter: (providerId: string) => void;
   onJumpToManual: () => void;
-}> = React.memo(({ items, filterId, onToggleFilter, onJumpToManual }) => {
+}> = React.memo(({ items, providerCatalog, filterId, onToggleFilter, onJumpToManual }) => {
   const nowMs = useMinuteClockMs();
   const liveItems = items.filter((item) => {
     const ts = Date.parse(item.resetTime);
@@ -819,14 +813,10 @@ const ExpiringResetBanner: React.FC<{
       <div className="expiring-chip-list">
         {liveItems.map((item) => {
           const isManual = item.providerId.startsWith("manual:");
-          const shortName =
-            item.providerId === "antigravity"
-              ? "AGY"
-              : item.providerId === "codex"
-                ? "Codex"
-                : item.providerId === "claude"
-                  ? "Claude"
-                  : item.providerName;
+          const shortName = isManual
+            ? item.providerName
+            : getProviderMeta(providerCatalog, item.providerId, item.providerName)
+                .shortName;
           return (
             <button
               key={item.bucketId}
@@ -852,6 +842,7 @@ const ExpiringResetBanner: React.FC<{
 
 export const LiveProvidersTab: React.FC<LiveProvidersTabProps> = ({
   providers,
+  providerCatalog,
   manualServices,
   burnRates,
   expiringQuotas,
@@ -1041,8 +1032,8 @@ export const LiveProvidersTab: React.FC<LiveProvidersTabProps> = ({
               }}
               title={
                 isSelected
-                  ? `Showing ${shortProviderLabel(p)} only — click or press 0 to show all`
-                  : `Focus ${shortProviderLabel(p)} (shortcut: ${idx + 1})`
+                  ? `Showing ${shortProviderLabel(providerCatalog, p)} only — click or press 0 to show all`
+                  : `Focus ${shortProviderLabel(providerCatalog, p)} (shortcut: ${idx + 1})`
               }
             >
               <MiniRadialGauge
@@ -1051,7 +1042,7 @@ export const LiveProvidersTab: React.FC<LiveProvidersTabProps> = ({
                 isError={isError}
               />
               <div className="pulse-meta">
-                <span className="pulse-name">{shortProviderLabel(p)}</span>
+                <span className="pulse-name">{shortProviderLabel(providerCatalog, p)}</span>
                 <span className="pulse-sub">{subText}</span>
               </div>
               {isSelected && (
@@ -1067,6 +1058,7 @@ export const LiveProvidersTab: React.FC<LiveProvidersTabProps> = ({
       {/* Tactical Agent Advisor — context-aware routing & safe-pace recommendation */}
       <TacticalAdvisor
         providers={providers}
+        providerCatalog={providerCatalog}
         burnRates={burnRates}
         expiringQuotas={activeExpiring}
         warnThresholdPct={warnThresholdPct}
@@ -1083,7 +1075,9 @@ export const LiveProvidersTab: React.FC<LiveProvidersTabProps> = ({
           {filterId === "all" && (
             <ResetHorizon
               providers={providers}
+              providerCatalog={providerCatalog}
               manualServices={manualServices}
+              resetMinRemainingPct={resetMinRemainingPct}
               onFocusProvider={toggleFocus}
               onJumpToManual={onJumpToManual}
             />
@@ -1129,6 +1123,7 @@ export const LiveProvidersTab: React.FC<LiveProvidersTabProps> = ({
           {activeExpiring.length >= 2 && (
             <ExpiringResetBanner
               items={activeExpiring}
+              providerCatalog={providerCatalog}
               filterId={filterId}
               onToggleFilter={toggleFocus}
               onJumpToManual={onJumpToManual}
@@ -1136,6 +1131,7 @@ export const LiveProvidersTab: React.FC<LiveProvidersTabProps> = ({
           )}
 
       {renderedProviders.map((provider) => {
+        const meta = getProviderMeta(providerCatalog, provider.id, provider.name);
         const isOk = provider.status === "ok";
         // A failing provider keeps showing its last good reading, clearly marked as old
         const isStale = !isOk && Boolean(provider.lastOkAt);
@@ -1173,7 +1169,7 @@ export const LiveProvidersTab: React.FC<LiveProvidersTabProps> = ({
                   )}
                 </div>
               </div>
-              {LIVE_PROVIDER_IDS.has(provider.id) && (
+              {meta.supportsMute && (
                 <button
                   type="button"
                   className={`mini-action-btn is-mute ${isMuted ? "is-muted" : ""}`}
@@ -1188,18 +1184,20 @@ export const LiveProvidersTab: React.FC<LiveProvidersTabProps> = ({
                   {isMuted ? <BellOff size={12} /> : <Bell size={12} />}
                 </button>
               )}
-              <button
-                type="button"
-                className="mini-action-btn"
-                onClick={() => onRefreshProvider(provider.id)}
-                disabled={isCardRefreshing}
-                title={`Refresh ${provider.name} only`}
-              >
-                <RefreshCw
-                  size={12}
-                  className={isCardRefreshing ? "spin" : ""}
-                />
-              </button>
+              {meta.supportsRefresh && (
+                <button
+                  type="button"
+                  className="mini-action-btn"
+                  onClick={() => onRefreshProvider(provider.id)}
+                  disabled={isCardRefreshing}
+                  title={`Refresh ${provider.name} only`}
+                >
+                  <RefreshCw
+                    size={12}
+                    className={isCardRefreshing ? "spin" : ""}
+                  />
+                </button>
+              )}
             </div>
 
             {!isOk && (
@@ -1213,46 +1211,56 @@ export const LiveProvidersTab: React.FC<LiveProvidersTabProps> = ({
                   </strong>
                   <span>{provider.error ?? "Unknown error"}</span>
                   <div className="error-quick-actions">
-                    <button
-                      type="button"
-                      className="error-chip-btn"
-                      onClick={() =>
-                        onCopyText(
-                          installHintForProvider(provider.id),
-                          `Copied ${provider.name} command`,
-                        )
-                      }
-                    >
-                      <Copy size={10} />
-                      <span>Copy CLI cmd</span>
-                    </button>
+                    {meta.cliInstallHint && (
+                      <button
+                        type="button"
+                        className="error-chip-btn"
+                        onClick={() =>
+                          onCopyText(
+                            meta.cliInstallHint!,
+                            `Copied ${provider.name} command`,
+                          )
+                        }
+                      >
+                        <Copy size={10} />
+                        <span>Copy CLI cmd</span>
+                      </button>
+                    )}
                     <button
                       type="button"
                       className="error-chip-btn"
                       onClick={onJumpToCliSettings}
                     >
                       <Settings size={10} />
-                      <span>CLI Settings</span>
+                      <span>
+                        {meta.supportsCliSettings
+                          ? "CLI Settings"
+                          : "API Key Settings"}
+                      </span>
                     </button>
-                    <button
-                      type="button"
-                      className="error-chip-btn"
-                      onClick={() => onHideProvider(provider.id)}
-                      title={`Hide ${provider.name} from Live Quota (re-enable anytime in Settings)`}
-                    >
-                      <EyeOff size={10} />
-                      <span>Hide</span>
-                    </button>
+                    {meta.supportsHide && (
+                      <button
+                        type="button"
+                        className="error-chip-btn"
+                        onClick={() => onHideProvider(provider.id)}
+                        title={`Hide ${provider.name} from Live Quota (re-enable anytime in Settings)`}
+                      >
+                        <EyeOff size={10} />
+                        <span>Hide</span>
+                      </button>
+                    )}
                   </div>
                 </div>
-                <button
-                  type="button"
-                  className="retry-btn"
-                  onClick={() => onRefreshProvider(provider.id)}
-                  disabled={isCardRefreshing}
-                >
-                  Retry
-                </button>
+                {meta.supportsRefresh && (
+                  <button
+                    type="button"
+                    className="retry-btn"
+                    onClick={() => onRefreshProvider(provider.id)}
+                    disabled={isCardRefreshing}
+                  >
+                    Retry
+                  </button>
+                )}
               </div>
             )}
 

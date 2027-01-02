@@ -1,6 +1,6 @@
 import type { ManualService } from "../types";
 
-export interface QuickLog {
+interface QuickLog {
   service: ManualService;
   /** New stored value, in the card's own track mode. */
   nextValue: number;

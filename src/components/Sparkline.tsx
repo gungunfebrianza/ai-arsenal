@@ -1,5 +1,10 @@
 import React, { useId, useState } from "react";
-import { formatDateTime, sparklineOffsets } from "../utils/format";
+import {
+  BURN_RATE_ACTIVE_THRESHOLD,
+  computeDepletesBeforeReset,
+  formatDateTime,
+  sparklineOffsets,
+} from "../utils/format";
 
 interface SparklineProps {
   points: number[];
@@ -43,7 +48,7 @@ export const Sparkline: React.FC<SparklineProps> = React.memo(
           ? [points[0], points[0]]
           : [1, 1];
 
-    const hasProjection = burnRatePctPerHr > 0.15;
+    const hasProjection = burnRatePctPerHr > BURN_RATE_ACTIVE_THRESHOLD;
     const padX = 2;
     const padY = 4;
     const fullW = width - padX * 2;
@@ -57,7 +62,11 @@ export const Sparkline: React.FC<SparklineProps> = React.memo(
 
     // Project forward to reset window (capped at 8h horizon) or depletion
     let projectedFrac = latestFrac;
-    let depletesBeforeReset = false;
+    const depletesBeforeReset = computeDepletesBeforeReset(
+      latestFrac,
+      burnRatePctPerHr,
+      hoursUntilReset,
+    );
     if (hasProjection) {
       const horizonHrs =
         hoursUntilReset !== null && hoursUntilReset > 0
@@ -65,11 +74,6 @@ export const Sparkline: React.FC<SparklineProps> = React.memo(
           : 3;
       const dropFrac = (burnRatePctPerHr / 100) * horizonHrs;
       projectedFrac = Math.max(0, latestFrac - dropFrac);
-
-      if (hoursUntilReset !== null && hoursUntilReset > 0) {
-        const hoursToZero = (latestFrac * 100) / burnRatePctPerHr;
-        depletesBeforeReset = hoursToZero < hoursUntilReset;
-      }
     }
 
     // Dynamic Y scaling: gently zoom in when history is narrow so real slopes are legible

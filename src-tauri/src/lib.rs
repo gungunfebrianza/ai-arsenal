@@ -1,3 +1,4 @@
+mod logging;
 mod models;
 mod monitor;
 mod providers;
@@ -39,7 +40,7 @@ use crate::monitor::{ImportUndo,
 };
 use crate::providers::balances::{LIVE_DEEPSEEK_KEY_ID, LIVE_OPENROUTER_KEY_ID};
 use crate::providers::claude::{
-    flush_jsonl_cache, install_bridge_plugin, remove_bridge_plugin, upgrade_bridge_plugin_if_outdated,
+    flush_jsonl_cache, install_bridge_plugin, remove_bridge_plugin,
 };
 use crate::providers::codex::{shutdown_codex_client, shutdown_codex_client_sync};
 use crate::providers::manual_sync::{delete_api_key, has_api_key, store_api_key};
@@ -917,14 +918,21 @@ fn clean_settings(mut settings: AppSettings) -> AppSettings {
     ) {
         settings.window_height_preset = "standard".to_string();
     }
-    let known = ["antigravity", "codex", "claude"];
+    let known_cli = ["antigravity", "codex", "claude"];
+    let known_hideable = [
+        "antigravity",
+        "codex",
+        "claude",
+        "deepseek-api",
+        "openrouter-api",
+    ];
     let mut normalized_order: Vec<String> = Vec::new();
     for id in &settings.provider_order {
-        if known.contains(&id.as_str()) && !normalized_order.contains(id) {
+        if known_cli.contains(&id.as_str()) && !normalized_order.contains(id) {
             normalized_order.push(id.clone());
         }
     }
-    for k in known {
+    for k in known_cli {
         if !normalized_order.iter().any(|x| x == k) {
             normalized_order.push(k.to_string());
         }
@@ -933,12 +941,16 @@ fn clean_settings(mut settings: AppSettings) -> AppSettings {
 
     let mut cleaned_hidden: Vec<String> = Vec::new();
     for id in &settings.hidden_providers {
-        if known.contains(&id.as_str()) && !cleaned_hidden.contains(id) {
+        if known_hideable.contains(&id.as_str()) && !cleaned_hidden.contains(id) {
             cleaned_hidden.push(id.clone());
         }
     }
-    // Never allow hiding all known live providers (prevents empty infinite-spinner state)
-    if cleaned_hidden.len() >= known.len() {
+    // Never allow hiding all known CLI providers (prevents empty infinite-spinner state)
+    let hidden_cli_count = cleaned_hidden
+        .iter()
+        .filter(|id| known_cli.contains(&id.as_str()))
+        .count();
+    if hidden_cli_count >= known_cli.len() {
         if let Some(first) = settings.provider_order.first() {
             cleaned_hidden.retain(|id| id != first);
         }
@@ -947,16 +959,47 @@ fn clean_settings(mut settings: AppSettings) -> AppSettings {
 
     let mut cleaned_muted: Vec<String> = Vec::new();
     for id in &settings.muted_providers {
-        if known.contains(&id.as_str()) && !cleaned_muted.contains(id) {
+        if known_cli.contains(&id.as_str()) && !cleaned_muted.contains(id) {
             cleaned_muted.push(id.clone());
         }
     }
     settings.muted_providers = cleaned_muted;
-    // A mute ends with its reset
-    let now_epoch = Utc::now().timestamp();
+
+    // Validate tray_metric (EXT-044)
+    let metric = settings.tray_metric.trim();
+    if metric.is_empty()
+        || metric.len() > 80
+        || !metric
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ':'))
+    {
+        settings.tray_metric = "lowest_all".to_string();
+    } else if metric.len() != settings.tray_metric.len() {
+        settings.tray_metric = metric.to_string();
+    }
+
+    // Validate global_shortcut format (EXT-044)
+    settings.global_shortcut = settings
+        .global_shortcut
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && s.len() <= 64 && !s.chars().any(|c| c.is_control()));
+
+    // Validate & cap snooze_until to at most 24 hours ahead (matches snooze_alerts, EXT-044)
+    let now = Utc::now();
+    let max_snooze = now + chrono::Duration::hours(24);
+    settings.snooze_until = settings
+        .snooze_until
+        .as_deref()
+        .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw.trim()).ok())
+        .map(|dt| dt.with_timezone(&Utc))
+        .filter(|dt| *dt > now)
+        .map(|dt| dt.min(max_snooze).to_rfc3339());
+
+    // A mute ends with its reset; reject overly long keys
+    let now_epoch = now.timestamp();
     settings
         .muted_reset_cycles
-        .retain(|_, reset_epoch| *reset_epoch > now_epoch);
+        .retain(|k, reset_epoch| !k.is_empty() && k.len() <= 128 && *reset_epoch > now_epoch);
     settings
 }
 
@@ -1061,6 +1104,49 @@ fn sanitize_bounds(current_value: f64, max_value: f64) -> (f64, f64) {
     (safe_cur, safe_max)
 }
 
+/// Single-source sanitizer for persisted/restored/imported Vault cards (EXT-044).
+fn sanitize_manual_service(mut svc: ManualService, now: &str) -> Option<ManualService> {
+    let name = svc.name.trim().to_string();
+    if name.is_empty() {
+        return None;
+    }
+    svc.name = name;
+    svc.subtitle = svc.subtitle.trim().to_string();
+    svc.unit = sanitize_unit(&svc.unit);
+    svc.display_mode = sanitize_display_mode(&svc.display_mode);
+    let (cur_val, max_val) = sanitize_bounds(svc.current_value, svc.max_value);
+    svc.max_value = max_val;
+    svc.current_value = cur_val;
+    svc.reset_label = svc
+        .reset_label
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let unified_reset =
+        sanitize_reset_at(svc.reset_at).or_else(|| sanitize_reset_at(svc.next_reset_at));
+    svc.reset_at = unified_reset.clone();
+    svc.next_reset_at = unified_reset;
+    svc.reset_anchor_day = svc
+        .reset_anchor_day
+        .filter(|d| (1..=31).contains(d))
+        .or_else(|| local_reset_day(svc.reset_at.as_deref()));
+    svc.reminder_lead_hours = sanitize_lead_hours(svc.reminder_lead_hours);
+    svc.dashboard_url = sanitize_dashboard_url(svc.dashboard_url);
+    svc.stale_checkin_days = svc.stale_checkin_days.filter(|&d| d > 0).map(|d| d.min(90));
+    if !svc.spent_this_month.is_finite() || svc.spent_this_month < 0.0 {
+        svc.spent_this_month = 0.0;
+    }
+    svc.reset_cadence = sanitize_cadence(svc.reset_cadence);
+    svc.api_provider = sanitize_api_provider(svc.api_provider);
+    // Keychain status is always probed on the backend, never trusted from client/file payloads
+    svc.has_api_key = false;
+    svc.last_sync_error = None;
+    svc.alert_below_pct = svc.alert_below_pct.map(|v| v.clamp(1, 95));
+    if svc.updated_at.trim().is_empty() {
+        svc.updated_at = now.to_string();
+    }
+    Some(svc)
+}
+
 fn sanitize_backup_payload(
     backup: BackupPayload,
 ) -> Result<(AppSettings, Vec<ManualService>), String> {
@@ -1079,42 +1165,48 @@ fn sanitize_backup_payload(
     let mut cleaned_services = Vec::with_capacity(backup.manual_services.len());
     let now = Utc::now().to_rfc3339();
 
-    for mut svc in backup.manual_services {
-        let name = svc.name.trim().to_string();
-        if name.is_empty() {
+    for raw_svc in backup.manual_services {
+        let Some(mut svc) = sanitize_manual_service(raw_svc, &now) else {
             continue;
-        }
-        svc.name = name;
-        svc.subtitle = svc.subtitle.trim().to_string();
+        };
         if svc.id.trim().is_empty() || !seen_ids.insert(svc.id.clone()) {
             svc.id = Uuid::new_v4().to_string();
             seen_ids.insert(svc.id.clone());
-        }
-        svc.unit = sanitize_unit(&svc.unit);
-        svc.display_mode = sanitize_display_mode(&svc.display_mode);
-        let (cur_val, max_val) = sanitize_bounds(svc.current_value, svc.max_value);
-        svc.max_value = max_val;
-        svc.current_value = cur_val;
-        svc.reset_at = sanitize_reset_at(svc.reset_at);
-        svc.reminder_lead_hours = sanitize_lead_hours(svc.reminder_lead_hours);
-        svc.dashboard_url = sanitize_dashboard_url(svc.dashboard_url);
-        svc.stale_checkin_days = svc.stale_checkin_days.filter(|&d| d > 0).map(|d| d.min(90));
-        if !svc.spent_this_month.is_finite() || svc.spent_this_month < 0.0 {
-            svc.spent_this_month = 0.0;
-        }
-        svc.reset_cadence = sanitize_cadence(svc.reset_cadence);
-        svc.api_provider = sanitize_api_provider(svc.api_provider);
-        // Keychain status is probed asynchronously off-lock in `import_backup_json`
-        svc.has_api_key = false;
-        svc.last_sync_error = None;
-        svc.alert_below_pct = svc.alert_below_pct.map(|v| v.clamp(1, 95));
-        if svc.updated_at.trim().is_empty() {
-            svc.updated_at = now.clone();
         }
         cleaned_services.push(svc);
     }
 
     Ok((settings, cleaned_services))
+}
+
+struct SettingsDiff {
+    should_repoll: bool,
+    paths_changed: bool,
+    theme_changed: bool,
+    height_changed: bool,
+}
+
+/// Shared change detector for `commit_settings` and `apply_backup` so both stay in sync (EXT-024).
+fn diff_settings_change(prev: &AppSettings, next: &AppSettings) -> SettingsDiff {
+    let reminder_activated = (!prev.notifications_enabled && next.notifications_enabled)
+        || (!prev.reset_reminders_enabled && next.reset_reminders_enabled)
+        || (next.reset_reminder_min_remaining_pct < prev.reset_reminder_min_remaining_pct);
+    let paths_changed = prev.agy_path_override != next.agy_path_override
+        || prev.codex_path_override != next.codex_path_override;
+    let visibility_changed = prev.hidden_providers != next.hidden_providers;
+    let theme_changed =
+        prev.theme != next.theme || prev.windows_acrylic != next.windows_acrylic;
+    let height_changed = prev.window_height_preset != next.window_height_preset;
+    let should_repoll = prev.poll_interval_secs != next.poll_interval_secs
+        || paths_changed
+        || visibility_changed
+        || reminder_activated;
+    SettingsDiff {
+        should_repoll,
+        paths_changed,
+        theme_changed,
+        height_changed,
+    }
 }
 
 /// Attempts to register `next_shortcut`. If registration fails, restores `prev_shortcut`
@@ -1217,54 +1309,25 @@ where
         return Err(err);
     }
 
-    let (
-        providers_snapshot,
-        manual_snapshot,
-        should_repoll,
-        path_changed,
-        theme_changed,
-        height_changed,
-        tray_handles,
-    ) = {
+    let (providers_snapshot, manual_snapshot, diff, tray_handles) = {
         let mut guard = state.inner.lock().await;
-        let reminder_activated =
-            (!guard.settings.notifications_enabled && cleaned.notifications_enabled)
-                || (!guard.settings.reset_reminders_enabled && cleaned.reset_reminders_enabled)
-                || (cleaned.reset_reminder_min_remaining_pct
-                    < guard.settings.reset_reminder_min_remaining_pct);
-        let paths_changed = cleaned.agy_path_override != guard.settings.agy_path_override
-            || cleaned.codex_path_override != guard.settings.codex_path_override;
-        let api_keys_changed = cleaned.deepseek_api_key != guard.settings.deepseek_api_key
-            || cleaned.openrouter_api_key != guard.settings.openrouter_api_key;
-        let visibility_changed = cleaned.hidden_providers != guard.settings.hidden_providers;
-        let theme_changed = cleaned.theme != guard.settings.theme
-            || cleaned.windows_acrylic != guard.settings.windows_acrylic;
-        let height_changed = cleaned.window_height_preset != guard.settings.window_height_preset;
-        let needs_poll = cleaned.poll_interval_secs != guard.settings.poll_interval_secs
-            || paths_changed
-            || api_keys_changed
-            || visibility_changed
-            || reminder_activated;
-
+        let diff = diff_settings_change(&guard.settings, &cleaned);
         guard.settings = cleaned.clone();
         guard.revision = guard.revision.wrapping_add(1);
         (
             guard.providers.clone(),
             guard.manual_services.clone(),
-            needs_poll,
-            paths_changed,
-            theme_changed,
-            height_changed,
+            diff,
             guard.tray_handles.clone(),
         )
     };
 
-    if theme_changed || height_changed {
+    if diff.theme_changed || diff.height_changed {
         if let Some(window) = app.get_webview_window("main") {
-            if theme_changed {
+            if diff.theme_changed {
                 apply_window_theme_effects(&window, &cleaned.theme, cleaned.windows_acrylic);
             }
-            if height_changed {
+            if diff.height_changed {
                 apply_window_height_preset(&window, &cleaned.window_height_preset);
                 let resolved_rect = resolve_tray_rect(&app, None);
                 position_flyout_window(&window, resolved_rect);
@@ -1272,7 +1335,7 @@ where
         }
     }
 
-    if path_changed {
+    if diff.paths_changed {
         // A corrected path deserves an immediate retry
         state.inner.lock().await.provider_failures.clear();
         invalidate_cli_cache();
@@ -1291,7 +1354,7 @@ where
         &cleaned,
         &tray_handles,
     );
-    if should_repoll {
+    if diff.should_repoll {
         state.poll_trigger.notify_one();
     }
 
@@ -1503,53 +1566,61 @@ async fn upsert_manual_service(
         )
     };
 
-    if saved_svc.is_some() {
-        storage
-            .save_manual_services_async(services_to_save.clone())
-            .await?;
-        // Only once the card no longer claims a key, so a failed save keeps both
-        if let Some(orphan_id) = key_to_delete {
-            let _ = tokio::task::spawn_blocking(move || delete_api_key(&orphan_id)).await;
-        }
-
-        let (providers_snap, manual_snap, settings_snap, tray_handles, reminders_to_persist) = {
-            let mut guard = state.inner.lock().await;
-            guard.manual_services = services_to_save;
-            guard.revision = guard.revision.wrapping_add(1);
-            let mut reminders_to_persist = None;
-            if let Some(ref svc) = saved_svc {
-                if reset_schedule_changed
-                    && guard
-                        .reset_reminders_sent
-                        .remove(&format!("manual:{}", svc.id))
-                        .is_some()
-                {
-                    reminders_to_persist = Some(guard.reset_reminders_sent.clone());
-                }
-                let settings_clone = guard.settings.clone();
-                check_manual_service_alert(&app, svc, &settings_clone, &mut guard.alert_levels_sent);
-            }
-            (
-                guard.providers.clone(),
-                guard.manual_services.clone(),
-                guard.settings.clone(),
-                guard.tray_handles.clone(),
-                reminders_to_persist,
-            )
-        };
-        if let Some(rem) = reminders_to_persist {
-            let _ = storage.save_reset_reminder_state_async(rem).await;
-        }
-        update_tray_appearance(
-            &app,
-            &providers_snap,
-            &manual_snap,
-            &settings_snap,
-            &tray_handles,
-        );
-        // Immediately fire reset reminder if saved reset_at is already inside its lead window
-        evaluate_manual_reminders_now(&app).await;
+    if saved_svc.is_none() {
+        return Err("Service not found.".to_string());
     }
+
+    storage
+        .save_manual_services_async(services_to_save.clone())
+        .await?;
+    // Only once the card no longer claims a key, so a failed save keeps both
+    if let Some(orphan_id) = key_to_delete {
+        if let Ok(Err(err)) =
+            tokio::task::spawn_blocking(move || delete_api_key(&orphan_id)).await
+        {
+            logging::log_err("vault", "delete orphaned card api key", err);
+        }
+    }
+
+    let (providers_snap, manual_snap, settings_snap, tray_handles, reminders_to_persist) = {
+        let mut guard = state.inner.lock().await;
+        guard.manual_services = services_to_save;
+        guard.revision = guard.revision.wrapping_add(1);
+        let mut reminders_to_persist = None;
+        if let Some(ref svc) = saved_svc {
+            if reset_schedule_changed
+                && guard
+                    .reset_reminders_sent
+                    .remove(&format!("manual:{}", svc.id))
+                    .is_some()
+            {
+                reminders_to_persist = Some(guard.reset_reminders_sent.clone());
+            }
+            let settings_clone = guard.settings.clone();
+            check_manual_service_alert(&app, svc, &settings_clone, &mut guard.alert_levels_sent);
+        }
+        (
+            guard.providers.clone(),
+            guard.manual_services.clone(),
+            guard.settings.clone(),
+            guard.tray_handles.clone(),
+            reminders_to_persist,
+        )
+    };
+    if let Some(rem) = reminders_to_persist {
+        if let Err(err) = storage.save_reset_reminder_state_async(rem).await {
+            logging::log_err("reminders", "save reset reminder state", err);
+        }
+    }
+    update_tray_appearance(
+        &app,
+        &providers_snap,
+        &manual_snap,
+        &settings_snap,
+        &tray_handles,
+    );
+    // Immediately fire reset reminder if saved reset_at is already inside its lead window
+    evaluate_manual_reminders_now(&app).await;
 
     state.persist_alert_levels().await;
     Ok(state.build_payload(&app).await)
@@ -1791,10 +1862,16 @@ async fn delete_manual_service(app: AppHandle, id: String) -> Result<DashboardPa
 #[tauri::command]
 async fn restore_manual_service(
     app: AppHandle,
-    mut service: ManualService,
+    service: ManualService,
     index: usize,
 ) -> Result<DashboardPayload, String> {
-    // Check Keychain status off-lock on a blocking pool thread
+    let now = Utc::now().to_rfc3339();
+    let mut service = sanitize_manual_service(service, &now)
+        .ok_or_else(|| "Cannot restore a service with an empty name.".to_string())?;
+    if service.id.trim().is_empty() {
+        service.id = Uuid::new_v4().to_string();
+    }
+    // Check Keychain status off-lock on a blocking pool thread (never trust client has_api_key)
     if service.api_provider.is_some() {
         let sid = service.id.clone();
         service.has_api_key = tokio::task::spawn_blocking(move || has_api_key(&sid))
@@ -2216,17 +2293,20 @@ async fn apply_backup(
     let prev_shortcut = prev_settings.global_shortcut.clone();
     let shortcut_changed = cleaned_settings.global_shortcut != prev_shortcut;
 
-    if shortcut_changed {
-        if swap_global_shortcut(
+    if shortcut_changed
+        && swap_global_shortcut(
             app,
             prev_shortcut.as_deref(),
             cleaned_settings.global_shortcut.as_deref(),
         )
         .is_err()
-        {
-            // Keep persisted shortcut aligned with the restored OS hotkey
-            cleaned_settings.global_shortcut = prev_shortcut.clone();
-        }
+    {
+        logging::log_warn(
+            "backup",
+            "imported global shortcut could not be registered; keeping previous shortcut",
+        );
+        // Keep persisted shortcut aligned with the restored OS hotkey
+        cleaned_settings.global_shortcut = prev_shortcut.clone();
     }
 
     // Persist both files off-lock with rollback if the second write fails
@@ -2255,37 +2335,14 @@ async fn apply_backup(
     let (
         providers_snapshot,
         manual_snapshot,
-        should_repoll,
-        path_changed,
-        theme_changed,
-        height_changed,
+        diff,
         tray_handles,
         reminders_to_save,
         checkins_to_save,
         dropped_keys,
     ) = {
         let mut guard = state.inner.lock().await;
-        let reminder_activated =
-            (!guard.settings.notifications_enabled && cleaned_settings.notifications_enabled)
-                || (!guard.settings.reset_reminders_enabled
-                    && cleaned_settings.reset_reminders_enabled)
-                || (cleaned_settings.reset_reminder_min_remaining_pct
-                    < guard.settings.reset_reminder_min_remaining_pct);
-        let paths_changed = cleaned_settings.agy_path_override != guard.settings.agy_path_override
-            || cleaned_settings.codex_path_override != guard.settings.codex_path_override;
-        let api_keys_changed = cleaned_settings.deepseek_api_key != guard.settings.deepseek_api_key
-            || cleaned_settings.openrouter_api_key != guard.settings.openrouter_api_key;
-        let visibility_changed =
-            cleaned_settings.hidden_providers != guard.settings.hidden_providers;
-        let theme_changed = cleaned_settings.theme != guard.settings.theme
-            || cleaned_settings.windows_acrylic != guard.settings.windows_acrylic;
-        let height_changed =
-            cleaned_settings.window_height_preset != guard.settings.window_height_preset;
-        let needs_poll = cleaned_settings.poll_interval_secs != guard.settings.poll_interval_secs
-            || paths_changed
-            || api_keys_changed
-            || visibility_changed
-            || reminder_activated;
+        let diff = diff_settings_change(&guard.settings, &cleaned_settings);
 
         let valid_raw_ids: std::collections::HashSet<String> =
             cleaned_services.iter().map(|s| s.id.clone()).collect();
@@ -2314,10 +2371,7 @@ async fn apply_backup(
         (
             guard.providers.clone(),
             guard.manual_services.clone(),
-            needs_poll,
-            paths_changed,
-            theme_changed,
-            height_changed,
+            diff,
             guard.tray_handles.clone(),
             (guard.reset_reminders_sent.len() != rem_before)
                 .then(|| guard.reset_reminders_sent.clone()),
@@ -2328,21 +2382,25 @@ async fn apply_backup(
     };
 
     if let Some(rem) = reminders_to_save {
-        let _ = storage.save_reset_reminder_state_async(rem).await;
+        if let Err(err) = storage.save_reset_reminder_state_async(rem).await {
+            logging::log_err("backup", "save reset reminder state", err);
+        }
     }
     if let Some(chk) = checkins_to_save {
-        let _ = storage.save_stale_checkins_async(chk).await;
+        if let Err(err) = storage.save_stale_checkins_async(chk).await {
+            logging::log_err("backup", "save stale check-ins", err);
+        }
     }
-    if theme_changed || height_changed {
+    if diff.theme_changed || diff.height_changed {
         if let Some(window) = app.get_webview_window("main") {
-            if theme_changed {
+            if diff.theme_changed {
                 apply_window_theme_effects(
                     &window,
                     &cleaned_settings.theme,
                     cleaned_settings.windows_acrylic,
                 );
             }
-            if height_changed {
+            if diff.height_changed {
                 apply_window_height_preset(&window, &cleaned_settings.window_height_preset);
                 let resolved_rect = resolve_tray_rect(app, None);
                 position_flyout_window(&window, resolved_rect);
@@ -2350,7 +2408,9 @@ async fn apply_backup(
         }
     }
 
-    if path_changed {
+    if diff.paths_changed {
+        // Match `commit_settings`: clear failure backoff so imported paths retry immediately (EXT-024)
+        state.inner.lock().await.provider_failures.clear();
         invalidate_cli_cache();
         let cfg_for_diag = cleaned_settings.clone();
         if let Ok(diags) =
@@ -2369,7 +2429,7 @@ async fn apply_backup(
     );
     schedule_key_cleanup(app, dropped_keys);
     evaluate_manual_reminders_now(app).await;
-    if should_repoll {
+    if diff.should_repoll {
         state.poll_trigger.notify_one();
     }
 
@@ -2395,10 +2455,23 @@ async fn set_claude_bridge(app: AppHandle, enabled: bool) -> Result<DashboardPay
     Ok(poll_single_provider(&app, "claude").await)
 }
 
+/// Merges restored history with any newer samples recorded after the clear (EXT-014).
+fn merge_restored_history(
+    mut restored: Vec<crate::models::HistorySample>,
+    newer: Vec<crate::models::HistorySample>,
+) -> Vec<crate::models::HistorySample> {
+    restored.extend(newer);
+    restored.sort_by_key(|s| s.ts_ms);
+    restored.dedup_by(|a, b| a.ts_ms == b.ts_ms && a.bucket_id == b.bucket_id);
+    restored
+}
+
 #[tauri::command]
 async fn clear_usage_history(app: AppHandle) -> Result<DashboardPayload, String> {
     let state = app.state::<AppState>();
     let _write_guard = state.write_lock.lock().await;
+    // Hold `commit_lock` too so a running poll cannot append between disk clear and memory clear (EXT-014)
+    let _commit_guard = state.commit_lock.lock().await;
     let (storage, clear_seq) = {
         let guard = state.inner.lock().await;
         let seq = guard.storage.next_history_seq();
@@ -2422,16 +2495,25 @@ async fn clear_usage_history(app: AppHandle) -> Result<DashboardPayload, String>
 async fn restore_usage_history(app: AppHandle) -> Result<DashboardPayload, String> {
     let state = app.state::<AppState>();
     let _write_guard = state.write_lock.lock().await;
-    let (storage, restore_seq, to_restore) = {
+    let _commit_guard = state.commit_lock.lock().await;
+    let (storage, restore_seq, to_restore, newer_samples) = {
         let mut guard = state.inner.lock().await;
         let seq = guard.storage.next_history_seq();
-        (guard.storage.clone(), seq, guard.last_cleared_history.take())
+        (
+            guard.storage.clone(),
+            seq,
+            guard.last_cleared_history.take(),
+            guard.history.clone(),
+        )
     };
     if let Some(hist) = to_restore {
-        storage.save_history_async(restore_seq, hist.clone()).await?;
+        let merged = merge_restored_history(hist, newer_samples);
+        storage
+            .save_history_async(restore_seq, merged.clone())
+            .await?;
         let mut guard = state.inner.lock().await;
-        guard.cached_burn_rates = compute_burn_rates(&hist);
-        guard.history = hist;
+        guard.cached_burn_rates = compute_burn_rates(&merged);
+        guard.history = merged;
         guard.revision = guard.revision.wrapping_add(1);
     }
     Ok(state.build_payload(&app).await)
@@ -2593,11 +2675,61 @@ fn hide_window(app: AppHandle) {
     hide_flyout(&app);
 }
 
-#[tauri::command]
-async fn quit_app(app: AppHandle) {
+/// Shared graceful exit path used by both the `quit_app` command and tray Quit item (EXT-024).
+async fn perform_graceful_quit(app: AppHandle) {
     cleanup_sound();
+    flush_jsonl_cache();
     shutdown_codex_client().await;
     app.exit(0);
+}
+
+#[tauri::command]
+async fn quit_app(app: AppHandle) {
+    perform_graceful_quit(app).await;
+}
+
+/// Shared tray menu boolean-toggle writer (EXT-024, EXT-008).
+fn spawn_tray_setting_toggle<F>(app: &AppHandle, label: &'static str, toggle_and_should_wake: F)
+where
+    F: FnOnce(&mut AppSettings) -> bool + Send + 'static,
+{
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let state = handle.state::<AppState>();
+        let _write_guard = state.write_lock.lock().await;
+        let (storage, next_settings, wake_poll) = {
+            let guard = state.inner.lock().await;
+            let mut next = guard.settings.clone();
+            let wake = toggle_and_should_wake(&mut next);
+            (guard.storage.clone(), next, wake)
+        };
+        if let Err(err) = storage.save_settings_async(next_settings.clone()).await {
+            logging::log_err("tray", label, err);
+            return;
+        }
+        let (providers_snapshot, manual_snapshot, tray_handles) = {
+            let mut guard = state.inner.lock().await;
+            guard.settings = next_settings.clone();
+            guard.revision = guard.revision.wrapping_add(1);
+            (
+                guard.providers.clone(),
+                guard.manual_services.clone(),
+                guard.tray_handles.clone(),
+            )
+        };
+        update_tray_appearance(
+            &handle,
+            &providers_snapshot,
+            &manual_snapshot,
+            &next_settings,
+            &tray_handles,
+        );
+        if wake_poll {
+            state.poll_trigger.notify_one();
+        }
+        let payload = state.build_payload(&handle).await;
+        let _ = handle.emit(EVENT_STATE_UPDATED, &payload);
+    });
 }
 
 /// WebKitGTK draws nothing at all, leaving an invisible window, when NVIDIA's
@@ -2607,7 +2739,6 @@ fn needs_webkit_dmabuf_workaround(nvidia_driver_loaded: bool, user_choice_set: b
     nvidia_driver_loaded && !user_choice_set
 }
 
-#[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     // Must happen before any thread or web view starts
     #[cfg(target_os = "linux")]
@@ -2672,8 +2803,9 @@ pub fn run() {
                 .path()
                 .app_data_dir()
                 .expect("failed to resolve app data dir");
+            logging::init_log_dir(app_data_dir.clone());
+            logging::log_info("startup", concat!("AI Arsenal v", env!("CARGO_PKG_VERSION"), " starting"));
             let storage = AppStorage::new(app_data_dir);
-            upgrade_bridge_plugin_if_outdated();
             let app_state = AppState::new(storage);
             let (
                 initial_shortcut,
@@ -2759,7 +2891,7 @@ pub fn run() {
             let reset_reminders_item = CheckMenuItem::with_id(
                 app,
                 MENU_RESET_REMINDERS,
-                "Reset Reminders (24h / 12h / Hourly)",
+                "Reset Reminders",
                 true,
                 initial_reset_reminders_on,
                 None::<&str>,
@@ -2840,7 +2972,7 @@ pub fn run() {
                     initial_warn_pct,
                     initial_crit_pct,
                 ))
-                .tooltip("AI Arsenal — Monitoring Antigravity, Codex & Claude")
+                .tooltip("AI Arsenal — Live AI Quota Monitor")
                 .menu(&menu)
                 .show_menu_on_left_click(false)
                 .on_menu_event(move |app, event| match event.id.as_ref() {
@@ -2852,117 +2984,21 @@ pub fn run() {
                         });
                     }
                     MENU_NOTIFICATIONS => {
-                        let handle = app.clone();
-                        tauri::async_runtime::spawn(async move {
-                            let state = handle.state::<AppState>();
-                            let _write_guard = state.write_lock.lock().await;
-                            let (storage, next_settings) = {
-                                let guard = state.inner.lock().await;
-                                let mut next = guard.settings.clone();
-                                next.notifications_enabled = !next.notifications_enabled;
-                                (guard.storage.clone(), next)
-                            };
-                            if storage.save_settings_async(next_settings.clone()).await.is_err() {
-                                return;
-                            }
-                            let (providers_snapshot, manual_snapshot, tray_handles, wake_poll) = {
-                                let mut guard = state.inner.lock().await;
-                                guard.settings = next_settings.clone();
-                                guard.revision = guard.revision.wrapping_add(1);
-                                (
-                                    guard.providers.clone(),
-                                    guard.manual_services.clone(),
-                                    guard.tray_handles.clone(),
-                                    next_settings.notifications_enabled,
-                                )
-                            };
-                            update_tray_appearance(
-                                &handle,
-                                &providers_snapshot,
-                                &manual_snapshot,
-                                &next_settings,
-                                &tray_handles,
-                            );
-                            if wake_poll {
-                                state.poll_trigger.notify_one();
-                            }
-                            let payload = state.build_payload(&handle).await;
-                            let _ = handle.emit(EVENT_STATE_UPDATED, &payload);
+                        spawn_tray_setting_toggle(app, "toggle notifications", |s| {
+                            s.notifications_enabled = !s.notifications_enabled;
+                            s.notifications_enabled
                         });
                     }
                     MENU_SOUND => {
-                        let handle = app.clone();
-                        tauri::async_runtime::spawn(async move {
-                            let state = handle.state::<AppState>();
-                            let _write_guard = state.write_lock.lock().await;
-                            let (storage, next_settings) = {
-                                let guard = state.inner.lock().await;
-                                let mut next = guard.settings.clone();
-                                next.notification_sound_enabled = !next.notification_sound_enabled;
-                                (guard.storage.clone(), next)
-                            };
-                            if storage.save_settings_async(next_settings.clone()).await.is_err() {
-                                return;
-                            }
-                            let (providers_snapshot, manual_snapshot, tray_handles) = {
-                                let mut guard = state.inner.lock().await;
-                                guard.settings = next_settings.clone();
-                                guard.revision = guard.revision.wrapping_add(1);
-                                (
-                                    guard.providers.clone(),
-                                    guard.manual_services.clone(),
-                                    guard.tray_handles.clone(),
-                                )
-                            };
-                            update_tray_appearance(
-                                &handle,
-                                &providers_snapshot,
-                                &manual_snapshot,
-                                &next_settings,
-                                &tray_handles,
-                            );
-                            let payload = state.build_payload(&handle).await;
-                            let _ = handle.emit(EVENT_STATE_UPDATED, &payload);
+                        spawn_tray_setting_toggle(app, "toggle notification sound", |s| {
+                            s.notification_sound_enabled = !s.notification_sound_enabled;
+                            false
                         });
                     }
                     MENU_RESET_REMINDERS => {
-                        let handle = app.clone();
-                        tauri::async_runtime::spawn(async move {
-                            let state = handle.state::<AppState>();
-                            let _write_guard = state.write_lock.lock().await;
-                            let (storage, next_settings) = {
-                                let guard = state.inner.lock().await;
-                                let mut next = guard.settings.clone();
-                                next.reset_reminders_enabled = !next.reset_reminders_enabled;
-                                (guard.storage.clone(), next)
-                            };
-                            if storage.save_settings_async(next_settings.clone()).await.is_err() {
-                                return;
-                            }
-                            let (providers_snapshot, manual_snapshot, tray_handles, wake_poll) = {
-                                let mut guard = state.inner.lock().await;
-                                guard.settings = next_settings.clone();
-                                guard.revision = guard.revision.wrapping_add(1);
-                                (
-                                    guard.providers.clone(),
-                                    guard.manual_services.clone(),
-                                    guard.tray_handles.clone(),
-                                    next_settings.notifications_enabled
-                                        && next_settings.reset_reminders_enabled,
-                                )
-                            };
-                            update_tray_appearance(
-                                &handle,
-                                &providers_snapshot,
-                                &manual_snapshot,
-                                &next_settings,
-                                &tray_handles,
-                            );
-                            if wake_poll {
-                                state.poll_trigger.notify_one();
-                            }
-                            let payload = state.build_payload(&handle).await;
-                            let _ = handle.emit(EVENT_STATE_UPDATED, &payload);
+                        spawn_tray_setting_toggle(app, "toggle reset reminders", |s| {
+                            s.reset_reminders_enabled = !s.reset_reminders_enabled;
+                            s.notifications_enabled && s.reset_reminders_enabled
                         });
                     }
                     MENU_SNOOZE => {
@@ -2987,7 +3023,9 @@ pub fn run() {
                         } else {
                             app.autolaunch().disable()
                         };
-                        if res.is_ok() {
+                        if let Err(err) = res {
+                            logging::log_err("tray", "toggle autostart", err);
+                        } else {
                             let _ = autostart_item_handle.set_checked(next);
                             let handle = app.clone();
                             tauri::async_runtime::spawn(async move {
@@ -3004,11 +3042,7 @@ pub fn run() {
                     }
                     MENU_QUIT => {
                         let handle = app.clone();
-                        tauri::async_runtime::spawn(async move {
-                            cleanup_sound();
-                            shutdown_codex_client().await;
-                            handle.exit(0);
-                        });
+                        tauri::async_runtime::spawn(perform_graceful_quit(handle));
                     }
                     _ => {}
                 })
@@ -3084,7 +3118,9 @@ pub fn run() {
             }
 
             // Register global shortcut (best-effort; never fail app boot if shortcut is taken)
-            let _ = register_global_shortcut(app.handle(), initial_shortcut.as_deref());
+            if let Err(err) = register_global_shortcut(app.handle(), initial_shortcut.as_deref()) {
+                logging::log_err("startup", "register global shortcut", err);
+            }
 
             let launched_minimized = std::env::args().any(|a| a == "--minimized");
             if !launched_minimized {
@@ -3093,6 +3129,10 @@ pub fn run() {
                 // Suspend WebView2 & trim working set shortly after hidden `--minimized` startup
                 schedule_idle_suspend(app.handle(), 3);
             }
+
+            // Hydrate OS keychain probes, CLI diagnostics, and managed bridge off the main thread (EXT-041)
+            let probe_handle = app.handle().clone();
+            tauri::async_runtime::spawn(AppState::hydrate_startup_probes(probe_handle));
 
             spawn_background_poller(app.handle().clone());
 
@@ -3249,7 +3289,7 @@ mod tests {
             imported_settings: imported.clone(),
             imported_services: vec![card.clone()],
         };
-        assert!(check_import_undo(&undo, &imported, &[card.clone()]).is_ok());
+        assert!(check_import_undo(&undo, &imported, std::slice::from_ref(&card)).is_ok());
 
         let edited_card = ManualService {
             current_value: 9.0,
@@ -3468,5 +3508,98 @@ mod tests {
         assert!(!is_safe_http_url("file:///C:/Windows/System32/calc.exe"));
         assert!(!is_safe_http_url("https://example.com \" && calc.exe"));
         assert!(!is_safe_http_url("https://example.com\ncalc.exe"));
+    }
+
+    #[tokio::test]
+    async fn concurrent_patch_settings_under_app_state_preserves_both_updates() {
+        let dir = std::env::temp_dir().join(format!("ai-arsenal-patch-{}", Uuid::new_v4()));
+        let state = std::sync::Arc::new(AppState::new(AppStorage::new(dir.clone())));
+
+        let s1 = state.clone();
+        let t1 = tokio::spawn(async move {
+            let _guard = s1.write_lock.lock().await;
+            let (cur, storage) = {
+                let g = s1.inner.lock().await;
+                (g.settings.clone(), g.storage.clone())
+            };
+            let next = clean_settings(
+                merge_settings_patch(&cur, patch(serde_json::json!({ "theme": "cyber" }))).unwrap(),
+            );
+            storage.save_settings_async(next.clone()).await.unwrap();
+            s1.inner.lock().await.settings = next;
+        });
+
+        let s2 = state.clone();
+        let t2 = tokio::spawn(async move {
+            let _guard = s2.write_lock.lock().await;
+            let (cur, storage) = {
+                let g = s2.inner.lock().await;
+                (g.settings.clone(), g.storage.clone())
+            };
+            let next = clean_settings(
+                merge_settings_patch(&cur, patch(serde_json::json!({ "pinWindow": true }))).unwrap(),
+            );
+            storage.save_settings_async(next.clone()).await.unwrap();
+            s2.inner.lock().await.settings = next;
+        });
+
+        t1.await.unwrap();
+        t2.await.unwrap();
+
+        let final_settings = state.inner.lock().await.settings.clone();
+        assert_eq!(final_settings.theme, "cyber");
+        assert!(final_settings.pin_window);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn clean_settings_allows_hiding_api_balance_providers_and_caps_snooze() {
+        let far_future = (Utc::now() + chrono::Duration::hours(200)).to_rfc3339();
+        let dirty = AppSettings {
+            hidden_providers: vec!["deepseek-api".to_string(), "openrouter-api".to_string()],
+            snooze_until: Some(far_future),
+            tray_metric: "bad metric!!".to_string(),
+            ..AppSettings::default()
+        };
+        let cleaned = clean_settings(dirty);
+        assert!(cleaned.hidden_providers.contains(&"deepseek-api".to_string()));
+        assert!(cleaned.hidden_providers.contains(&"openrouter-api".to_string()));
+        assert_eq!(cleaned.tray_metric, "lowest_all");
+        let snooze_dt = chrono::DateTime::parse_from_rfc3339(cleaned.snooze_until.as_deref().unwrap())
+            .unwrap()
+            .with_timezone(&Utc);
+        assert!((snooze_dt - Utc::now()).num_hours() <= 24);
+    }
+
+    #[test]
+    fn merge_restored_history_preserves_samples_recorded_after_clear() {
+        let mk = |ts_ms: i64, id: &str| crate::models::HistorySample {
+            timestamp: String::new(),
+            ts_ms,
+            bucket_id: id.to_string(),
+            remaining_fraction: 0.5,
+        };
+        let restored = vec![mk(100, "a"), mk(200, "a")];
+        let newer = vec![mk(200, "a"), mk(300, "a")];
+        let merged = merge_restored_history(restored, newer);
+        let times: Vec<i64> = merged.iter().map(|s| s.ts_ms).collect();
+        assert_eq!(times, [100, 200, 300]);
+    }
+
+    #[test]
+    fn sanitize_manual_service_unifies_reset_dates_and_bounds_anchor_day() {
+        let svc: ManualService = serde_json::from_value(serde_json::json!({
+            "id": "x", "name": "  Flow  ", "subtitle": "", "iconKey": "x", "accentColor": "#fff",
+            "unit": "usd", "displayMode": "remaining", "currentValue": 5, "maxValue": 50,
+            "resetLabel": null, "nextResetAt": "2027-05-01T00:00:00Z", "resetAnchorDay": 99,
+            "hasApiKey": true, "notes": "", "updatedAt": ""
+        }))
+        .unwrap();
+        let cleaned = sanitize_manual_service(svc, "2027-01-02T00:00:00Z").unwrap();
+        assert_eq!(cleaned.name, "Flow");
+        assert!(!cleaned.has_api_key, "client hasApiKey must never be trusted");
+        assert_eq!(cleaned.reset_at, cleaned.next_reset_at);
+        assert!(cleaned.reset_at.is_some());
+        assert!(cleaned.reset_anchor_day.is_some_and(|d| (1..=31).contains(&d)));
     }
 }

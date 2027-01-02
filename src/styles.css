@@ -1899,15 +1899,6 @@ html.is-acrylic .top-bar {
   text-overflow: ellipsis;
 }
 
-.manual-action-inline {
-  display: flex;
-  align-items: center;
-  gap: 2px;
-  flex-shrink: 0;
-  opacity: 0.58;
-  transition: opacity 0.14s ease;
-}
-
 .manual-action-capsule {
   display: flex;
   align-items: center;
@@ -1919,11 +1910,6 @@ html.is-acrylic .top-bar {
 
 .manual-card:hover .manual-action-capsule,
 .manual-card:focus-within .manual-action-capsule {
-  opacity: 1;
-}
-
-.manual-card:hover .manual-action-inline,
-.manual-card:focus-within .manual-action-inline {
   opacity: 1;
 }
 
@@ -2481,12 +2467,6 @@ html.is-acrylic .top-bar {
   background: rgba(239, 68, 68, 0.22);
 }
 
-.danger-actions {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 8px;
-}
-
 /* Loading / Empty */
 .empty-card {
   padding: 40px 20px;
@@ -2991,14 +2971,6 @@ html.is-acrylic .top-bar {
   font-weight: 700;
 }
 
-/* My Arsenal Pool Summary Strip */
-.pool-summary-strip {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-}
-
 .pool-stat-pill {
   display: inline-flex;
   align-items: center;
@@ -3149,12 +3121,6 @@ html.is-acrylic .top-bar {
 .sound-viz.is-playing .sound-viz-bar {
   background: var(--emerald);
   animation: vizBounce 0.34s ease-in-out infinite;
-}
-
-.cli-diag-list {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
 }
 
 .cli-diag-row {
@@ -4267,15 +4233,6 @@ html.is-acrylic .top-bar {
   text-transform: uppercase;
   letter-spacing: 0.06em;
   color: var(--text-secondary);
-}
-
-.inline-check-row {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  font-size: 11.5px;
-  color: var(--text-secondary);
-  cursor: pointer;
 }
 
 .drawer-hint {

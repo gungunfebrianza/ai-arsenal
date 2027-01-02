@@ -29,6 +29,7 @@ pub struct CodexProvider;
 #[serde(rename_all = "camelCase")]
 struct RpcResponse {
     id: Option<Value>,
+    method: Option<String>,
     result: Option<Value>,
     error: Option<Value>,
 }
@@ -55,7 +56,8 @@ struct RateLimitSnapshot {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RateLimitWindow {
-    used_percent: i32,
+    #[serde(default)]
+    used_percent: Option<f64>,
     window_duration_mins: Option<i64>,
     resets_at: Option<i64>,
 }
@@ -173,10 +175,14 @@ pub async fn shutdown_codex_client() {
 
 pub fn shutdown_codex_client_sync() {
     if let Some(lock) = CODEX_CONN.get() {
-        if let Ok(mut guard) = lock.try_lock() {
-            if let Some(mut conn) = guard.take() {
-                conn.close_sync();
+        for _ in 0..10 {
+            if let Ok(mut guard) = lock.try_lock() {
+                if let Some(mut conn) = guard.take() {
+                    conn.close_sync();
+                }
+                return;
             }
+            std::thread::sleep(Duration::from_millis(5));
         }
     }
 }
@@ -245,7 +251,7 @@ pub fn detect_codex_diagnostic(settings: &AppSettings) -> CliDiagnostic {
     }
 }
 
-async fn connect_codex(binary: &PathBuf) -> Result<PersistentCodexConn, String> {
+async fn connect_codex(binary: &std::path::Path) -> Result<PersistentCodexConn, String> {
     let mut cmd = build_cli_command(binary, ["app-server", "--stdio"]);
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -314,16 +320,9 @@ async fn connect_codex(binary: &PathBuf) -> Result<PersistentCodexConn, String> 
             let Ok(msg) = serde_json::from_str::<RpcResponse>(trimmed) else {
                 continue;
             };
-            if let Some(id_num) = msg.id.and_then(|v| v.as_u64()) {
+            if let Some((id_num, outcome)) = extract_rpc_response_outcome(msg) {
                 let sender = pending_for_reader.lock().await.remove(&id_num);
                 if let Some(tx) = sender {
-                    let outcome = if let Some(err) = msg.error {
-                        Err(format!("Codex RPC error: {}", err))
-                    } else if let Some(res) = msg.result {
-                        Ok(res)
-                    } else {
-                        Err("Codex returned empty RPC payload".to_string())
-                    };
                     let _ = tx.send(outcome);
                 }
             }
@@ -342,7 +341,7 @@ async fn connect_codex(binary: &PathBuf) -> Result<PersistentCodexConn, String> 
     });
 
     let mut conn = PersistentCodexConn {
-        binary: binary.clone(),
+        binary: binary.to_path_buf(),
         child,
         stdin,
         pending,
@@ -359,7 +358,7 @@ async fn connect_codex(binary: &PathBuf) -> Result<PersistentCodexConn, String> 
                 "clientInfo": {
                     "name": "ai-arsenal",
                     "title": "AI Arsenal",
-                    "version": "0.1.0"
+                    "version": env!("CARGO_PKG_VERSION")
                 }
             }),
         )
@@ -431,10 +430,26 @@ fn epoch_to_rfc3339(ts: Option<i64>) -> Option<String> {
         .map(|dt| dt.to_rfc3339())
 }
 
+fn extract_rpc_response_outcome(msg: RpcResponse) -> Option<(u64, Result<Value, String>)> {
+    // Server-initiated requests carry both `id` and `method`; never treat them as responses.
+    if msg.method.is_some() {
+        return None;
+    }
+    let id_num = msg.id.and_then(|v| v.as_u64())?;
+    let outcome = if let Some(err) = msg.error {
+        Err(format!("Codex RPC error: {}", err))
+    } else if let Some(res) = msg.result {
+        Ok(res)
+    } else {
+        Err("Codex returned empty RPC payload".to_string())
+    };
+    Some((id_num, outcome))
+}
+
 fn window_meta(mins: Option<i64>, fallback_window: &str, fallback_name: &str) -> (String, String) {
     match mins {
         Some(m) if m >= 9000 => ("weekly".to_string(), "Weekly Limit Remaining".to_string()),
-        Some(m) if (240..=360).contains(&m) => {
+        Some(m) if (285..=315).contains(&m) => {
             ("5h".to_string(), "Five Hour Limit Remaining".to_string())
         }
         Some(m) if m > 0 && m % 60 == 0 => {
@@ -475,16 +490,22 @@ fn snapshot_to_group(key: &str, snap: &RateLimitSnapshot) -> QuotaGroup {
             "5h",
             "Five Hour Limit Remaining",
         );
-        let rem = (1.0 - (primary.used_percent as f64 / 100.0)).clamp(0.0, 1.0);
+        let reading = primary
+            .used_percent
+            .filter(|v| v.is_finite())
+            .map(|u| (1.0 - (u / 100.0)).clamp(0.0, 1.0));
+        let is_long_window = QuotaBucket::classify_long_window(&win, &name);
         buckets.push(QuotaBucket {
             id: format!("{}-{}", slug, win),
             name,
             description: None,
             window: win,
-            remaining_fraction: rem,
+            remaining_fraction: reading.unwrap_or(0.0),
             reset_time: epoch_to_rfc3339(primary.resets_at),
             expired: false,
-            unknown: false,
+            unknown: reading.is_none(),
+            stale: false,
+            is_long_window,
         });
     }
 
@@ -494,16 +515,22 @@ fn snapshot_to_group(key: &str, snap: &RateLimitSnapshot) -> QuotaGroup {
             "weekly",
             "Weekly Limit Remaining",
         );
-        let rem = (1.0 - (secondary.used_percent as f64 / 100.0)).clamp(0.0, 1.0);
+        let reading = secondary
+            .used_percent
+            .filter(|v| v.is_finite())
+            .map(|u| (1.0 - (u / 100.0)).clamp(0.0, 1.0));
+        let is_long_window = QuotaBucket::classify_long_window(&win, &name);
         buckets.push(QuotaBucket {
             id: format!("{}-{}", slug, win),
             name,
             description: None,
             window: win,
-            remaining_fraction: rem,
+            remaining_fraction: reading.unwrap_or(0.0),
             reset_time: epoch_to_rfc3339(secondary.resets_at),
             expired: false,
-            unknown: false,
+            unknown: reading.is_none(),
+            stale: false,
+            is_long_window,
         });
     }
 
@@ -711,6 +738,51 @@ mod tests {
         assert!((grp.buckets[0].remaining_fraction - 0.85).abs() < 0.001);
         assert_eq!(grp.buckets[1].id, "codex-weekly");
         assert!((grp.buckets[1].remaining_fraction - 0.55).abs() < 0.001);
+    }
+
+    #[test]
+    fn float_and_null_used_percent_do_not_fail_payload() {
+        let fixture = r#"{
+            "rateLimits": {
+                "limitId": "codex",
+                "primary": { "usedPercent": 12.5, "windowDurationMins": 300 },
+                "secondary": { "usedPercent": null, "windowDurationMins": 10080 }
+            }
+        }"#;
+        let parsed: RateLimitsResponse = serde_json::from_str(fixture).unwrap();
+        let grp = snapshot_to_group("codex", &parsed.rate_limits.unwrap());
+        assert_eq!(grp.buckets.len(), 2);
+        assert!(!grp.buckets[0].unknown);
+        assert!((grp.buckets[0].remaining_fraction - 0.875).abs() < 0.001);
+        assert!(grp.buckets[1].unknown);
+        assert!(!grp.buckets[1].has_reading());
+    }
+
+    #[test]
+    fn window_meta_distinguishes_4h_5h_6h_weekly_and_minutes() {
+        assert_eq!(window_meta(Some(240), "5h", "x").0, "4h");
+        assert_eq!(window_meta(Some(300), "5h", "x").0, "5h");
+        assert_eq!(window_meta(Some(360), "5h", "x").0, "6h");
+        assert_eq!(window_meta(Some(10080), "weekly", "x").0, "weekly");
+        assert_eq!(window_meta(Some(45), "5h", "x").0, "45m");
+        assert_eq!(window_meta(None, "5h", "fallback").0, "5h");
+    }
+
+    #[test]
+    fn rpc_response_routing_ignores_server_requests_with_method() {
+        let req: RpcResponse =
+            serde_json::from_str(r#"{"id": 1, "method": "server/ping", "params": {}}"#).unwrap();
+        assert!(extract_rpc_response_outcome(req).is_none());
+
+        let ok: RpcResponse = serde_json::from_str(r#"{"id": 2, "result": {"ok": true}}"#).unwrap();
+        let (id, outcome) = extract_rpc_response_outcome(ok).unwrap();
+        assert_eq!(id, 2);
+        assert!(outcome.is_ok());
+
+        let err: RpcResponse = serde_json::from_str(r#"{"id": 3, "error": {"code": -1}}"#).unwrap();
+        let (id, outcome) = extract_rpc_response_outcome(err).unwrap();
+        assert_eq!(id, 3);
+        assert!(outcome.is_err());
     }
 
     #[tokio::test]

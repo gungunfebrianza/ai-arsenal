@@ -17,6 +17,10 @@ export class ErrorBoundary extends React.Component<
     return { error: error instanceof Error ? error : new Error(String(error)) };
   }
 
+  componentDidCatch(error: Error, info: React.ErrorInfo) {
+    console.error("[AI Arsenal ErrorBoundary]", error, info.componentStack);
+  }
+
   copyDetails = async () => {
     const { error } = this.state;
     try {

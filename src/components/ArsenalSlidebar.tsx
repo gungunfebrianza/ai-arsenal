@@ -84,7 +84,7 @@ export const ArsenalSlidebar: React.FC<ArsenalSlidebarProps> = React.memo(
     const isWarnHealth =
       hasAlertThreshold && healthPct > critPct && healthPct <= warnPct;
     const baseAccent =
-      accentColor ?? getHealthColor(healthRatio, warnPct || 50, critPct || 20);
+      accentColor ?? getHealthColor(healthRatio, warnPct || 20, critPct || 10);
     const activeColor = isLowHealth ? "var(--red)" : baseAccent;
 
     const trackRef = useRef<HTMLDivElement>(null);

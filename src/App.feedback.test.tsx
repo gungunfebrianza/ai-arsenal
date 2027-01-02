@@ -463,3 +463,37 @@ describe("EXT-030: Vault editor keeps input when a save fails", () => {
     expect(backend.state.manualServices[0].id).toBe(svc.id);
   });
 });
+
+describe("EXT-038: API-balance error cards expose valid actions", () => {
+  it("hides Copy CLI cmd, shows API Key Settings, and hides DeepSeek via patch_settings", async () => {
+    backend.state.providers.push({
+      id: "deepseek-api",
+      name: "DeepSeek API",
+      kind: "api_balance",
+      status: "error",
+      badge: "HTTP 401",
+      sourceLabel: "Official DeepSeek balance API",
+      error: "HTTP 401: Unauthorized",
+      description: null,
+      accentColor: "#3b82f6",
+      groups: [],
+      metrics: [],
+      dailyActivity: [],
+      updatedAt: new Date().toISOString(),
+    });
+    await renderApp();
+
+    const panels = Array.from(container.querySelectorAll(".provider-panel"));
+    const dsPanel = panels.find((el) => el.textContent?.includes("DeepSeek API"));
+    expect(dsPanel).toBeDefined();
+    expect(dsPanel!.textContent).not.toContain("Copy CLI cmd");
+    expect(dsPanel!.textContent).toContain("API Key Settings");
+
+    const hideBtn = Array.from(dsPanel!.querySelectorAll("button")).find(
+      (b) => norm(b.textContent ?? "") === "Hide",
+    );
+    expect(hideBtn).toBeDefined();
+    await click(hideBtn!);
+    expect(backend.state.settings.hiddenProviders).toContain("deepseek-api");
+  });
+});

@@ -1,10 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import {
-  createDemoHistory,
-  createDemoPayload,
-  isBrowserDemoMode,
-} from "./demoData";
 import type {
   AppSettings,
   BackupPreview,
@@ -16,25 +11,37 @@ import type {
   PathValidationResult,
 } from "./types";
 
-export const EVENT_STATE_UPDATED = "arsenal://state-updated";
-export const EVENT_VISIBILITY_CHANGED = "arsenal://visibility";
+const EVENT_STATE_UPDATED = "arsenal://state-updated";
+const EVENT_VISIBILITY_CHANGED = "arsenal://visibility";
+
+function isBrowserDemoMode(): boolean {
+  if (typeof window === "undefined") return false;
+  const hasTauri = Boolean(
+    (window as unknown as { __TAURI_INTERNALS__?: unknown })
+      .__TAURI_INTERNALS__,
+  );
+  if (hasTauri) return false;
+  return new URLSearchParams(window.location.search).get("demo") === "1";
+}
 
 let demoState: DashboardPayload | null = null;
-function getDemoState(): DashboardPayload {
+async function getDemoState(): Promise<DashboardPayload> {
   if (!demoState) {
+    // Lazy-loaded so demo fixtures never ship in the main Tauri runtime chunk (EXT-019)
+    const { createDemoPayload } = await import("./demoData");
     demoState = createDemoPayload();
   }
   return demoState;
 }
 
 export async function getDashboardState(): Promise<DashboardPayload> {
-  if (isBrowserDemoMode()) return structuredClone(getDemoState());
+  if (isBrowserDemoMode()) return structuredClone(await getDemoState());
   return invoke<DashboardPayload>("get_dashboard_state");
 }
 
 export async function refreshNow(): Promise<DashboardPayload> {
   if (isBrowserDemoMode()) {
-    const s = getDemoState();
+    const s = await getDemoState();
     s.revision += 1;
     s.lastPollAt = new Date().toISOString();
     return structuredClone(s);
@@ -46,7 +53,7 @@ export async function refreshProvider(
   providerId: string,
 ): Promise<DashboardPayload> {
   if (isBrowserDemoMode()) {
-    const s = getDemoState();
+    const s = await getDemoState();
     s.revision += 1;
     s.lastPollAt = new Date().toISOString();
     return structuredClone(s);
@@ -82,7 +89,7 @@ export async function snoozeAlerts(
   hours: number | null,
 ): Promise<DashboardPayload> {
   if (isBrowserDemoMode()) {
-    const s = getDemoState();
+    const s = await getDemoState();
     s.revision += 1;
     s.settings.snoozeUntil =
       hours && hours > 0
@@ -102,7 +109,7 @@ export async function patchSettings(
   patch: Partial<AppSettings>,
 ): Promise<DashboardPayload> {
   if (isBrowserDemoMode()) {
-    const s = getDemoState();
+    const s = await getDemoState();
     s.revision += 1;
     s.settings = { ...s.settings, ...patch };
     return structuredClone(s);
@@ -112,7 +119,7 @@ export async function patchSettings(
 
 export async function setAutostart(enabled: boolean): Promise<DashboardPayload> {
   if (isBrowserDemoMode()) {
-    const s = getDemoState();
+    const s = await getDemoState();
     s.revision += 1;
     s.autostartEnabled = enabled;
     return structuredClone(s);
@@ -124,7 +131,7 @@ export async function upsertManualService(
   input: ManualServiceInput,
 ): Promise<DashboardPayload> {
   if (isBrowserDemoMode()) {
-    const s = getDemoState();
+    const s = await getDemoState();
     const now = new Date().toISOString();
     s.revision += 1;
     if (input.id) {
@@ -171,7 +178,7 @@ export async function updateManualServiceValue(
   currentValue: number,
 ): Promise<DashboardPayload> {
   if (isBrowserDemoMode()) {
-    const s = getDemoState();
+    const s = await getDemoState();
     s.revision += 1;
     s.manualServices = s.manualServices.map((m) =>
       m.id === id
@@ -190,7 +197,7 @@ export async function renewManualService(
   id: string,
 ): Promise<DashboardPayload> {
   if (isBrowserDemoMode()) {
-    const s = getDemoState();
+    const s = await getDemoState();
     s.revision += 1;
     s.manualServices = s.manualServices.map((m) => {
       if (m.id !== id) return m;
@@ -214,13 +221,16 @@ export async function getBucketHistory(
   bucketId: string,
   hours: number,
 ): Promise<HistoryPoint[]> {
-  if (isBrowserDemoMode()) return createDemoHistory(bucketId, hours);
+  if (isBrowserDemoMode()) {
+    const { createDemoHistory } = await import("./demoData");
+    return createDemoHistory(bucketId, hours);
+  }
   return invoke<HistoryPoint[]>("get_bucket_history", { bucketId, hours });
 }
 
 export async function dismissNotices(): Promise<DashboardPayload> {
   if (isBrowserDemoMode()) {
-    const s = getDemoState();
+    const s = await getDemoState();
     s.revision += 1;
     s.notices = [];
     return structuredClone(s);
@@ -232,7 +242,7 @@ export async function reorderManualServices(
   orderedIds: string[],
 ): Promise<DashboardPayload> {
   if (isBrowserDemoMode()) {
-    const s = getDemoState();
+    const s = await getDemoState();
     s.revision += 1;
     const map = new Map(s.manualServices.map((m) => [m.id, m]));
     s.manualServices = orderedIds
@@ -247,7 +257,7 @@ export async function deleteManualService(
   id: string,
 ): Promise<DashboardPayload> {
   if (isBrowserDemoMode()) {
-    const s = getDemoState();
+    const s = await getDemoState();
     s.revision += 1;
     s.manualServices = s.manualServices.filter((m) => m.id !== id);
     return structuredClone(s);
@@ -260,7 +270,7 @@ export async function restoreManualService(
   index: number,
 ): Promise<DashboardPayload> {
   if (isBrowserDemoMode()) {
-    const s = getDemoState();
+    const s = await getDemoState();
     s.revision += 1;
     if (!s.manualServices.some((m) => m.id === service.id)) {
       const next = [...s.manualServices];
@@ -277,7 +287,7 @@ export async function setLiveApiKey(
   apiKey: string,
 ): Promise<DashboardPayload> {
   if (isBrowserDemoMode()) {
-    const s = getDemoState();
+    const s = await getDemoState();
     s.revision += 1;
     if (provider === "deepseek") {
       s.hasDeepseekApiKey = apiKey.trim().length > 0;
@@ -294,7 +304,7 @@ export async function setManualApiKey(
   apiKey: string,
 ): Promise<DashboardPayload> {
   if (isBrowserDemoMode()) {
-    const s = getDemoState();
+    const s = await getDemoState();
     s.revision += 1;
     s.manualServices = s.manualServices.map((m) =>
       m.id === serviceId
@@ -310,7 +320,7 @@ export async function syncManualServiceNow(
   serviceId: string,
 ): Promise<DashboardPayload> {
   if (isBrowserDemoMode()) {
-    const s = getDemoState();
+    const s = await getDemoState();
     s.revision += 1;
     return structuredClone(s);
   }
@@ -319,7 +329,7 @@ export async function syncManualServiceNow(
 
 export async function exportBackupJson(): Promise<string> {
   if (isBrowserDemoMode()) {
-    const s = getDemoState();
+    const s = await getDemoState();
     return JSON.stringify(
       { version: 1, settings: s.settings, manualServices: s.manualServices },
       null,
@@ -340,7 +350,7 @@ export async function previewBackupJson(
   jsonText: string,
 ): Promise<BackupPreview> {
   if (isBrowserDemoMode()) {
-    const s = getDemoState();
+    const s = await getDemoState();
     const backup = JSON.parse(jsonText) as {
       exportedAt?: string;
       settings?: Partial<AppSettings>;
@@ -371,14 +381,14 @@ export async function previewBackupJson(
 }
 
 export async function undoBackupImport(): Promise<DashboardPayload> {
-  if (isBrowserDemoMode()) return structuredClone(getDemoState());
+  if (isBrowserDemoMode()) return structuredClone(await getDemoState());
   return invoke<DashboardPayload>("undo_backup_import");
 }
 
 export async function importBackupJson(
   jsonText: string,
 ): Promise<DashboardPayload> {
-  if (isBrowserDemoMode()) return structuredClone(getDemoState());
+  if (isBrowserDemoMode()) return structuredClone(await getDemoState());
   return invoke<DashboardPayload>("import_backup_json", { jsonText });
 }
 
@@ -386,7 +396,7 @@ export async function setClaudeBridge(
   enabled: boolean,
 ): Promise<DashboardPayload> {
   if (isBrowserDemoMode()) {
-    const s = getDemoState();
+    const s = await getDemoState();
     s.revision += 1;
     s.claudeBridgeInstalled = enabled;
     return structuredClone(s);
@@ -395,12 +405,12 @@ export async function setClaudeBridge(
 }
 
 export async function clearUsageHistory(): Promise<DashboardPayload> {
-  if (isBrowserDemoMode()) return structuredClone(getDemoState());
+  if (isBrowserDemoMode()) return structuredClone(await getDemoState());
   return invoke<DashboardPayload>("clear_usage_history");
 }
 
 export async function restoreUsageHistory(): Promise<DashboardPayload> {
-  if (isBrowserDemoMode()) return structuredClone(getDemoState());
+  if (isBrowserDemoMode()) return structuredClone(await getDemoState());
   return invoke<DashboardPayload>("restore_usage_history");
 }
 
