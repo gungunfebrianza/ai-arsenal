@@ -12,9 +12,8 @@
 ![Windows 11](https://img.shields.io/badge/Windows-11%20Acrylic%20%2F%20Win10-0078D6?style=flat-square&logo=windows&logoColor=white)
 ![macOS](https://img.shields.io/badge/macOS-12%2B%20Apple%20Silicon%20%2F%20Intel-000000?style=flat-square&logo=apple&logoColor=white)
 ![Linux](https://img.shields.io/badge/Linux-Builds%20from%20Source-FCC624?style=flat-square&logo=linux&logoColor=black)
-![Themes](https://img.shields.io/badge/Themes-5%20Skins%20%2B%20Cyber-EC4899?style=flat-square)
-![Tests](https://img.shields.io/badge/Tests-82%20Passing-10B981?style=flat-square)
-![Audit](https://img.shields.io/badge/npm%20audit-0%20vulnerabilities-10B981?style=flat-square)
+![Themes](https://img.shields.io/badge/Themes-5%20Skins-EC4899?style=flat-square)
+![Tests](https://img.shields.io/badge/Tests-129%20Passing-10B981?style=flat-square)
 
 **Never let unused AI credits expire or hit a wall mid-flow again.**
 A razor-sharp native Windows system tray & macOS menu bar cockpit for **Antigravity**, **OpenAI Codex**, **Claude Code**, **live DeepSeek / OpenRouter API balances**, and your **AI Credit Vault** (**Google Flow**, **Higgsfield AI**, **Claude / OpenAI / Gemini API balances**, **Cursor**, **Midjourney**).
@@ -133,12 +132,12 @@ A razor-sharp native Windows system tray & macOS menu bar cockpit for **Antigrav
 | Provider | Data Source | What It Tracks | Refresh Strategy |
 | :--- | :--- | :--- | :--- |
 | **Google Antigravity** | Official `agy usage --json` CLI (auto-discovered on Windows & macOS) | **Gemini Models** (`5h` & `weekly`) + **Partner Models** (`5h` & `weekly`), reset timers, burn rate & interactive sparklines | Concurrent background poll (30s–10m) |
-| **OpenAI Codex** | Persistent official `codex app-server --stdio` JSON-RPC (`account/rateLimits/read`) | ChatGPT plan tier, **5-hour** & **weekly** remaining %, reset countdowns, credits & stderr diagnostics | Persistent background reader (`<50ms` reads, clean shutdown) |
-| **Claude Code** | Incremental `~/.claude/projects/**/*.jsonl` scanner + PID-safe `statusline-toolkit` bridge | Deduplicated **5h & 7d** tokens/turns, **7-Day Activity Bars**, active model, context %, session cost & exact **Anthropic 5h/7d %** | Incremental byte-offset cache + native **FSEvents / ReadDirectoryChangesW** watcher (`<200ms`) |
-| **DeepSeek API** *(Optional)* | Official `GET https://api.deepseek.com/user/balance` (local API key) | Live USD/CNY balance, topped-up vs. granted credits & availability status | Concurrent `tokio::join!` poll alongside live CLIs |
-| **OpenRouter** *(Optional)* | Official `GET https://openrouter.ai/api/v1/credits` (local API key) | Exact remaining USD credits, total spend & remaining bar | Concurrent `tokio::join!` poll alongside live CLIs |
+| **OpenAI Codex** | Persistent official `codex app-server --stdio` JSON-RPC (`account/rateLimits/read`) | ChatGPT plan tier, **5-hour** & **weekly** remaining %, reset countdowns, credits & stderr diagnostics | Persistent background reader (clean shutdown on quit or hide) |
+| **Claude Code** | Incremental `~/.claude/projects/**/*.jsonl` scanner + PID-safe `statusline-toolkit` bridge | Deduplicated **5h & 7d** tokens/turns, **7-Day Activity Bars**, active model, context %, session cost & exact **Anthropic 5h/7d %** | Incremental byte-offset cache + native **FSEvents / ReadDirectoryChangesW / inotify** watcher (debounced 250ms, min 1s) |
+| **DeepSeek API** *(Optional)* | Official `GET https://api.deepseek.com/user/balance` (opt-in HTTPS with local API key) | Live USD/CNY balance, topped-up vs. granted credits & availability status | Shared balance client with failure backoff & 120s minimum cadence |
+| **OpenRouter** *(Optional)* | Official `GET https://openrouter.ai/api/v1/credits` (opt-in HTTPS with local API key) | Exact remaining USD credits, total spend & remaining bar | Shared balance client with failure backoff & 120s minimum cadence |
 
-- **Zero-Scroll Bento / Detailed HUD + Compact Mini HUD (`Ctrl+M`)**: Flip between paired Bento cards, full 20-segment Detailed cards, or a sleek **`440×196` Mini HUD** cockpit strip pinned in the corner of your screen.
+- **Zero-Scroll Bento / Detailed HUD + Compact Mini HUD (`Ctrl+M`)**: Flip between paired Bento cards, full 20-segment Detailed cards, or a sleek **`440×196` (or `440×256` with 4+ providers) Mini HUD** cockpit strip pinned in the corner of your screen.
 - **Tactical Agent Advisor**: Live routing bar that surfaces expiring Vault/weekly credits (**`BURN FIRST`**), hot burn rates (**`SWITCH TO`**), or strongest healthy reserve (**`OPTIMAL`**).
 - **Interactive Sparklines & 7-Day History**: Hover any sparkline to read the exact `%` and time. Expand a card for its **24h / 3d / 7d** history.
 - **Last Good Reading**: When a provider can't be reached, its last numbers stay on screen, dimmed and dated, instead of disappearing.
@@ -170,10 +169,20 @@ Track every paid AI subscription, video credit pack, and prepaid API wallet in o
 
 | Engineering Layer | How AI Arsenal Stays Fast, Safe & Bulletproof |
 | :--- | :--- |
-| **Zero Idle Wakeups** | Native **ReadDirectoryChangesW** / **FSEvents** watcher; CSS animations pause via `.is-window-hidden` and clock ticks drop to `0` while hidden in the tray |
+| **Low Idle Overhead** | Native **ReadDirectoryChangesW** / **FSEvents** / **inotify** watcher (debounced); CSS animations pause via `.is-window-hidden` and UI clock ticks drop to `0` while hidden in the tray; background CLI polling backs off 2× while hidden |
 | **60× Lighter Bento Renders** | `useSyncExternalStore` quantizes compact Bento countdowns & timelines to 60s, while memoized `ManualServiceCard` isolates 60fps slider drags to a single card |
-| **Security Hardened** | Direct Win32 `ShellExecuteW` URL launching (zero `cmd.exe` injection risk); backup exports automatically redact local DeepSeek/OpenRouter API keys while imports preserve them |
-| **Crash-Safe Storage** | Unique temp staging + `sync_all()` + atomic rename with Defender lock retries, rolling `.bak` snapshots, corrupt-file quarantine, row-by-row Vault recovery, backup import preview with Undo, and persisted alert/reminder/check-in state |
+| **Privacy & Security** | Local-first by default; outbound HTTPS requests only go to DeepSeek / OpenRouter when you explicitly configure an API key. Strict Tauri CSP, direct Win32 `ShellExecuteW` URL launching, OS Keychain / DPAPI / Secret Service key storage, and backup redaction |
+| **Crash-Safe Storage** | Unique temp staging + `sync_all()` + atomic rename with Defender lock retries, rolling `.bak` snapshots, corrupt-file quarantine, row-by-row Vault recovery, backup import preview with Undo, rotating diagnostic log (`ai-arsenal.log`), and persisted alert/reminder/check-in state |
+
+### Platform Matrix
+
+| Capability | macOS 12+ | Windows 10 / 11 | Linux (GNOME / KDE) |
+| :--- | :--- | :--- | :--- |
+| **Tray / Menu Bar** | Native menu bar + text (`Icon + %` / `Multi`) | System tray icon + 127-char tooltip | AppIndicator tray + top-bar text (GNOME lacks tray rect; anchored top-right) |
+| **Window Chrome** | Translucent CSS + Accessory policy (no Dock icon) | Win11 rounded corners + optional DWM Acrylic | GTK/WebKitGTK (auto NVIDIA DMABUF workaround) |
+| **API Key Storage** | macOS Keychain (`/usr/bin/security`) | Native Win32 DPAPI (`crypt32.dll`) | Desktop keyring over D-Bus Secret Service |
+| **Audio Alerts** | Synthesized WAV via `afplay` (honors volume) | Synthesized WAV via `winmm` (system alias ignores volume) | `pw-play` / `paplay` / `aplay` |
+| **CI Coverage** | `macos-latest` (tests, clippy, build) | `windows-latest` (tests, clippy, build) | `ubuntu-latest` (tests, clippy, build) |
 
 ---
 
@@ -337,9 +346,12 @@ ai-arsenal/
         │   ├── mod.rs              # UsageProvider trait, .cmd/.bat runner & CLI discovery
         │   ├── antigravity.rs      # Official `agy usage --json` monitor
         │   ├── codex.rs            # Persistent `codex app-server` JSON-RPC client
-        │   ├── claude.rs           # Incremental JSONL dedup + NTFS-safe statusline bridge
-        │   ├── linux_secrets.rs        # API keys in GNOME Keyring / KWallet
-        │   └── balances.rs         # Concurrent live DeepSeek & OpenRouter balance APIs
+        │   ├── claude.rs           # Incremental JSONL dedup + managed statusline bridge
+        │   ├── linux_secrets.rs    # API keys in GNOME Keyring / KWallet (with backoff)
+        │   ├── manual_sync.rs      # OS credential store + unified balance REST client
+        │   └── balances.rs         # Live DeepSeek & OpenRouter balance cards
+        ├── logging.rs              # Rotating diagnostic file logger (`ai-arsenal.log`)
+        ├── models.rs               # Shared DTOs, provider catalog & settings defaults
         ├── monitor.rs              # Native OS watcher, 72h/24h/hourly alerts & check-in nudges
         ├── sound.rs                # Zero-dependency PCM16 synth (winmm / afplay / pw-play)
         ├── storage.rs              # Crash-safe atomic storage + .bak recovery
