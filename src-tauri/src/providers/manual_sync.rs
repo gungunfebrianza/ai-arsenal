@@ -187,6 +187,28 @@ mod win_dpapi {
     }
 }
 
+/// Moves `tmp` over `path`, retrying briefly when something (an antivirus scan, the
+/// indexer) holds the file. The old key file is never removed first, so a failed save
+/// leaves the previous key in place.
+#[cfg(any(target_os = "windows", test))]
+fn replace_key_file(tmp: &std::path::Path, path: &std::path::Path) -> Result<(), String> {
+    let mut last_err = None;
+    for attempt in 0..4u64 {
+        match std::fs::rename(tmp, path) {
+            Ok(()) => return Ok(()),
+            Err(e) => last_err = Some(e),
+        }
+        if attempt < 3 {
+            std::thread::sleep(std::time::Duration::from_millis(15 * (attempt + 1)));
+        }
+    }
+    let _ = std::fs::remove_file(tmp);
+    Err(format!(
+        "Failed committing encrypted API key: {}",
+        last_err.map(|e| e.to_string()).unwrap_or_default()
+    ))
+}
+
 /// Stores an API key securely in the OS credential store (macOS Keychain / native Windows DPAPI).
 /// Passing an empty string removes any stored key for `service_id`.
 pub fn store_api_key(service_id: &str, api_key: &str) -> Result<bool, String> {
@@ -245,13 +267,7 @@ pub fn store_api_key(service_id: &str, api_key: &str) -> Result<bool, String> {
         let tmp = path.with_extension(format!("dpapi.{}.tmp", std::process::id()));
         std::fs::write(&tmp, &encrypted)
             .map_err(|e| format!("Failed writing encrypted API key: {}", e))?;
-        if std::fs::rename(&tmp, &path).is_err() {
-            let _ = std::fs::remove_file(&path);
-            if let Err(e) = std::fs::rename(&tmp, &path) {
-                let _ = std::fs::remove_file(&tmp);
-                return Err(format!("Failed committing encrypted API key: {}", e));
-            }
-        }
+        replace_key_file(&tmp, &path)?;
         if let Ok(mut cache) = key_cache().lock() {
             cache.insert(service_id.to_string(), Some(trimmed.to_string()));
         }
@@ -543,6 +559,26 @@ mod tests {
         let reading = super::parse_deepseek_balance(&both).unwrap();
         assert_eq!(reading.remaining, 12.0);
         assert_eq!(reading.currency, None);
+    }
+
+    #[test]
+    fn failed_key_file_replace_keeps_the_old_key() {
+        let dir = std::env::temp_dir().join(format!("ai-arsenal-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = dir.join("card.dpapi");
+        std::fs::write(&key, "old").unwrap();
+
+        // The new file can't be moved into place (here: it was never written)
+        let missing_tmp = dir.join("card.dpapi.1.tmp");
+        assert!(super::replace_key_file(&missing_tmp, &key).is_err());
+        assert_eq!(std::fs::read_to_string(&key).unwrap(), "old");
+
+        let tmp = dir.join("card.dpapi.2.tmp");
+        std::fs::write(&tmp, "new").unwrap();
+        super::replace_key_file(&tmp, &key).unwrap();
+        assert_eq!(std::fs::read_to_string(&key).unwrap(), "new");
+        assert!(!tmp.exists());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[cfg(target_os = "windows")]

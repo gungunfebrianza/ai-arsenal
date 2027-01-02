@@ -72,10 +72,12 @@ pub struct TrayMenuHandles {
     pub snooze_item: Option<CheckMenuItem<Wry>>,
 }
 
+#[derive(Clone)]
 pub struct ImportUndo {
     pub settings: AppSettings,
     pub services: Vec<ManualService>,
-    /// The Vault as imported, to detect later edits that an undo would discard
+    /// Settings and Vault as imported, to detect later edits that an undo would discard
+    pub imported_settings: AppSettings,
     pub imported_services: Vec<ManualService>,
 }
 
@@ -2043,10 +2045,16 @@ pub fn schedule_key_cleanup(app: &AppHandle, service_ids: Vec<String>) {
 pub async fn purge_deleted_service_keys(app: &AppHandle, after_restart: bool) {
     let state = app.state::<AppState>();
     let _write_guard = state.write_lock.lock().await;
-    let (storage, live_ids) = {
+    let (storage, live_ids, undoable_ids) = {
         let guard = state.inner.lock().await;
         let ids: HashSet<String> = guard.manual_services.iter().map(|s| s.id.clone()).collect();
-        (guard.storage.clone(), ids)
+        // Cards an import undo would bring back; their keys wait until the undo is gone
+        let undoable: HashSet<String> = guard
+            .import_undo
+            .iter()
+            .flat_map(|undo| undo.services.iter().map(|s| s.id.clone()))
+            .collect();
+        (guard.storage.clone(), ids, undoable)
     };
     let pending = storage.load_pending_key_deletes();
     if pending.is_empty() {
@@ -2054,7 +2062,7 @@ pub async fn purge_deleted_service_keys(app: &AppHandle, after_restart: bool) {
     }
     let now_epoch = Utc::now().timestamp();
     let (to_delete, mut keep) =
-        split_pending_key_deletes(pending, &live_ids, now_epoch, after_restart);
+        split_pending_key_deletes(pending, &live_ids, &undoable_ids, now_epoch, after_restart);
     let failed = tokio::task::spawn_blocking(move || {
         to_delete
             .into_iter()
@@ -2069,10 +2077,12 @@ pub async fn purge_deleted_service_keys(app: &AppHandle, after_restart: bool) {
 }
 
 /// Splits pending deletions into keys to remove now and entries to keep waiting.
-/// Cards that were restored drop out of both.
+/// Cards that were restored drop out of both. Cards an import undo can still restore
+/// keep waiting; `after_restart` deletes them too, since the undo doesn't survive a restart.
 fn split_pending_key_deletes(
     pending: HashMap<String, i64>,
     live_ids: &HashSet<String>,
+    undoable_ids: &HashSet<String>,
     now_epoch: i64,
     after_restart: bool,
 ) -> (Vec<String>, HashMap<String, i64>) {
@@ -2082,7 +2092,7 @@ fn split_pending_key_deletes(
         if live_ids.contains(&id) {
             continue;
         }
-        if after_restart || due <= now_epoch {
+        if after_restart || (due <= now_epoch && !undoable_ids.contains(&id)) {
             to_delete.push(id);
         } else {
             keep.insert(id, due);
@@ -2728,12 +2738,32 @@ mod tests {
             ("restored".to_string(), 100),
         ]);
         let live = HashSet::from(["restored".to_string()]);
-        let (delete, keep) = split_pending_key_deletes(pending.clone(), &live, 200, false);
+        let none = HashSet::new();
+        let (delete, keep) = split_pending_key_deletes(pending.clone(), &live, &none, 200, false);
         assert_eq!(delete, ["due"]);
         assert_eq!(keep.keys().collect::<Vec<_>>(), ["waiting"]);
-        let (mut delete, keep) = split_pending_key_deletes(pending, &live, 200, true);
+        let (mut delete, keep) = split_pending_key_deletes(pending, &live, &none, 200, true);
         delete.sort();
         assert_eq!(delete, ["due", "waiting"]);
+        assert!(keep.is_empty());
+    }
+
+    #[test]
+    fn keys_an_import_undo_can_restore_outlive_the_grace_period() {
+        let pending = HashMap::from([
+            ("dropped-by-import".to_string(), 100),
+            ("deleted".to_string(), 100),
+        ]);
+        let undoable = HashSet::from(["dropped-by-import".to_string()]);
+        let (delete, keep) =
+            split_pending_key_deletes(pending.clone(), &HashSet::new(), &undoable, 200, false);
+        assert_eq!(delete, ["deleted"]);
+        assert_eq!(keep.get("dropped-by-import"), Some(&100));
+        // After a restart the undo is gone, so the key goes too
+        let (mut delete, keep) =
+            split_pending_key_deletes(pending, &HashSet::new(), &undoable, 200, true);
+        delete.sort();
+        assert_eq!(delete, ["deleted", "dropped-by-import"]);
         assert!(keep.is_empty());
     }
 

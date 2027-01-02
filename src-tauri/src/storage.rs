@@ -278,19 +278,36 @@ impl AppStorage {
                 return (parsed, None);
             }
             if let Ok(serde_json::Value::Object(fields)) = serde_json::from_str(&raw) {
-                let (settings, reset) = merge_readable_settings(fields);
+                let backup = match fs::read_to_string(Self::backup_path(&path))
+                    .ok()
+                    .and_then(|bak| serde_json::from_str(&bak).ok())
+                {
+                    Some(serde_json::Value::Object(bak_fields)) => bak_fields,
+                    _ => serde_json::Map::new(),
+                };
+                let (settings, restored, reset) = merge_readable_settings(fields, &backup);
                 let _ = fs::copy(&path, Self::stamped_sibling(&path, "corrupt"));
-                let _ = self.save_settings(&settings);
-                let notice = (!reset.is_empty()).then(|| {
-                    format!(
-                        "Some settings were unreadable and went back to defaults: {}.",
-                        reset.join(", ")
-                    )
-                });
+                // The damaged file must not replace the backup we just recovered from
+                let _ = self.save_repaired(&path, &settings);
+                let mut parts = Vec::new();
+                if !restored.is_empty() {
+                    parts.push(format!("restored from the backup: {}", restored.join(", ")));
+                }
+                if !reset.is_empty() {
+                    parts.push(format!("went back to defaults: {}", reset.join(", ")));
+                }
+                let notice = (!parts.is_empty())
+                    .then(|| format!("Some settings were unreadable and {}.", parts.join("; ")));
                 return (settings, notice);
             }
         }
         (Self::load_json_with_recovery(&path, true), None)
+    }
+
+    /// Saves a repaired file without rotating `.bak`, which still holds the last good copy.
+    fn save_repaired<T: serde::Serialize>(&self, path: &Path, value: &T) -> Result<(), String> {
+        let _guard = self.io_state.lock().unwrap_or_else(|e| e.into_inner());
+        Self::write_json_atomic(path, value, true, false)
     }
 
     pub fn save_settings(&self, settings: &AppSettings) -> Result<(), String> {
@@ -337,14 +354,15 @@ impl AppStorage {
                         }
                     }
                 }
+                // Repair saves leave `.bak` alone: it is what the bad rows came back from
                 if rejected.is_empty() {
-                    let _ = self.save_manual_services(&services);
+                    let _ = self.save_repaired(&path, &services);
                     return (services, None);
                 }
                 let rejected_path = Self::stamped_sibling(&path, "rejected");
                 // Only drop the bad rows from the live file once they are safely stored
                 if Self::write_json_atomic(&rejected_path, &rejected, true, false).is_ok() {
-                    let _ = self.save_manual_services(&services);
+                    let _ = self.save_repaired(&path, &services);
                 }
                 let notice = format!(
                     "{} Vault card{} could not be read and {} set aside in {}. The other {} loaded normally.",
@@ -818,25 +836,39 @@ fn parse_service_rows(raw: &str) -> Option<Vec<Result<ManualService, serde_json:
 }
 
 /// Applies each saved field on top of the defaults, skipping the ones that don't parse.
+/// Builds settings field by field. A field the primary can't supply is taken from the
+/// backup when the backup has a valid value for it, otherwise it keeps its default.
+/// Returns the settings, the fields restored from the backup, and the fields reset.
 fn merge_readable_settings(
     fields: serde_json::Map<String, serde_json::Value>,
-) -> (AppSettings, Vec<String>) {
+    backup: &serde_json::Map<String, serde_json::Value>,
+) -> (AppSettings, Vec<String>, Vec<String>) {
     let mut settings = AppSettings::default();
+    let mut restored = Vec::new();
     let mut reset = Vec::new();
+    let known = serde_json::to_value(&settings).unwrap_or_default();
+    let try_field = |settings: &AppSettings, key: &str, value: &serde_json::Value| {
+        let mut candidate = serde_json::to_value(settings).ok()?;
+        candidate[key] = value.clone();
+        serde_json::from_value::<AppSettings>(candidate).ok()
+    };
     for (key, value) in fields {
-        let Ok(mut candidate) = serde_json::to_value(&settings) else {
-            continue;
-        };
-        if candidate.get(&key).is_none() {
+        if known.get(&key).is_none() {
             continue;
         }
-        candidate[key.as_str()] = value;
-        match serde_json::from_value(candidate) {
-            Ok(next) => settings = next,
-            Err(_) => reset.push(key),
+        if let Some(next) = try_field(&settings, &key, &value) {
+            settings = next;
+        } else if let Some(next) = backup
+            .get(&key)
+            .and_then(|bak_value| try_field(&settings, &key, bak_value))
+        {
+            settings = next;
+            restored.push(key);
+        } else {
+            reset.push(key);
         }
     }
-    (settings, reset)
+    (settings, restored, reset)
 }
 
 /// Retains at most `max_per_bucket` newest samples for each `bucket_id` while
@@ -1124,6 +1156,81 @@ mod tests {
         assert_eq!(settings.poll_interval_secs, 60);
         assert!(notice.unwrap().contains("pollIntervalSecs"));
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn settings_repair_keeps_the_good_backup_and_restores_bad_fields_from_it() {
+        let (storage, dir) = temp_storage();
+        let good = AppSettings {
+            theme: "cyber".to_string(),
+            poll_interval_secs: 120,
+            ..AppSettings::default()
+        };
+        let mut damaged = serde_json::to_value(AppSettings {
+            theme: "aurora".to_string(),
+            ..AppSettings::default()
+        })
+        .unwrap();
+        damaged["pollIntervalSecs"] = serde_json::json!("fast");
+        damaged["warnThresholdPct"] = serde_json::json!("high");
+        // A backup that is missing one field, as an older version might write
+        let mut bak_value = serde_json::to_value(&good).unwrap();
+        bak_value
+            .as_object_mut()
+            .unwrap()
+            .remove("warnThresholdPct");
+        fs::write(dir.join("settings.json.bak"), bak_value.to_string()).unwrap();
+        let bak_before = fs::read_to_string(dir.join("settings.json.bak")).unwrap();
+        fs::write(dir.join("settings.json"), damaged.to_string()).unwrap();
+
+        let (settings, notice) = storage.load_settings();
+        // Readable fields come from the primary, the bad one from the backup
+        assert_eq!(settings.theme, "aurora");
+        assert_eq!(settings.poll_interval_secs, 120);
+        // Not in the backup either, so it goes back to its default
+        assert_eq!(
+            settings.warn_threshold_pct,
+            AppSettings::default().warn_threshold_pct
+        );
+        let notice = notice.unwrap();
+        assert!(notice.contains("pollIntervalSecs"), "{notice}");
+        assert!(notice.contains("warnThresholdPct"), "{notice}");
+        assert_eq!(
+            fs::read_to_string(dir.join("settings.json.bak")).unwrap(),
+            bak_before,
+            "repairing must not overwrite the good backup"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn vault_repair_does_not_overwrite_the_backup() {
+        for with_unrecoverable_row in [false, true] {
+            let (storage, dir) = temp_storage();
+            let bak = format!("[{}]", service_json("a", "7"));
+            fs::write(dir.join("manual_services.json.bak"), &bak).unwrap();
+            let mut rows = vec![service_json("a", "null"), service_json("b", "3")];
+            if with_unrecoverable_row {
+                rows.push(service_json("c", "\"oops\""));
+            }
+            fs::write(
+                dir.join("manual_services.json"),
+                format!("[{}]", rows.join(",")),
+            )
+            .unwrap();
+
+            let (services, _) = storage.load_manual_services();
+            assert_eq!(services.len(), 2);
+            assert_eq!(
+                fs::read_to_string(dir.join("manual_services.json.bak")).unwrap(),
+                bak,
+                "repairing must not overwrite the good backup"
+            );
+            // The repaired primary is readable on the next launch
+            let (again, notice) = storage.load_manual_services();
+            assert_eq!((again.len(), notice), (2, None));
+            let _ = fs::remove_dir_all(dir);
+        }
     }
 
     #[test]
