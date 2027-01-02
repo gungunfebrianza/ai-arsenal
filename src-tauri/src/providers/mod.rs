@@ -19,14 +19,13 @@ use tokio::process::Command;
 use crate::models::{AppSettings, CliDiagnostic, ProviderSnapshot};
 
 static CACHED_PATH_ENV: OnceLock<StdMutex<Option<OsString>>> = OnceLock::new();
-static CACHED_CLI_BINS: OnceLock<StdMutex<HashMap<(String, Option<String>), PathBuf>>> =
-    OnceLock::new();
+static CACHED_CLI_BINS: OnceLock<StdMutex<HashMap<String, PathBuf>>> = OnceLock::new();
 
 fn path_env_cache() -> &'static StdMutex<Option<OsString>> {
     CACHED_PATH_ENV.get_or_init(|| StdMutex::new(None))
 }
 
-fn cli_bin_cache() -> &'static StdMutex<HashMap<(String, Option<String>), PathBuf>> {
+fn cli_bin_cache() -> &'static StdMutex<HashMap<String, PathBuf>> {
     CACHED_CLI_BINS.get_or_init(|| StdMutex::new(HashMap::new()))
 }
 
@@ -45,7 +44,6 @@ pub fn invalidate_cli_cache() {
 /// Add future live monitors by implementing this trait and registering them in
 /// `build_live_providers`.
 pub trait UsageProvider: Send + Sync {
-    #[allow(dead_code)]
     fn id(&self) -> &'static str;
 
     fn fetch<'a>(
@@ -336,7 +334,7 @@ pub fn resolve_cli_binary(
         return expand_tilde(custom);
     }
 
-    let cache_key = (bin_name.to_string(), None);
+    let cache_key = bin_name.to_string();
     if let Ok(guard) = cli_bin_cache().lock() {
         if let Some(cached) = guard.get(&cache_key) {
             if is_executable_file(cached) {

@@ -117,15 +117,19 @@ fn slugify(input: &str) -> String {
 /// Converts one reported limit. A missing or invalid number becomes "unknown", never 0%.
 fn bucket_from_raw(raw: AgyUsageBucket) -> QuotaBucket {
     let reading = raw.remaining_fraction.filter(|f| f.is_finite());
+    let window = raw.window.unwrap_or_else(|| "custom".to_string());
+    let is_long_window = QuotaBucket::classify_long_window(&window, &raw.name);
     QuotaBucket {
         id: raw.id,
         name: raw.name,
         description: raw.description,
-        window: raw.window.unwrap_or_else(|| "custom".to_string()),
+        window,
         remaining_fraction: reading.unwrap_or(0.0).clamp(0.0, 1.0),
         reset_time: raw.reset_time.filter(|s| !s.trim().is_empty()),
         expired: false,
         unknown: reading.is_none(),
+        stale: false,
+        is_long_window,
     }
 }
 
@@ -149,16 +153,20 @@ fn parse_tsv_fallback(tsv: &str) -> Vec<QuotaGroup> {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
 
-        let window = if bucket_name.to_lowercase().contains("five")
-            || bucket_name.to_lowercase().contains("5")
+        let lower_name = bucket_name.to_lowercase();
+        let window = if lower_name.contains("five")
+            || lower_name.contains("5h")
+            || lower_name.contains("5-hour")
+            || lower_name.contains("5 hour")
         {
             "5h".to_string()
-        } else if bucket_name.to_lowercase().contains("week") {
+        } else if lower_name.contains("week") {
             "weekly".to_string()
         } else {
             "custom".to_string()
         };
 
+        let is_long_window = QuotaBucket::classify_long_window(&window, &bucket_name);
         let bucket = QuotaBucket {
             id: format!("{}-{}", slugify(&group_name), window),
             name: bucket_name,
@@ -168,6 +176,8 @@ fn parse_tsv_fallback(tsv: &str) -> Vec<QuotaGroup> {
             reset_time,
             expired: false,
             unknown: reading.is_none(),
+            stale: false,
+            is_long_window,
         };
 
         if let Some(existing) = groups.iter_mut().find(|g| g.name == group_name) {
@@ -444,6 +454,14 @@ mod tests {
         let groups = parsed.command.unwrap().data.unwrap().groups.unwrap();
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].buckets.as_ref().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn tsv_window_classifier_does_not_misclassify_arbitrary_digit_five() {
+        let tsv = "Burst\t15m Burst Cap\t80%\nGemini\t5-Hour Rolling\t70%\n";
+        let groups = parse_tsv_fallback(tsv);
+        assert_eq!(groups[0].buckets[0].window, "custom");
+        assert_eq!(groups[1].buckets[0].window, "5h");
     }
 
     #[tokio::test]

@@ -15,16 +15,18 @@ use tokio::sync::{mpsc, Mutex, Notify};
 use tokio::task::JoinSet;
 
 use crate::models::{
-    AppSettings, BurnRateStats, CachedSnapshotFile, CliDiagnostic, DashboardPayload,
-    ExpiringQuotaInfo, HistorySample, ManualService, ProviderSnapshot, QuotaBucket,
-    ResetReminderState,
+    default_provider_catalog, AppSettings, BurnRateStats, CachedSnapshotFile, CliDiagnostic,
+    DashboardPayload, ExpiringQuotaInfo, HistorySample, ManualService, ProviderSnapshot,
+    QuotaBucket, ResetReminderState,
 };
 use crate::providers::balances::{
-    apply_balance_peak, fetch_optional_api_balances, LIVE_DEEPSEEK_KEY_ID, LIVE_OPENROUTER_KEY_ID,
+    apply_balance_peak, fetch_optional_api_balances, fetch_single_api_balance,
+    BALANCE_MIN_POLL_SECS, LIVE_DEEPSEEK_KEY_ID, LIVE_OPENROUTER_KEY_ID,
 };
 use crate::providers::claude::{
-    is_bridge_installed, telemetry_file_path, TELEMETRY_FILENAME,
+    is_bridge_installed, telemetry_file_path, upgrade_bridge_plugin_if_outdated, TELEMETRY_FILENAME,
 };
+use crate::providers::codex::shutdown_codex_client;
 use crate::providers::manual_sync::{
     delete_api_key, fetch_manual_api_balance, has_api_key, load_api_key, missing_key_message, store_api_key,
     ApiBalanceReading,
@@ -105,6 +107,8 @@ pub struct SharedInner {
     pub cli_diagnostics: Vec<CliDiagnostic>,
     pub settings: AppSettings,
     pub last_poll_at: Option<String>,
+    /// Tracks the last background API balance poll so rapid CLI ticks obey BALANCE_MIN_POLL_SECS (EXT-031).
+    pub last_balance_poll_at: Option<Instant>,
     pub autostart_enabled_cache: Option<bool>,
     pub claude_bridge_installed_cache: bool,
     pub has_deepseek_api_key_cache: bool,
@@ -138,7 +142,7 @@ pub struct AppState {
     /// the same CLI is never run twice at once
     provider_locks: HashMap<&'static str, Mutex<()>>,
     /// Serializes history, alert and snapshot commits so they reach disk in order
-    commit_lock: Mutex<()>,
+    pub commit_lock: Mutex<()>,
     /// Keeps alert-level saves in order
     alert_save_lock: Mutex<()>,
     /// Suppresses focus-loss auto-hide while a native OS file picker dialog is open
@@ -153,48 +157,17 @@ pub struct AppState {
 }
 
 impl AppState {
+    /// Constructs state purely from local storage files (no OS Keychain, D-Bus, PATH, or
+    /// home-directory probes). Keeps startup non-blocking (EXT-041) and tests hermetic (EXT-048).
     pub fn new(storage: AppStorage) -> Self {
-        let (mut settings, settings_notice) = storage.load_settings();
-        // Auto-migrate any legacy plaintext API keys from settings.json into OS DPAPI / Keychain
-        let mut settings_migrated = false;
-        if let Some(raw_ds) = settings.deepseek_api_key.take() {
-            let trimmed = raw_ds.trim();
-            if !trimmed.is_empty() {
-                if store_api_key(LIVE_DEEPSEEK_KEY_ID, trimmed).is_ok() {
-                    settings_migrated = true;
-                } else {
-                    settings.deepseek_api_key = Some(raw_ds);
-                }
-            } else {
-                settings_migrated = true;
-            }
-        }
-        if let Some(raw_or) = settings.openrouter_api_key.take() {
-            let trimmed = raw_or.trim();
-            if !trimmed.is_empty() {
-                if store_api_key(LIVE_OPENROUTER_KEY_ID, trimmed).is_ok() {
-                    settings_migrated = true;
-                } else {
-                    settings.openrouter_api_key = Some(raw_or);
-                }
-            } else {
-                settings_migrated = true;
-            }
-        }
-        if settings_migrated {
-            let _ = storage.save_settings(&settings);
-        }
-
-        let has_deepseek_api_key_cache =
-            has_api_key(LIVE_DEEPSEEK_KEY_ID) || settings.deepseek_api_key.is_some();
-        let has_openrouter_api_key_cache =
-            has_api_key(LIVE_OPENROUTER_KEY_ID) || settings.openrouter_api_key.is_some();
+        let (settings, settings_notice) = storage.load_settings();
+        let has_deepseek_api_key_cache = settings.deepseek_api_key.is_some();
+        let has_openrouter_api_key_cache = settings.openrouter_api_key.is_some();
 
         let (manual_services, vault_notice) = storage.load_manual_services();
         let balance_peaks = storage.load_balance_peaks();
         let history = storage.load_history();
         let cached_burn_rates = compute_burn_rates(&history);
-        let cli_diagnostics = collect_cli_diagnostics(&settings);
         let reset_reminders_sent = storage.load_reset_reminder_state();
         let stale_checkins_sent = storage.load_stale_checkins();
         let alert_levels_sent = storage.load_alert_levels();
@@ -203,7 +176,6 @@ impl AppState {
             Some(c) => (order_and_filter_providers(c.providers, &settings), c.last_poll_at),
             None => (Vec::new(), None),
         };
-        let claude_bridge_installed_cache = is_bridge_installed();
         Self {
             inner: Mutex::new(SharedInner {
                 storage,
@@ -217,11 +189,12 @@ impl AppState {
                 balance_peaks,
                 provider_failures: HashMap::new(),
                 cached_burn_rates,
-                cli_diagnostics,
+                cli_diagnostics: Vec::new(),
                 settings,
                 last_poll_at: initial_poll_at,
+                last_balance_poll_at: None,
                 autostart_enabled_cache: None,
-                claude_bridge_installed_cache,
+                claude_bridge_installed_cache: false,
                 has_deepseek_api_key_cache,
                 has_openrouter_api_key_cache,
                 alert_levels_sent: alert_levels_sent.clone(),
@@ -250,6 +223,97 @@ impl AppState {
         }
     }
 
+    /// Runs blocking OS probes (legacy API key migration, Keychain/D-Bus presence,
+    /// managed Claude bridge upgrade, and CLI PATH diagnostics) off the main thread
+    /// after tray setup completes (EXT-041).
+    pub async fn hydrate_startup_probes(app: AppHandle) {
+        let state = app.state::<AppState>();
+        let (storage, mut settings_copy) = {
+            let guard = state.inner.lock().await;
+            (guard.storage.clone(), guard.settings.clone())
+        };
+
+        let result = tokio::task::spawn_blocking(move || {
+            upgrade_bridge_plugin_if_outdated();
+
+            let mut migrated = false;
+            if let Some(raw_ds) = settings_copy.deepseek_api_key.take() {
+                let trimmed = raw_ds.trim();
+                if !trimmed.is_empty() {
+                    if store_api_key(LIVE_DEEPSEEK_KEY_ID, trimmed).is_ok() {
+                        migrated = true;
+                    } else {
+                        settings_copy.deepseek_api_key = Some(raw_ds);
+                    }
+                } else {
+                    migrated = true;
+                }
+            }
+            if let Some(raw_or) = settings_copy.openrouter_api_key.take() {
+                let trimmed = raw_or.trim();
+                if !trimmed.is_empty() {
+                    if store_api_key(LIVE_OPENROUTER_KEY_ID, trimmed).is_ok() {
+                        migrated = true;
+                    } else {
+                        settings_copy.openrouter_api_key = Some(raw_or);
+                    }
+                } else {
+                    migrated = true;
+                }
+            }
+            let has_ds = has_api_key(LIVE_DEEPSEEK_KEY_ID) || settings_copy.deepseek_api_key.is_some();
+            let has_or =
+                has_api_key(LIVE_OPENROUTER_KEY_ID) || settings_copy.openrouter_api_key.is_some();
+            let diags = collect_cli_diagnostics(&settings_copy);
+            let bridge_installed = is_bridge_installed();
+            (
+                migrated,
+                settings_copy.deepseek_api_key,
+                settings_copy.openrouter_api_key,
+                has_ds,
+                has_or,
+                diags,
+                bridge_installed,
+            )
+        })
+        .await;
+
+        let Ok((migrated, ds_legacy, or_legacy, has_ds, has_or, diags, bridge_installed)) = result
+        else {
+            return;
+        };
+
+        if migrated {
+            let _write_guard = state.write_lock.lock().await;
+            let next_settings = {
+                let mut guard = state.inner.lock().await;
+                guard.settings.deepseek_api_key = ds_legacy;
+                guard.settings.openrouter_api_key = or_legacy;
+                guard.settings.clone()
+            };
+            if let Err(err) = storage.save_settings_async(next_settings).await {
+                crate::logging::log_err("startup", "save migrated settings", err);
+            }
+        }
+
+        {
+            let mut guard = state.inner.lock().await;
+            guard.has_deepseek_api_key_cache = has_ds;
+            guard.has_openrouter_api_key_cache = has_or;
+            guard.cli_diagnostics = diags;
+            guard.claude_bridge_installed_cache = bridge_installed;
+            guard.revision = guard.revision.wrapping_add(1);
+        }
+
+        if state.window_visible.load(Ordering::Acquire) {
+            state.pending_ui_sync.store(false, Ordering::Release);
+            let payload = state.build_payload(&app).await;
+            let _ = app.emit(EVENT_STATE_UPDATED, &payload);
+        } else {
+            state.pending_ui_sync.store(true, Ordering::Release);
+        }
+    }
+
     /// Saves sent low-quota alerts if they changed since the last save.
     pub async fn persist_alert_levels(&self) {
         let _save_guard = self.alert_save_lock.lock().await;
@@ -266,8 +330,9 @@ impl AppState {
             }
             (guard.storage.clone(), levels)
         };
-        if storage.save_alert_levels_async(levels.clone()).await.is_ok() {
-            self.inner.lock().await.alert_levels_saved = levels;
+        match storage.save_alert_levels_async(levels.clone()).await {
+            Ok(()) => self.inner.lock().await.alert_levels_saved = levels,
+            Err(err) => crate::logging::log_err("alerts", "save alert levels", err),
         }
     }
 
@@ -281,13 +346,25 @@ impl AppState {
                 v
             }
         };
-        let providers = order_and_filter_providers(guard.providers.clone(), &guard.settings);
+        let mut providers = order_and_filter_providers(guard.providers.clone(), &guard.settings);
+        for p in &mut providers {
+            for g in &mut p.groups {
+                for b in &mut g.buckets {
+                    b.is_long_window = QuotaBucket::classify_long_window(&b.window, &b.name);
+                }
+            }
+        }
         let expiring_quotas = collect_all_expiring_quotas(
             &providers,
             &guard.manual_services,
             &guard.settings,
             Utc::now(),
         );
+        let notification_permission = app
+            .notification()
+            .permission_state()
+            .ok()
+            .map(|p| format!("{:?}", p).to_lowercase());
         DashboardPayload {
             revision: guard.revision,
             providers,
@@ -312,6 +389,8 @@ impl AppState {
             has_deepseek_api_key: guard.has_deepseek_api_key_cache,
             has_openrouter_api_key: guard.has_openrouter_api_key_cache,
             notices: guard.notices.clone(),
+            provider_catalog: default_provider_catalog(),
+            notification_permission,
             last_poll_at: guard.last_poll_at.clone(),
         }
     }
@@ -402,7 +481,16 @@ fn with_current_month_spend(svc: &ManualService) -> ManualService {
 }
 
 /// Writes a synced API balance into a card and counts any drop since the last sync as spend.
-fn apply_balance_reading(svc: &mut ManualService, reading: &ApiBalanceReading, now: String) {
+/// Returns `true` when user-visible card data changed (value, max, currency, spend, first sync,
+/// or clearing a prior error); returns `false` when only the sync timestamp advanced (EXT-036).
+fn apply_balance_reading(svc: &mut ManualService, reading: &ApiBalanceReading, now: String) -> bool {
+    let prev_value = svc.current_value;
+    let prev_max = svc.max_value;
+    let prev_currency = svc.currency.clone();
+    let prev_spend = svc.spent_this_month;
+    let prev_error = svc.last_sync_error.clone();
+    let was_first_sync = svc.last_synced_at.is_none();
+
     let is_used_mode = svc.display_mode == "used";
     let prev_remaining = if is_used_mode {
         svc.max_value - svc.current_value
@@ -436,7 +524,17 @@ fn apply_balance_reading(svc: &mut ManualService, reading: &ApiBalanceReading, n
     add_monthly_spend(svc, spent);
     svc.last_sync_error = None;
     svc.last_synced_at = Some(now.clone());
-    svc.updated_at = now;
+
+    let material_change = was_first_sync
+        || (svc.current_value - prev_value).abs() >= 0.005
+        || (svc.max_value - prev_max).abs() >= 0.005
+        || svc.currency != prev_currency
+        || (svc.spent_this_month - prev_spend).abs() >= 0.005
+        || prev_error.is_some();
+    if material_change {
+        svc.updated_at = now;
+    }
+    material_change
 }
 
 fn days_in_month(year: i32, month: u32) -> u32 {
@@ -577,27 +675,10 @@ pub fn process_manual_service_resets(services: &mut [ManualService], now: DateTi
 }
 
 /// Returns `true` for long-cycle quota buckets (weekly, monthly, daily >= 24h)
-/// that qualify for the 24h / 12h / hourly-final-12h unused-quota reminders.
+/// that qualify for unused-quota reset reminders (24h–72h lead, then 12h & hourly).
 /// Excludes short rolling windows like 5-hour limits so users aren't spammed hourly 24/7.
 pub fn is_long_reset_window(bucket: &QuotaBucket) -> bool {
-    let w = bucket.window.trim().to_ascii_lowercase();
-    if matches!(
-        w.as_str(),
-        "weekly" | "monthly" | "daily" | "7d" | "30d" | "1d"
-    ) {
-        return true;
-    }
-    if let Some(days) = w.strip_suffix('d').and_then(|n| n.parse::<u64>().ok()) {
-        return days >= 1;
-    }
-    if let Some(hours) = w.strip_suffix('h').and_then(|n| n.parse::<u64>().ok()) {
-        return hours >= 24;
-    }
-    let name_lower = bucket.name.to_ascii_lowercase();
-    name_lower.contains("week")
-        || name_lower.contains("month")
-        || name_lower.contains("7-day")
-        || name_lower.contains("7 day")
+    QuotaBucket::classify_long_window(&bucket.window, &bucket.name)
 }
 
 /// Maps remaining seconds until reset into the notification milestone hour:
@@ -656,7 +737,7 @@ fn is_cycle_muted(settings: &AppSettings, bucket_id: &str, reset: DateTime<Utc>)
 }
 
 /// Collects all live coding-agent buckets AND manual AI credit/balance services
-/// that still have unused quota/credits within 24 hours of reset/expiry.
+/// that still have unused quota/credits within their configured lead window (24h–72h).
 pub fn collect_all_expiring_quotas(
     providers: &[ProviderSnapshot],
     manual_services: &[ManualService],
@@ -672,7 +753,7 @@ pub fn collect_all_expiring_quotas(
         }
         for group in &provider.groups {
             for bucket in &group.buckets {
-                if !bucket.has_reading() || !is_long_reset_window(bucket) {
+                if !bucket.has_fresh_reading() || !is_long_reset_window(bucket) {
                     continue;
                 }
                 let rem_pct = (bucket.remaining_fraction * 100.0).clamp(0.0, 100.0);
@@ -769,7 +850,7 @@ pub fn collect_all_expiring_quotas(
 }
 
 /// Collects all coding-agent buckets that still have unused quota within 24 hours of reset.
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn collect_expiring_quotas(
     providers: &[ProviderSnapshot],
     settings: &AppSettings,
@@ -840,7 +921,7 @@ pub fn evaluate_all_reset_reminders(
     evaluate_reset_reminders_for_items(expiring, settings, now, tracker)
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn evaluate_reset_reminders(
     providers: &[ProviderSnapshot],
     settings: &AppSettings,
@@ -933,6 +1014,8 @@ fn short_provider_name(provider_id: &str, fallback: &str) -> String {
         "antigravity" => "AGY".to_string(),
         "codex" => "Codex".to_string(),
         "claude" => "Claude".to_string(),
+        "deepseek-api" => "DeepSeek".to_string(),
+        "openrouter-api" => "OpenRouter".to_string(),
         _ => fallback.to_string(),
     }
 }
@@ -1093,8 +1176,8 @@ fn usable_limits(provider: &ProviderSnapshot) -> Vec<&QuotaBucket> {
         .map(|g| {
             g.buckets
                 .iter()
-                // A prepaid balance has no limit window, so its percentage isn't comparable
-                .filter(|b| b.has_reading() && b.window != "prepaid")
+                // A prepaid balance has no limit window, and stale readings stay off the tray
+                .filter(|b| b.has_fresh_reading() && b.window != "prepaid")
                 .collect::<Vec<_>>()
         })
         .filter(|pool| !pool.is_empty())
@@ -1224,16 +1307,27 @@ fn find_tray_metric(
         .flat_map(|g| g.buckets.iter())
         .collect();
 
-    let selected_fraction = match metric {
-        "lowest_all" => lowest_bucket_in(providers, None),
-        "lowest_antigravity" => lowest_bucket_in(providers, Some("antigravity")),
-        "lowest_codex" => lowest_bucket_in(providers, Some("codex")),
-        "lowest_claude" => lowest_bucket_in(providers, Some("claude")),
-        specific_id => all_buckets
+    let selected_fraction = if metric == "lowest_all" {
+        lowest_bucket_in(providers, None)
+    } else if let Some(pid) = metric.strip_prefix("lowest_") {
+        lowest_bucket_in(providers, Some(pid)).or_else(|| {
+            // Support prepaid API-balance providers explicitly chosen via `lowest_<id>` (EXT-007)
+            let min = providers
+                .iter()
+                .filter(|p| p.status == "ok" && p.id == pid)
+                .flat_map(|p| p.groups.iter())
+                .flat_map(|g| g.buckets.iter())
+                .filter(|b| b.has_fresh_reading())
+                .map(|b| b.remaining_fraction)
+                .fold(f64::INFINITY, f64::min);
+            min.is_finite().then_some(min)
+        })
+    } else {
+        all_buckets
             .iter()
-            .find(|b| b.id == specific_id && !b.unknown)
+            .find(|b| b.id == metric && !b.unknown && !b.stale)
             .map(|b| b.remaining_fraction)
-            .or_else(|| lowest_bucket_in(providers, None)),
+            .or_else(|| lowest_bucket_in(providers, None))
     };
 
     let summary = summarize_providers(providers);
@@ -1682,7 +1776,11 @@ async fn finish_refresh(app: &AppHandle, fresh_ids: &[String], full_poll: bool) 
     ) = {
         let mut guard = state.inner.lock().await;
         guard.revision = guard.revision.wrapping_add(1);
-        guard.last_poll_at = Some(now_str.clone());
+        // Only full fleet polls advance `last_poll_at` so single-provider refreshes
+        // (e.g. Claude watcher) never mask stale Antigravity/Codex readings (EXT-046).
+        if full_poll || guard.last_poll_at.is_none() {
+            guard.last_poll_at = Some(now_str.clone());
+        }
 
         // Only record history and evaluate alerts against providers that were freshly fetched
         // on this poll (prevents fast-path Claude refreshes from acting on stale AGY/Codex data).
@@ -1698,7 +1796,12 @@ async fn finish_refresh(app: &AppHandle, fresh_ids: &[String], full_poll: bool) 
         let history_delta_to_save = if !delta.is_empty() {
             guard.cached_burn_rates = compute_burn_rates(&history_clone);
             let seq = guard.storage.next_history_seq();
-            Some((seq, delta, history_clone.clone()))
+            // Only clone full history when compaction is actually due (EXT-013)
+            let full_for_compact = guard
+                .storage
+                .needs_history_compact(delta.len())
+                .then(|| history_clone.clone());
+            Some((seq, delta, full_for_compact))
         } else {
             None
         };
@@ -1716,7 +1819,7 @@ async fn finish_refresh(app: &AppHandle, fresh_ids: &[String], full_poll: bool) 
                 }
                 for group in &provider.groups {
                     for bucket in &group.buckets {
-                        if bucket.window == "prepaid" || bucket.unknown {
+                        if bucket.window == "prepaid" || bucket.unknown || bucket.stale {
                             continue;
                         }
                         let rem_pct = bucket.remaining_fraction * 100.0;
@@ -1861,20 +1964,30 @@ async fn finish_refresh(app: &AppHandle, fresh_ids: &[String], full_poll: bool) 
     };
 
     if let Some((seq, delta, full_hist)) = history_delta_to_save {
-        let _ = storage_handle
-            .append_history_delta_async(seq, delta, Some(full_hist))
-            .await;
+        if let Err(err) = storage_handle
+            .append_history_delta_async(seq, delta, full_hist)
+            .await
+        {
+            crate::logging::log_err("history", "append delta", err);
+        }
     }
     if let Some(rem) = reminders_to_save {
-        let _ = storage_handle.save_reset_reminder_state_async(rem).await;
+        if let Err(err) = storage_handle.save_reset_reminder_state_async(rem).await {
+            crate::logging::log_err("reminders", "save reset reminder state", err);
+        }
     }
     if let Some(checkins) = checkins_to_save {
-        let _ = storage_handle.save_stale_checkins_async(checkins).await;
+        if let Err(err) = storage_handle.save_stale_checkins_async(checkins).await {
+            crate::logging::log_err("reminders", "save stale check-ins", err);
+        }
     }
     let snapshots = cached_snap_to_save.providers.clone();
-    let _ = storage_handle
+    if let Err(err) = storage_handle
         .save_last_snapshot_async(cached_snap_to_save)
-        .await;
+        .await
+    {
+        crate::logging::log_err("snapshot", "save last snapshot cache", err);
+    }
     drop(commit_guard);
     state.persist_alert_levels().await;
 
@@ -1920,6 +2033,16 @@ pub async fn sync_manual_service_by_id(
     app: &AppHandle,
     service_id: &str,
 ) -> Result<DashboardPayload, String> {
+    sync_manual_service_with_cache(app, service_id, None).await
+}
+
+type BalanceReadingCache = HashMap<(String, String), Result<ApiBalanceReading, String>>;
+
+async fn sync_manual_service_with_cache(
+    app: &AppHandle,
+    service_id: &str,
+    cached_readings: Option<&BalanceReadingCache>,
+) -> Result<DashboardPayload, String> {
     let state = app.state::<AppState>();
     let target = {
         let guard = state.inner.lock().await;
@@ -1942,30 +2065,59 @@ pub async fn sync_manual_service_by_id(
     .await
     .map_err(|e| e.to_string())??;
 
-    let result = fetch_manual_api_balance(&api_provider, &api_key).await;
+    // Reuse a fresh reading from the same poll cycle if this card shares an API key (EXT-031)
+    let result = match cached_readings.and_then(|map| map.get(&(api_provider.clone(), api_key.clone()))) {
+        Some(reused) => reused.clone(),
+        None => fetch_manual_api_balance(&api_provider, &api_key).await,
+    };
+
+    enum SyncPersistMode {
+        None,
+        ErrorOnly,
+        Material,
+    }
 
     let _write_guard = state.write_lock.lock().await;
     let now = Utc::now().to_rfc3339();
-    let (storage, services_to_save, updated_svc) = {
+    let (storage, services_to_save, updated_svc, persist_mode) = {
         let guard = state.inner.lock().await;
         let mut next = guard.manual_services.clone();
         let mut matched = None;
+        let mut mode = SyncPersistMode::None;
         if let Some(slot) = next.iter_mut().find(|s| s.id == service_id) {
             match &result {
-                Ok(reading) => apply_balance_reading(slot, reading, now),
+                Ok(reading) => {
+                    if apply_balance_reading(slot, reading, now) {
+                        mode = SyncPersistMode::Material;
+                    }
+                }
                 Err(err) => {
-                    slot.last_sync_error = Some(err.clone());
+                    if slot.last_sync_error.as_deref() != Some(err.as_str()) {
+                        slot.last_sync_error = Some(err.clone());
+                        mode = SyncPersistMode::ErrorOnly;
+                    }
                 }
             }
             matched = Some(slot.clone());
         }
-        (guard.storage.clone(), next, matched)
+        (guard.storage.clone(), next, matched, mode)
     };
 
     if updated_svc.is_some() {
-        storage
-            .save_manual_services_async(services_to_save.clone())
-            .await?;
+        // Avoid rewriting manual_services.json + rotating .bak on unchanged sync ticks (EXT-036)
+        match persist_mode {
+            SyncPersistMode::Material => {
+                storage
+                    .save_manual_services_async(services_to_save.clone())
+                    .await?;
+            }
+            SyncPersistMode::ErrorOnly => {
+                storage
+                    .save_manual_services_no_backup_async(services_to_save.clone())
+                    .await?;
+            }
+            SyncPersistMode::None => {}
+        }
         let (providers_snap, manual_snap, settings_snap, tray_handles) = {
             let mut guard = state.inner.lock().await;
             guard.manual_services = services_to_save;
@@ -2101,7 +2253,10 @@ fn split_pending_key_deletes(
     (to_delete, keep)
 }
 
-async fn sync_linked_manual_services(app: AppHandle) {
+async fn sync_linked_manual_services(
+    app: AppHandle,
+    cached_readings: Arc<BalanceReadingCache>,
+) {
     let state = app.state::<AppState>();
     let linked_ids: Vec<String> = {
         let guard = state.inner.lock().await;
@@ -2119,8 +2274,9 @@ async fn sync_linked_manual_services(app: AppHandle) {
     let mut set = JoinSet::new();
     for id in linked_ids {
         let handle = app.clone();
+        let cache = cached_readings.clone();
         set.spawn(async move {
-            let _ = sync_manual_service_by_id(&handle, &id).await;
+            let _ = sync_manual_service_with_cache(&handle, &id, Some(cache.as_ref())).await;
         });
     }
     while set.join_next().await.is_some() {}
@@ -2135,12 +2291,12 @@ pub async fn poll_once_background(app: &AppHandle) -> DashboardPayload {
 }
 
 async fn poll_once_inner(app: &AppHandle, force_diagnostics: bool) -> DashboardPayload {
-    let payload = {
+    let (payload, should_sync_vault, cached_balance_readings) = {
         let state = app.state::<AppState>();
         let _flight_guard = state.poll_lock.lock().await;
 
         let window_visible = state.window_visible.load(Ordering::Acquire);
-        let (settings_snapshot, backing_off) = {
+        let (settings_snapshot, backing_off, balance_due) = {
             let guard = state.inner.lock().await;
             // Manual refreshes and an open window always retry right away
             let use_backoff =
@@ -2155,8 +2311,21 @@ async fn poll_once_inner(app: &AppHandle, force_diagnostics: bool) -> DashboardP
                 })
                 .map(|(id, _)| id.clone())
                 .collect();
-            (guard.settings.clone(), backing_off)
+            let balance_due = force_diagnostics
+                || guard
+                    .last_balance_poll_at
+                    .is_none_or(|t| t.elapsed().as_secs() >= BALANCE_MIN_POLL_SECS);
+            (guard.settings.clone(), backing_off, balance_due)
         };
+
+        // Shut down the persistent Codex child when Codex is hidden (EXT-017)
+        if settings_snapshot
+            .hidden_providers
+            .iter()
+            .any(|h| h == "codex")
+        {
+            shutdown_codex_client().await;
+        }
 
         let live_providers: Vec<_> = build_live_providers()
             .into_iter()
@@ -2173,12 +2342,23 @@ async fn poll_once_inner(app: &AppHandle, force_diagnostics: bool) -> DashboardP
             None
         };
 
+        let mut balance_skip_ids: HashSet<String> = settings_snapshot
+            .hidden_providers
+            .iter()
+            .cloned()
+            .collect();
+        for id in ["deepseek-api", "openrouter-api"] {
+            if backing_off.contains(id) || !balance_due {
+                balance_skip_ids.insert(id.to_string());
+            }
+        }
         let cfg_for_balances = settings_snapshot.clone();
-        let balances_handle =
-            tokio::spawn(async move { fetch_optional_api_balances(&cfg_for_balances).await });
+        let balances_handle = tokio::spawn(async move {
+            fetch_optional_api_balances(&cfg_for_balances, &balance_skip_ids).await
+        });
 
-        // Progressive JoinSet streaming: update UI immediately as each provider arrives
-        // WITHOUT writing disk or firing per-provider alerts mid-batch.
+        // Progressive JoinSet streaming: update UI immediately as each CLI provider arrives
+        // without firing per-provider alerts mid-batch.
         let mut join_set = JoinSet::new();
         for provider in live_providers {
             let cfg = settings_snapshot.clone();
@@ -2216,26 +2396,33 @@ async fn poll_once_inner(app: &AppHandle, force_diagnostics: bool) -> DashboardP
             }
         }
 
-        if let Ok(mut fetched) = balances_handle.await {
+        let mut cached_readings = HashMap::new();
+        if let Ok(mut batch) = balances_handle.await {
+            cached_readings = batch.readings_by_key;
             let peaks_to_save = {
                 let mut guard = state.inner.lock().await;
-                // Drop cards whose API key was removed
+                if balance_due {
+                    guard.last_balance_poll_at = Some(Instant::now());
+                }
+                // Drop balance cards whose API key was removed (but keep cards that were merely skipped/backing off)
                 guard.providers.retain(|p| {
                     !matches!(p.id.as_str(), "deepseek-api" | "openrouter-api")
-                        || fetched.iter().any(|f| f.snapshot.id == p.id)
+                        || batch.configured_ids.contains(&p.id)
                 });
                 let mut changed = false;
-                for fetch in &mut fetched {
+                for fetch in &mut batch.fetches {
                     changed |= apply_balance_peak(fetch, &mut guard.balance_peaks);
                 }
-                for fetch in fetched {
+                for fetch in batch.fetches {
                     fresh_ids.push(fetch.snapshot.id.clone());
                     commit_provider_snapshot(&mut guard, fetch.snapshot);
                 }
                 changed.then(|| (guard.storage.clone(), guard.balance_peaks.clone()))
             };
             if let Some((storage, peaks)) = peaks_to_save {
-                let _ = storage.save_balance_peaks_async(peaks).await;
+                if let Err(err) = storage.save_balance_peaks_async(peaks).await {
+                    crate::logging::log_err("balances", "save balance peaks", err);
+                }
             }
         }
 
@@ -2259,18 +2446,24 @@ async fn poll_once_inner(app: &AppHandle, force_diagnostics: bool) -> DashboardP
         }
 
         // Single batch commit: 1 last_snapshot.json write, 1 grouped alert batch, 1 sound cue
-        finish_refresh(app, &fresh_ids, true).await
+        let payload = finish_refresh(app, &fresh_ids, true).await;
+        (payload, balance_due, Arc::new(cached_readings))
     };
 
-    // Spawn linked manual API syncs detached OUTSIDE `poll_lock` so slow external APIs
-    // never block live CLI refreshes.
-    tauri::async_runtime::spawn(sync_linked_manual_services(app.clone()));
+    // Spawn linked manual API syncs detached OUTSIDE `poll_lock` on the balance cadence,
+    // reusing any readings already fetched for matching keys (EXT-031).
+    if should_sync_vault {
+        tauri::async_runtime::spawn(sync_linked_manual_services(
+            app.clone(),
+            cached_balance_readings,
+        ));
+    }
 
     payload
 }
 
 /// Fast-path refresh for a single provider (e.g. Claude statusline telemetry update
-/// or per-provider refresh button) without re-running other CLIs.
+/// or per-provider refresh/retry button, including API-balance providers) without re-running other CLIs.
 pub async fn poll_single_provider(app: &AppHandle, provider_id: &str) -> DashboardPayload {
     let settings_snapshot = app.state::<AppState>().inner.lock().await.settings.clone();
     if let Some(provider) = build_live_providers()
@@ -2278,13 +2471,29 @@ pub async fn poll_single_provider(app: &AppHandle, provider_id: &str) -> Dashboa
         .find(|p| p.id() == provider_id)
     {
         refresh_provider(app, provider.as_ref(), &settings_snapshot).await;
+    } else if matches!(provider_id, "deepseek-api" | "openrouter-api") {
+        // Support per-card Retry/Refresh on API-balance cards (EXT-038)
+        if let Some(mut fetch) = fetch_single_api_balance(provider_id, &settings_snapshot).await {
+            let state = app.state::<AppState>();
+            let peaks_to_save = {
+                let mut guard = state.inner.lock().await;
+                let changed = apply_balance_peak(&mut fetch, &mut guard.balance_peaks);
+                commit_provider_snapshot(&mut guard, fetch.snapshot);
+                changed.then(|| (guard.storage.clone(), guard.balance_peaks.clone()))
+            };
+            if let Some((storage, peaks)) = peaks_to_save {
+                if let Err(err) = storage.save_balance_peaks_async(peaks).await {
+                    crate::logging::log_err("balances", "save balance peaks", err);
+                }
+            }
+        }
     }
     finish_refresh(app, &[provider_id.to_string()], false).await
 }
 
-/// Zero-polling native OS file watcher (FSEvents on macOS, ReadDirectoryChangesW on
-/// Windows, inotify on Linux) watching `~/.claude` for telemetry updates.
-/// Produces zero idle wakeups when Claude Code is idle, and reacts in <200ms on prompt.
+/// Native OS file watcher (FSEvents on macOS, ReadDirectoryChangesW on Windows,
+/// inotify on Linux) watching `~/.claude` for telemetry updates (debounced 250ms, min 1s interval).
+/// If `~/.claude` does not exist yet, re-checks every 60s or when the bridge is toggled.
 fn spawn_claude_telemetry_watcher(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         let Some(telemetry_path) = telemetry_file_path() else {
@@ -2333,14 +2542,16 @@ fn spawn_claude_telemetry_watcher(app: AppHandle) {
             }
         });
 
-        let Ok(mut watcher) = watcher_res else {
-            return;
+        let mut watcher = match watcher_res {
+            Ok(w) => w,
+            Err(err) => {
+                crate::logging::log_err("watcher", "create Claude telemetry watcher", err);
+                return;
+            }
         };
 
-        if watcher
-            .watch(&claude_dir, RecursiveMode::NonRecursive)
-            .is_err()
-        {
+        if let Err(err) = watcher.watch(&claude_dir, RecursiveMode::NonRecursive) {
+            crate::logging::log_err("watcher", "watch Claude directory", err);
             return;
         }
 
@@ -2619,7 +2830,7 @@ mod tests {
             assert_eq!(merged.groups[0].buckets[0].remaining_fraction, 0.42);
             assert!(!merged.groups[0].buckets[0].expired);
         }
-        assert_eq!(lowest_bucket_in(&[second.clone()], None), None, "old readings stay off the tray");
+        assert_eq!(lowest_bucket_in(std::slice::from_ref(&second), None), None, "old readings stay off the tray");
 
         let after_reset =
             merge_provider_snapshot(Some(&second), failed.clone(), now + ChronoDuration::hours(4));
@@ -2659,6 +2870,10 @@ mod tests {
         ApiBalanceReading {
             remaining,
             total: None,
+            spent: None,
+            topped_up: None,
+            granted: None,
+            is_available: None,
             currency: currency.map(str::to_string),
         }
     }
@@ -2851,6 +3066,8 @@ mod tests {
                     reset_time,
                     expired: false,
                     unknown: false,
+                    stale: false,
+                    is_long_window: QuotaBucket::classify_long_window(window, if window == "weekly" { "Weekly Limit Remaining" } else { "Five Hour Limit Remaining" }),
                 }],
             }],
             metrics: Vec::new(),
@@ -3352,5 +3569,72 @@ mod tests {
         assert!((preset_services[0].current_value - 1000.0).abs() < 0.001);
         assert!(preset_services[0].reset_at.is_some());
         assert_eq!(preset_services[0].reset_at, preset_services[0].next_reset_at);
+    }
+
+    #[test]
+    fn is_in_quiet_hours_handles_normal_and_overnight_ranges() {
+        let local_14 = Local.with_ymd_and_hms(2026, 6, 15, 14, 0, 0).unwrap().with_timezone(&Utc);
+        let local_02 = Local.with_ymd_and_hms(2026, 6, 15, 2, 0, 0).unwrap().with_timezone(&Utc);
+        let local_23 = Local.with_ymd_and_hms(2026, 6, 15, 23, 0, 0).unwrap().with_timezone(&Utc);
+
+        let mut cfg = AppSettings {
+            quiet_hours_enabled: true,
+            quiet_hours_start: 23,
+            quiet_hours_end: 8,
+            ..AppSettings::default()
+        };
+        assert!(!is_in_quiet_hours(&cfg, local_14));
+        assert!(is_in_quiet_hours(&cfg, local_02));
+        assert!(is_in_quiet_hours(&cfg, local_23));
+
+        // Daytime range 12..16
+        cfg.quiet_hours_start = 12;
+        cfg.quiet_hours_end = 16;
+        assert!(is_in_quiet_hours(&cfg, local_14));
+        assert!(!is_in_quiet_hours(&cfg, local_02));
+
+        // Equal start/end means quiet hours are effectively off
+        cfg.quiet_hours_start = 14;
+        cfg.quiet_hours_end = 14;
+        assert!(!is_in_quiet_hours(&cfg, local_14));
+    }
+
+    #[test]
+    fn stale_claude_reading_is_excluded_from_tray_and_reminders() {
+        let reset = (Utc::now() + ChronoDuration::hours(5)).to_rfc3339();
+        let mut provider =
+            make_provider("claude", "Claude Code", "claude-weekly", "weekly", 0.75, Some(reset));
+        provider.groups[0].buckets[0].stale = true;
+        assert_eq!(lowest_bucket_in(std::slice::from_ref(&provider), None), None);
+        let (frac, _, _) =
+            find_tray_metric(std::slice::from_ref(&provider), "claude-weekly", &[], false);
+        assert_eq!(frac, None);
+        assert!(collect_expiring_quotas(&[provider], &AppSettings::default(), Utc::now()).is_empty());
+    }
+
+    #[test]
+    fn find_tray_metric_resolves_dynamic_api_balance_providers() {
+        let coding = make_provider("antigravity", "Antigravity", "gemini-5h", "5h", 0.90, None);
+        let deepseek = make_provider(
+            "deepseek-api",
+            "DeepSeek API",
+            "deepseek-balance",
+            "prepaid",
+            0.35,
+            None,
+        );
+        let providers = [coding, deepseek];
+        let (frac, _, _) = find_tray_metric(&providers, "lowest_deepseek-api", &[], false);
+        assert!((frac.unwrap() - 0.35).abs() < 0.001);
+    }
+
+    #[test]
+    fn unchanged_balance_sync_reports_no_material_change() {
+        let mut svc = make_service("or", 10.0, 20.0);
+        assert!(apply_balance_reading(&mut svc, &reading(10.0, None), "t1".to_string()));
+        // Identical reading after first sync should not require rewriting manual_services.json/.bak
+        assert!(!apply_balance_reading(&mut svc, &reading(10.0, None), "t2".to_string()));
+        // Balance drop IS a material change
+        assert!(apply_balance_reading(&mut svc, &reading(8.5, None), "t3".to_string()));
     }
 }

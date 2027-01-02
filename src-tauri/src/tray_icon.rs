@@ -53,7 +53,7 @@ fn draw_char_scaled(buf: &mut [u8], ch: char, ox: i32, oy: i32, scale: i32, colo
             if (row_bits & (1 << (4 - c_idx))) != 0 {
                 for dy in 0..scale {
                     for dx in 0..scale {
-                        let x = ox + (c_idx as i32) * scale + dx;
+                        let x = ox + c_idx * scale + dx;
                         let y = oy + (r_idx as i32) * scale + dy;
                         if x >= 0 && x < ICON_SIZE as i32 && y >= 0 && y < ICON_SIZE as i32 {
                             let idx = ((y as u32 * ICON_SIZE + x as u32) * 4) as usize;

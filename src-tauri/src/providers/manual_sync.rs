@@ -284,26 +284,48 @@ pub fn store_api_key(service_id: &str, api_key: &str) -> Result<bool, String> {
     }
 }
 
-pub fn load_api_key(service_id: &str) -> Option<String> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyLoadStatus {
+    Found(String),
+    Missing,
+    /// Key exists (or keyring is locked/unresponsive) so we shouldn't treat it as missing.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    Locked,
+}
+
+pub fn load_api_key_status(service_id: &str) -> KeyLoadStatus {
     if let Ok(cache) = key_cache().lock() {
         if let Some(cached) = cache.get(service_id) {
-            return cached.clone();
+            return match cached {
+                Some(key) => KeyLoadStatus::Found(key.clone()),
+                None => KeyLoadStatus::Missing,
+            };
         }
     }
 
-    // A locked keyring says nothing about whether the key exists, so ask again next time
+    // A locked keyring says nothing about whether the key exists, so don't cache Missing
     #[cfg(target_os = "linux")]
     let loaded = match linux_secrets::load(service_id) {
         linux_secrets::Lookup::Found(key) => Some(key),
         linux_secrets::Lookup::Missing => None,
-        linux_secrets::Lookup::Unavailable => return None,
+        linux_secrets::Lookup::Unavailable => return KeyLoadStatus::Locked,
     };
     #[cfg(not(target_os = "linux"))]
     let loaded = load_api_key_uncached(service_id);
     if let Ok(mut cache) = key_cache().lock() {
         cache.insert(service_id.to_string(), loaded.clone());
     }
-    loaded
+    match loaded {
+        Some(key) => KeyLoadStatus::Found(key),
+        None => KeyLoadStatus::Missing,
+    }
+}
+
+pub fn load_api_key(service_id: &str) -> Option<String> {
+    match load_api_key_status(service_id) {
+        KeyLoadStatus::Found(key) => Some(key),
+        KeyLoadStatus::Missing | KeyLoadStatus::Locked => None,
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -444,6 +466,10 @@ fn windows_key_file(service_id: &str) -> Result<std::path::PathBuf, String> {
 pub struct ApiBalanceReading {
     pub remaining: f64,
     pub total: Option<f64>,
+    pub spent: Option<f64>,
+    pub topped_up: Option<f64>,
+    pub granted: Option<f64>,
+    pub is_available: Option<bool>,
     /// ISO currency code, `None` for USD.
     pub currency: Option<String>,
 }
@@ -478,7 +504,7 @@ async fn pooled_get_json(url: &str, api_key: &str) -> Result<Value, String> {
         .map_err(|e| format!("Invalid JSON from balance API: {}", e))
 }
 
-fn parse_deepseek_balance(v: &Value) -> Result<ApiBalanceReading, String> {
+pub(crate) fn parse_deepseek_balance(v: &Value) -> Result<ApiBalanceReading, String> {
     let infos = v
         .get("balance_infos")
         .and_then(|x| x.as_array())
@@ -504,14 +530,52 @@ fn parse_deepseek_balance(v: &Value) -> Result<ApiBalanceReading, String> {
         .filter(|v| v.is_finite())
         .ok_or_else(|| format!("Invalid DeepSeek balance value: {}", bal_str))?
         .max(0.0);
+    let parse_opt_f64 = |field: &str| {
+        entry
+            .get(field)
+            .and_then(|x| x.as_str())
+            .and_then(|s| s.parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map(|v| (v * 100.0).round() / 100.0)
+    };
     Ok(ApiBalanceReading {
         remaining: (remaining * 100.0).round() / 100.0,
         total: None,
+        spent: None,
+        topped_up: parse_opt_f64("topped_up_balance"),
+        granted: parse_opt_f64("granted_balance"),
+        is_available: v.get("is_available").and_then(|x| x.as_bool()),
         currency: Some(currency_of(entry)).filter(|c| c != "USD"),
     })
 }
 
+pub(crate) fn parse_openrouter_credits(v: &Value) -> Result<ApiBalanceReading, String> {
+    let data = v.get("data").unwrap_or(v);
+    let total = data
+        .get("total_credits")
+        .and_then(|x| x.as_f64())
+        .filter(|v| v.is_finite())
+        .ok_or_else(|| "Missing total_credits in OpenRouter response".to_string())?;
+    let usage = data
+        .get("total_usage")
+        .and_then(|x| x.as_f64())
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.0)
+        .max(0.0);
+    let remaining = (total - usage).max(0.0);
+    Ok(ApiBalanceReading {
+        remaining: (remaining * 100.0).round() / 100.0,
+        total: (total > 0.0).then_some((total * 100.0).round() / 100.0),
+        spent: Some((usage * 100.0).round() / 100.0),
+        topped_up: None,
+        granted: None,
+        is_available: None,
+        currency: None,
+    })
+}
+
 /// Fetches the remaining balance from supported read-only AI credit endpoints.
+/// Shared by both live API balance cards and linked Vault cards (EXT-032).
 pub async fn fetch_manual_api_balance(
     api_provider: &str,
     api_key: &str,
@@ -519,21 +583,7 @@ pub async fn fetch_manual_api_balance(
     match api_provider {
         "openrouter" => {
             let v = pooled_get_json("https://openrouter.ai/api/v1/credits", api_key).await?;
-            let data = v.get("data").unwrap_or(&v);
-            let total = data
-                .get("total_credits")
-                .and_then(|x| x.as_f64())
-                .ok_or_else(|| "Missing total_credits in OpenRouter response".to_string())?;
-            let usage = data
-                .get("total_usage")
-                .and_then(|x| x.as_f64())
-                .unwrap_or(0.0);
-            let remaining = (total - usage).max(0.0);
-            Ok(ApiBalanceReading {
-                remaining: (remaining * 100.0).round() / 100.0,
-                total: (total > 0.0).then_some((total * 100.0).round() / 100.0),
-                currency: None,
-            })
+            parse_openrouter_credits(&v)
         }
         "deepseek" => {
             let v = pooled_get_json("https://api.deepseek.com/user/balance", api_key).await?;
@@ -559,6 +609,21 @@ mod tests {
         let reading = super::parse_deepseek_balance(&both).unwrap();
         assert_eq!(reading.remaining, 12.0);
         assert_eq!(reading.currency, None);
+
+        let bad = serde_json::json!({"balance_infos": [{"currency": "USD", "total_balance": "NaN"}]});
+        assert!(super::parse_deepseek_balance(&bad).is_err());
+    }
+
+    #[test]
+    fn openrouter_parser_requires_total_credits_and_computes_remaining() {
+        let missing = serde_json::json!({"data": {"total_usage": 2.0}});
+        assert!(super::parse_openrouter_credits(&missing).is_err());
+
+        let valid = serde_json::json!({"data": {"total_credits": 25.0, "total_usage": 6.25}});
+        let reading = super::parse_openrouter_credits(&valid).unwrap();
+        assert_eq!(reading.remaining, 18.75);
+        assert_eq!(reading.total, Some(25.0));
+        assert_eq!(reading.spent, Some(6.25));
     }
 
     #[test]

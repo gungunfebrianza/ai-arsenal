@@ -16,13 +16,124 @@ pub struct QuotaBucket {
     /// The provider reported this limit without a usable reading. Never treated as 0%.
     #[serde(default)]
     pub unknown: bool,
+    /// Reading is older than the freshness cutoff (e.g. stale Claude telemetry). Still
+    /// shown on screen with an age badge, but excluded from alerts, reminders and tray.
+    #[serde(default)]
+    pub stale: bool,
+    /// Single-source classification of whether this bucket is a long reset cycle (>= 24h)
+    /// eligible for reset reminders and per-cycle muting (EXT-004).
+    #[serde(default)]
+    pub is_long_window: bool,
 }
 
 impl QuotaBucket {
-    /// Whether `remaining_fraction` is a real, current reading.
+    /// Whether `remaining_fraction` is a real, displayable reading.
     pub fn has_reading(&self) -> bool {
         !self.expired && !self.unknown
     }
+
+    /// Whether `remaining_fraction` is both real and fresh enough to drive alerts/tray (EXT-027).
+    pub fn has_fresh_reading(&self) -> bool {
+        self.has_reading() && !self.stale
+    }
+
+    /// Single-source classification of long-cycle quota buckets (weekly, monthly, >= 24h).
+    pub fn classify_long_window(window: &str, name: &str) -> bool {
+        let w = window.trim().to_ascii_lowercase();
+        if matches!(
+            w.as_str(),
+            "weekly" | "monthly" | "daily" | "7d" | "30d" | "1d"
+        ) {
+            return true;
+        }
+        if let Some(days) = w.strip_suffix('d').and_then(|n| n.parse::<u64>().ok()) {
+            return days >= 1;
+        }
+        if let Some(hours) = w.strip_suffix('h').and_then(|n| n.parse::<u64>().ok()) {
+            return hours >= 24;
+        }
+        let name_lower = name.to_ascii_lowercase();
+        name_lower.contains("week")
+            || name_lower.contains("month")
+            || name_lower.contains("7-day")
+            || name_lower.contains("7 day")
+    }
+}
+
+/// Authoritative provider metadata & capability flags sent to the UI (EXT-005, EXT-038).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderMeta {
+    pub id: String,
+    pub name: String,
+    pub short_name: String,
+    /// `"cli"` for local CLI agents, `"api_balance"` for optional prepaid balance cards.
+    pub kind: String,
+    pub cli_install_hint: Option<String>,
+    pub supports_hide: bool,
+    pub supports_refresh: bool,
+    pub supports_mute: bool,
+    pub supports_cli_settings: bool,
+}
+
+pub fn default_provider_catalog() -> Vec<ProviderMeta> {
+    vec![
+        ProviderMeta {
+            id: "antigravity".to_string(),
+            name: "Antigravity".to_string(),
+            short_name: "AGY".to_string(),
+            kind: "cli".to_string(),
+            cli_install_hint: Some("agy auth login && agy usage --json".to_string()),
+            supports_hide: true,
+            supports_refresh: true,
+            supports_mute: true,
+            supports_cli_settings: true,
+        },
+        ProviderMeta {
+            id: "codex".to_string(),
+            name: "OpenAI Codex".to_string(),
+            short_name: "Codex".to_string(),
+            kind: "cli".to_string(),
+            cli_install_hint: Some("codex login".to_string()),
+            supports_hide: true,
+            supports_refresh: true,
+            supports_mute: true,
+            supports_cli_settings: true,
+        },
+        ProviderMeta {
+            id: "claude".to_string(),
+            name: "Claude Code".to_string(),
+            short_name: "Claude".to_string(),
+            kind: "cli".to_string(),
+            cli_install_hint: Some("claude".to_string()),
+            supports_hide: true,
+            supports_refresh: true,
+            supports_mute: true,
+            supports_cli_settings: true,
+        },
+        ProviderMeta {
+            id: "deepseek-api".to_string(),
+            name: "DeepSeek API".to_string(),
+            short_name: "DeepSeek".to_string(),
+            kind: "api_balance".to_string(),
+            cli_install_hint: None,
+            supports_hide: true,
+            supports_refresh: true,
+            supports_mute: false,
+            supports_cli_settings: false,
+        },
+        ProviderMeta {
+            id: "openrouter-api".to_string(),
+            name: "OpenRouter".to_string(),
+            short_name: "OpenRouter".to_string(),
+            kind: "api_balance".to_string(),
+            cli_install_hint: None,
+            supports_hide: true,
+            supports_refresh: true,
+            supports_mute: false,
+            supports_cli_settings: false,
+        },
+    ]
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -437,6 +548,12 @@ pub struct DashboardPayload {
     /// Problems found while loading saved data, shown once per launch until dismissed.
     #[serde(default)]
     pub notices: Vec<String>,
+    /// Authoritative metadata & capability flags for known providers (EXT-005, EXT-038).
+    #[serde(default = "default_provider_catalog")]
+    pub provider_catalog: Vec<ProviderMeta>,
+    /// OS notification permission status when queryable (`"granted"`, `"denied"`, `"prompt"`).
+    #[serde(default)]
+    pub notification_permission: Option<String>,
     pub last_poll_at: Option<String>,
 }
 

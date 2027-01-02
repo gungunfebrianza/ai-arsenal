@@ -22,12 +22,15 @@ pub struct ClaudeProvider;
 pub const BRIDGE_FILENAME: &str = "ai_arsenal_bridge.py";
 pub const TELEMETRY_FILENAME: &str = "ai-arsenal-claude-telemetry.json";
 
-const BRIDGE_PLUGIN_SOURCE: &str = r#""""AI Arsenal telemetry bridge plugin for Claude Code statusline-toolkit.
+const BRIDGE_MANAGED_MARKER: &str = "# ai-arsenal-managed: true";
+
+const BRIDGE_PLUGIN_SOURCE: &str = r#"# ai-arsenal-managed: true (remove this line to keep manual edits)
+"""AI Arsenal telemetry bridge plugin for Claude Code statusline-toolkit.
 
 Writes official Claude Code statusLine stdin telemetry (rate_limits, model,
-cost, context_window) to ~/.claude/ai-arsenal-claude-telemetry.json so the
-AI Arsenal tray app can show live 5-hour and 7-day Claude Code quota bars.
-Returns None so it adds zero clutter to your terminal status line.
+cost, context_window) to ~/.claude/ai-arsenal-claude-telemetry.json (or
+$CLAUDE_CONFIG_DIR) so the AI Arsenal tray app can show live 5-hour and 7-day
+Claude Code quota bars. Returns None so it adds zero clutter to your status line.
 """
 
 from __future__ import annotations
@@ -45,7 +48,8 @@ PRIORITY = -100
 def segment(data: dict[str, Any], use_color: bool) -> str | None:
     tmp: Path | None = None
     try:
-        claude_dir = Path.home() / ".claude"
+        cfg_dir = os.environ.get("CLAUDE_CONFIG_DIR", "").strip()
+        claude_dir = Path(cfg_dir).expanduser() if cfg_dir else (Path.home() / ".claude")
         target = claude_dir / "ai-arsenal-claude-telemetry.json"
         tmp = claude_dir / f"ai-arsenal-claude-telemetry.{os.getpid()}.tmp"
         now = datetime.now(timezone.utc).isoformat()
@@ -213,21 +217,40 @@ fn jsonl_disk_cache_path() -> Option<PathBuf> {
                 .join("claude_jsonl_cache.json")
         })
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
     {
         user_home_dir().map(|home| {
-            home.join(".cache")
+            home.join("Library")
+                .join("Caches")
                 .join("ai-arsenal")
                 .join("claude_jsonl_cache.json")
         })
     }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        std::env::var_os("XDG_CACHE_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| user_home_dir().map(|home| home.join(".cache")))
+            .map(|base| base.join("ai-arsenal").join("claude_jsonl_cache.json"))
+    }
 }
 
 fn load_jsonl_disk_cache() -> HashMap<PathBuf, CachedJsonlFile> {
-    let Some(path) = jsonl_disk_cache_path() else {
-        return HashMap::new();
-    };
-    let Ok(raw) = fs::read(&path) else {
+    let mut candidates = Vec::new();
+    if let Some(p) = jsonl_disk_cache_path() {
+        candidates.push(p);
+    }
+    // Fall back once to legacy ~/.cache/ai-arsenal on macOS if the new Caches path doesn't exist yet
+    #[cfg(target_os = "macos")]
+    if let Some(home) = user_home_dir() {
+        candidates.push(
+            home.join(".cache")
+                .join("ai-arsenal")
+                .join("claude_jsonl_cache.json"),
+        );
+    }
+    let Some(raw) = candidates.into_iter().find_map(|p| fs::read(p).ok()) else {
         return HashMap::new();
     };
     let Ok(parsed) = serde_json::from_slice::<PersistedJsonlCache>(&raw) else {
@@ -342,6 +365,12 @@ fn dir_mtime_cache() -> &'static StdMutex<HashMap<PathBuf, CachedDirListing>> {
 }
 
 fn claude_home() -> Option<PathBuf> {
+    if let Ok(raw) = std::env::var("CLAUDE_CONFIG_DIR") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return Some(crate::providers::expand_tilde(trimmed));
+        }
+    }
     user_home_dir().map(|h| h.join(".claude"))
 }
 
@@ -380,13 +409,28 @@ pub fn install_bridge_plugin() -> Result<PathBuf, String> {
     Ok(path)
 }
 
-/// Silently upgrades an already-installed bridge plugin if its source differs from the
-/// current version (e.g. upgrading to PID-scoped atomic temp files).
+/// Upgrades an already-installed managed bridge plugin if its source differs from the
+/// current version. Never overwrites a file the user edited after removing the managed
+/// marker (EXT-016).
+fn should_auto_upgrade_bridge(existing: &str) -> bool {
+    if existing == BRIDGE_PLUGIN_SOURCE {
+        return false;
+    }
+    if existing.starts_with(BRIDGE_MANAGED_MARKER) {
+        return true;
+    }
+    // Allow one-time upgrade from the unmodified pre-marker shipped bridge
+    existing.starts_with("\"\"\"AI Arsenal telemetry bridge plugin for Claude Code statusline-toolkit.")
+        && existing.contains("ai-arsenal-claude-telemetry.")
+}
+
 pub fn upgrade_bridge_plugin_if_outdated() {
     if let Some(path) = bridge_plugin_path() {
         if let Ok(existing) = fs::read_to_string(&path) {
-            if existing != BRIDGE_PLUGIN_SOURCE {
-                let _ = fs::write(&path, BRIDGE_PLUGIN_SOURCE);
+            if should_auto_upgrade_bridge(&existing) {
+                if let Err(err) = fs::write(&path, BRIDGE_PLUGIN_SOURCE) {
+                    crate::logging::log_err("claude", "upgrade bridge plugin", err);
+                }
             }
         }
     }
@@ -396,6 +440,14 @@ pub fn remove_bridge_plugin() -> Result<(), String> {
     if let Some(path) = bridge_plugin_path() {
         if path.exists() {
             fs::remove_file(&path).map_err(|e| e.to_string())?;
+        }
+    }
+    // Also clear stale telemetry JSON so unlinking stops reading old bridge limits (EXT-016)
+    if let Some(tel) = telemetry_file_path() {
+        if tel.exists() {
+            if let Err(err) = fs::remove_file(&tel) {
+                crate::logging::log_err("claude", "remove bridge telemetry file", err);
+            }
         }
     }
     Ok(())
@@ -461,9 +513,11 @@ fn collect_recent_jsonl_files(
     };
 
     // Fast path for leaf project subdirectories whose mtime hasn't changed:
-    // re-stat only the previously known recent .jsonl files instead of scanning all entries.
+    // Cache ALL `.jsonl` paths in the directory (creating/deleting files updates dir_mtime,
+    // while appending to an existing older session does not), then re-stat them (EXT-050).
     let mut subdirs: Vec<PathBuf> = Vec::new();
-    let mut direct_files: Vec<(PathBuf, Option<SystemTime>, u64)> = Vec::new();
+    let mut all_jsonl_files: Vec<(PathBuf, Option<SystemTime>, u64)> = Vec::new();
+    let mut recent_files: Vec<(PathBuf, Option<SystemTime>, u64)> = Vec::new();
     let cached_hit = dir_cache
         .get(dir)
         .filter(|entry| dir_mtime.is_some() && entry.modified == dir_mtime)
@@ -484,8 +538,10 @@ fn collect_recent_jsonl_files(
                 continue;
             };
             let modified = meta.modified().ok();
+            let len = meta.len();
+            all_jsonl_files.push((path.clone(), modified, len));
             if modified.map(|m| m >= cutoff_sys).unwrap_or(false) {
-                direct_files.push((path, modified, meta.len()));
+                recent_files.push((path, modified, len));
             }
         }
     }
@@ -494,8 +550,10 @@ fn collect_recent_jsonl_files(
         for (path, _, _) in cached.files {
             if let Ok(meta) = fs::metadata(&path) {
                 let modified = meta.modified().ok();
+                let len = meta.len();
+                all_jsonl_files.push((path.clone(), modified, len));
                 if modified.map(|m| m >= cutoff_sys).unwrap_or(false) {
-                    direct_files.push((path, modified, meta.len()));
+                    recent_files.push((path, modified, len));
                 }
             }
         }
@@ -505,10 +563,10 @@ fn collect_recent_jsonl_files(
         dir.to_path_buf(),
         CachedDirListing {
             modified: dir_mtime,
-            files: direct_files.clone(),
+            files: all_jsonl_files,
         },
     );
-    out.extend(direct_files);
+    out.extend(recent_files);
 
     for sub in subdirs {
         collect_recent_jsonl_files(&sub, cutoff_sys, out, visited_dirs, dir_cache);
@@ -742,7 +800,7 @@ fn scan_local_claude_activity() -> LocalActivityStats {
     if !jobs.is_empty() {
         let total_unread: u64 = jobs.iter().map(|j| j.unread_bytes).sum();
         // Sort largest files first so parallel workers finish balanced
-        jobs.sort_by(|a, b| b.unread_bytes.cmp(&a.unread_bytes));
+        jobs.sort_by_key(|j| std::cmp::Reverse(j.unread_bytes));
 
         let parse_one = |job: &mut ParseJob| {
             let new_offset =
@@ -866,6 +924,7 @@ fn build_claude_bucket(
         )
     };
 
+    let is_long_window = QuotaBucket::classify_long_window(window, name);
     Some(QuotaBucket {
         id: id.to_string(),
         name: name.to_string(),
@@ -875,11 +934,23 @@ fn build_claude_bucket(
         reset_time,
         expired: is_expired,
         unknown: false,
+        stale: false,
+        is_long_window,
     })
 }
 
 /// How long a reported limit counts as live. Claude Code only reports while it is in use.
 const LIVE_TELEMETRY_MINS: i64 = 15;
+/// After this age, reported Claude limits stay visible ("SEEN X AGO") but stop driving
+/// low-quota alerts, reset reminders, and the tray gauge (EXT-027).
+const STALE_TELEMETRY_HOURS: i64 = 12;
+
+fn is_telemetry_stale(reported_at: Option<DateTime<Utc>>, now: DateTime<Utc>) -> bool {
+    match reported_at {
+        Some(at) => (now - at) >= Duration::hours(STALE_TELEMETRY_HOURS),
+        None => true,
+    }
+}
 
 fn describe_age(age: Duration) -> String {
     let mins = age.num_minutes().max(0);
@@ -1000,9 +1071,22 @@ async fn fetch_claude(_settings: &AppSettings) -> ProviderSnapshot {
         };
     }
 
-    let activity = tokio::task::spawn_blocking(scan_local_claude_activity)
-        .await
-        .unwrap_or_default();
+    let activity = match tokio::time::timeout(
+        StdDuration::from_secs(15),
+        tokio::task::spawn_blocking(scan_local_claude_activity),
+    )
+    .await
+    {
+        Ok(Ok(stats)) => stats,
+        Ok(Err(err)) => {
+            crate::logging::log_err("claude", "local log scan task failed", err);
+            LocalActivityStats::default()
+        }
+        Err(_) => {
+            crate::logging::log_warn("claude", "local log scan timed out after 15s");
+            LocalActivityStats::default()
+        }
+    };
 
     let telemetry: Option<ClaudeTelemetryFile> = telemetry_file_path()
         .and_then(|p| fs::read_to_string(p).ok())
@@ -1046,6 +1130,14 @@ async fn fetch_claude(_settings: &AppSettings) -> ProviderSnapshot {
                     .or(tel.updated_at.as_deref())
                     .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
                     .map(|dt| dt.with_timezone(&Utc));
+                let reading_is_stale = !all_expired && is_telemetry_stale(reported_at, now_utc);
+                if reading_is_stale {
+                    for b in &mut buckets {
+                        if !b.expired {
+                            b.stale = true;
+                        }
+                    }
+                }
                 let (badge, sync_note) =
                     describe_limit_freshness(reported_at, all_expired, now_utc);
                 limits_badge = Some(badge);
@@ -1356,5 +1448,20 @@ assert second["rate_limits_at"] == first["rate_limits_at"]
         assert!(bucket.expired);
         assert!((bucket.remaining_fraction - 1.0).abs() < 0.001);
         assert!(bucket.reset_time.is_none());
+    }
+
+    #[test]
+    fn custom_bridge_without_managed_marker_is_not_overwritten() {
+        assert!(!should_auto_upgrade_bridge(BRIDGE_PLUGIN_SOURCE));
+        assert!(should_auto_upgrade_bridge("# ai-arsenal-managed: true\nold content"));
+        assert!(!should_auto_upgrade_bridge("# my custom claude bridge\ndef segment(d, c): return None"));
+    }
+
+    #[test]
+    fn stale_claude_telemetry_cutoff_flags_old_readings() {
+        let now = Utc::now();
+        assert!(!is_telemetry_stale(Some(now - Duration::hours(2)), now));
+        assert!(is_telemetry_stale(Some(now - Duration::hours(13)), now));
+        assert!(is_telemetry_stale(None, now));
     }
 }
