@@ -21,6 +21,22 @@ export interface QuotaBucket {
   expired: boolean;
   /** The provider reported this limit without a usable number. */
   unknown?: boolean;
+  /** Reading is older than the freshness cutoff (shown on screen, excluded from alerts/tray). */
+  stale?: boolean;
+  /** Backend classification of whether this bucket is a long reset cycle (>= 24h). */
+  isLongWindow?: boolean;
+}
+
+export interface ProviderMeta {
+  id: string;
+  name: string;
+  shortName: string;
+  kind: "cli" | "api_balance" | string;
+  cliInstallHint: string | null;
+  supportsHide: boolean;
+  supportsRefresh: boolean;
+  supportsMute: boolean;
+  supportsCliSettings: boolean;
 }
 
 export interface QuotaGroup {
@@ -212,6 +228,8 @@ export interface DashboardPayload {
   hasDeepseekApiKey?: boolean;
   hasOpenrouterApiKey?: boolean;
   notices?: string[];
+  providerCatalog?: ProviderMeta[];
+  notificationPermission?: string | null;
   lastPollAt: string | null;
 }
 

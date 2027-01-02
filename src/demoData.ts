@@ -1,4 +1,5 @@
 import type { DashboardPayload, HistoryPoint, ThemeMode } from "./types";
+import { DEFAULT_PROVIDER_CATALOG, DEFAULT_SETTINGS } from "./utils/format";
 
 export function isBrowserDemoMode(): boolean {
   if (typeof window === "undefined") return false;
@@ -111,37 +112,12 @@ function buildDemoBase(): DashboardPayload {
     autostartEnabled: true,
     claudeBridgeInstalled: true,
     settings: {
-      pollIntervalSecs: 60,
-      notificationsEnabled: true,
-      notificationSoundEnabled: true,
-      notificationSoundStyle: "chime",
-      notificationSoundVolume: 75,
-      resetRemindersEnabled: true,
-      resetReminderMinRemainingPct: 1,
-      quietHoursEnabled: false,
-      quietHoursStart: 23,
-      quietHoursEnd: 8,
-      snoozeUntil: null,
-      warnThresholdPct: 20,
-      criticalThresholdPct: 10,
-      trayMetric: "lowest_all",
-      menuBarDisplayMode: "lowest_pct",
-      windowHeightPreset: "standard",
+      ...DEFAULT_SETTINGS,
       smartPollingEnabled: false,
-      quotaBackAlertsEnabled: true,
-      mutedProviders: [],
-      mutedResetCycles: {},
-      hiddenProviders: [],
-      providerOrder: ["antigravity", "codex", "claude"],
       pinWindow: true,
       theme,
-      globalShortcut: "Ctrl+Shift+A",
-      agyPathOverride: null,
-      codexPathOverride: null,
-      deepseekApiKey: null,
-      openrouterApiKey: null,
-      windowsAcrylic: false,
     },
+    providerCatalog: DEFAULT_PROVIDER_CATALOG,
     expiringQuotas: [],
     cliDiagnostics: [
       {

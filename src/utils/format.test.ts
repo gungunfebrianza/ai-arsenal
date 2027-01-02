@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
 import {
+  DEFAULT_PROVIDER_CATALOG,
+  DEFAULT_SETTINGS,
+  computeDepletesBeforeReset,
+  getProviderMeta,
+  isLongResetWindow,
+  isServiceExpiringSoon,
   setUse24hClock,
   usableReadings,
   buildFleetStatusReport,
@@ -47,14 +53,91 @@ describe("format utilities", () => {
   });
 
   it("maps remaining ratios to health colors respecting thresholds", () => {
+    // Defaults match AppSettings (warn=20%, crit=10%)
     expect(getHealthColor(0.85)).toBe("var(--emerald)");
-    expect(getHealthColor(0.35)).toBe("var(--amber)");
-    expect(getHealthColor(0.12)).toBe("var(--red)");
+    expect(getHealthColor(0.15)).toBe("var(--amber)");
+    expect(getHealthColor(0.08)).toBe("var(--red)");
 
     // Custom thresholds: warn=30%, crit=15%
     expect(getHealthColorHex(0.35, 30, 15)).toBe("#10b981");
     expect(getHealthColorHex(0.25, 30, 15)).toBe("#f59e0b");
     expect(getHealthColorHex(0.15, 30, 15)).toBe("#ef4444");
+  });
+
+  it("classifies long reset windows, depletion, and expiring Vault cards consistently", () => {
+    expect(
+      isLongResetWindow({
+        id: "b1",
+        name: "Five Hour",
+        description: null,
+        window: "5h",
+        remainingFraction: 0.5,
+        resetTime: null,
+        expired: false,
+      }),
+    ).toBe(false);
+    expect(
+      isLongResetWindow({
+        id: "b2",
+        name: "24h cap",
+        description: null,
+        window: "24h",
+        remainingFraction: 0.5,
+        resetTime: null,
+        expired: false,
+      }),
+    ).toBe(true);
+    expect(
+      isLongResetWindow({
+        id: "b3",
+        name: "Backend override",
+        description: null,
+        window: "custom",
+        remainingFraction: 0.5,
+        resetTime: null,
+        expired: false,
+        isLongWindow: true,
+      }),
+    ).toBe(true);
+
+    expect(computeDepletesBeforeReset(0.2, 10, 5)).toBe(true);
+    expect(computeDepletesBeforeReset(0.2, 0.1, 5)).toBe(false);
+    expect(computeDepletesBeforeReset(0.8, 5, 2)).toBe(false);
+
+    const now = Date.parse("2027-01-02T12:00:00Z");
+    const baseSvc = {
+      id: "s1",
+      name: "Flow",
+      subtitle: "",
+      iconKey: "film",
+      accentColor: "#fff",
+      unit: "credits" as const,
+      displayMode: "remaining" as const,
+      currentValue: 500,
+      maxValue: 1000,
+      resetLabel: null,
+      resetAt: null,
+      nextResetAt: "2027-01-03T06:00:00Z",
+      remindBeforeReset: true,
+      reminderLeadHours: 24,
+      dashboardUrl: null,
+      staleCheckinDays: null,
+      autoRenewPrompt: true,
+      spentThisMonth: 0,
+      spentMonthKey: null,
+      notes: "",
+      alertBelowPct: 20,
+      updatedAt: "2027-01-02T00:00:00Z",
+    };
+    expect(isServiceExpiringSoon(baseSvc, now)).toBe(true);
+    expect(
+      isServiceExpiringSoon({ ...baseSvc, nextResetAt: "2027-01-01T00:00:00Z" }, now),
+    ).toBe(false);
+    expect(getProviderMeta(DEFAULT_PROVIDER_CATALOG, "deepseek-api").supportsCliSettings).toBe(
+      false,
+    );
+    expect(DEFAULT_SETTINGS.warnThresholdPct).toBe(20);
+    expect(DEFAULT_SETTINGS.criticalThresholdPct).toBe(10);
   });
 
   it("computes safe burn pace until reset", () => {

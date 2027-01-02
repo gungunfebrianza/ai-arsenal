@@ -1,12 +1,20 @@
 import React, { useMemo, useState } from "react";
 import { ChevronDown, ChevronRight, Clock } from "lucide-react";
-import type { ManualService, ProviderSnapshot } from "../types";
-import { formatLocalResetClock, hasReading } from "../utils/format";
+import type { ManualService, ProviderMeta, ProviderSnapshot } from "../types";
+import {
+  formatLocalResetClock,
+  getProviderMeta,
+  getServiceResetAt,
+  hasReading,
+  isLongResetWindow,
+} from "../utils/format";
 import { CountdownText, useMinuteClockMs } from "./ClockText";
 
 interface ResetHorizonProps {
   providers: ProviderSnapshot[];
+  providerCatalog?: ProviderMeta[];
   manualServices?: ManualService[];
+  resetMinRemainingPct?: number;
   onFocusProvider: (providerId: string) => void;
   onJumpToManual?: () => void;
 }
@@ -45,7 +53,14 @@ const TICKS = [
 const LANE_OFFSETS = [0, -6, 6];
 
 export const ResetHorizon: React.FC<ResetHorizonProps> = React.memo(
-  ({ providers, manualServices = [], onFocusProvider, onJumpToManual }) => {
+  ({
+    providers,
+    providerCatalog,
+    manualServices = [],
+    resetMinRemainingPct = 1,
+    onFocusProvider,
+    onJumpToManual,
+  }) => {
     const nowMs = useMinuteClockMs();
     const [hoveredId, setHoveredId] = useState<string | null>(null);
     const [collapsed, setCollapsed] = useState<boolean>(() => {
@@ -69,17 +84,11 @@ export const ResetHorizon: React.FC<ResetHorizonProps> = React.memo(
     };
 
     const nodes = useMemo<HorizonNode[]>(() => {
+      const minUrgentPct = Math.max(1, resetMinRemainingPct);
       const raw: Omit<HorizonNode, "rowOffset">[] = [];
       for (const p of providers) {
         if (p.status !== "ok") continue;
-        const short =
-          p.id === "antigravity"
-            ? "AGY"
-            : p.id === "codex"
-              ? "Codex"
-              : p.id === "claude"
-                ? "Claude"
-                : p.name;
+        const short = getProviderMeta(providerCatalog, p.id, p.name).shortName;
 
         for (const g of p.groups) {
           for (const b of g.buckets) {
@@ -92,10 +101,9 @@ export const ResetHorizon: React.FC<ResetHorizonProps> = React.memo(
             const remainingPct = Math.round(
               Math.max(0, Math.min(1, b.remainingFraction)) * 100,
             );
-            const isLong =
-              b.window === "weekly" || b.window === "monthly" || b.window === "7d";
+            const isLong = isLongResetWindow(b);
             const isUrgentUnused =
-              isLong && secsLeft <= 86_400 && remainingPct >= 10;
+              isLong && secsLeft <= 86_400 && remainingPct >= minUrgentPct;
 
             raw.push({
               id: b.id,
@@ -116,7 +124,7 @@ export const ResetHorizon: React.FC<ResetHorizonProps> = React.memo(
 
       // Include Manual Services that have an explicit scheduled reset (`resetAt` or `nextResetAt`)
       for (const svc of manualServices) {
-        const effectiveResetAt = svc.resetAt ?? svc.nextResetAt ?? null;
+        const effectiveResetAt = getServiceResetAt(svc);
         if (!effectiveResetAt) continue;
         const ts = Date.parse(effectiveResetAt);
         if (Number.isNaN(ts)) continue;
@@ -133,7 +141,7 @@ export const ResetHorizon: React.FC<ResetHorizonProps> = React.memo(
         const isUrgentUnused =
           (svc.remindBeforeReset ?? true) &&
           secsLeft <= leadSecs &&
-          remainingPct >= 10;
+          remainingPct >= minUrgentPct;
 
         raw.push({
           id: `manual:${svc.id}`,
@@ -178,7 +186,7 @@ export const ResetHorizon: React.FC<ResetHorizonProps> = React.memo(
         laneLastX[bestLane] = item.posPct;
         return { ...item, rowOffset: LANE_OFFSETS[bestLane] };
       });
-    }, [providers, manualServices, nowMs]);
+    }, [providers, providerCatalog, manualServices, resetMinRemainingPct, nowMs]);
 
     if (nodes.length === 0) return null;
 

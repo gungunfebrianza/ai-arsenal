@@ -102,10 +102,6 @@ function useAdaptiveClockMs(needsSeconds: boolean): number {
   );
 }
 
-export function useWallClockMs(): number {
-  return useSyncExternalStore(subscribe, getSnapshot);
-}
-
 /**
  * Coarse 60-second monotonic wall-clock hook for layout/timeline/projection consumers
  * so cards, sparklines, and timelines avoid unnecessary 1-second re-renders.

@@ -79,9 +79,12 @@ import {
   type SettingsSection,
 } from "./components/SettingsTab";
 import {
+  DEFAULT_PROVIDER_CATALOG,
+  DEFAULT_SETTINGS,
   buildFleetStatusReport,
   formatUnitValue,
   getHealthColor,
+  getProviderMeta,
   isCycleMuted,
   isUsageLimit,
   usableReadings,
@@ -99,39 +102,6 @@ interface ToastState {
   /** Overrides how long the toast stays. */
   durationMs?: number;
 }
-
-const DEFAULT_SETTINGS: AppSettings = {
-  pollIntervalSecs: 60,
-  notificationsEnabled: true,
-  notificationSoundEnabled: true,
-  notificationSoundStyle: "chime",
-  notificationSoundVolume: 75,
-  resetRemindersEnabled: true,
-  resetReminderMinRemainingPct: 1,
-  quietHoursEnabled: false,
-  quietHoursStart: 23,
-  quietHoursEnd: 8,
-  snoozeUntil: null,
-  warnThresholdPct: 20,
-  criticalThresholdPct: 10,
-  trayMetric: "lowest_all",
-  menuBarDisplayMode: "lowest_pct",
-  windowHeightPreset: "standard",
-  smartPollingEnabled: true,
-  quotaBackAlertsEnabled: true,
-  mutedProviders: [],
-  mutedResetCycles: {},
-  hiddenProviders: [],
-  providerOrder: ["antigravity", "codex", "claude"],
-  pinWindow: false,
-  theme: "obsidian",
-  globalShortcut: "Ctrl+Shift+A",
-  agyPathOverride: null,
-  codexPathOverride: null,
-  deepseekApiKey: null,
-  openrouterApiKey: null,
-  windowsAcrylic: false,
-};
 
 function formatIpcError(err: unknown): string {
   if (typeof err === "string") return err;
@@ -170,6 +140,8 @@ export const App: React.FC = () => {
     supportsWindowsAcrylic: false,
     hasDeepseekApiKey: false,
     hasOpenrouterApiKey: false,
+    providerCatalog: DEFAULT_PROVIDER_CATALOG,
+    notificationPermission: null,
     lastPollAt: null,
   });
   const [refreshing, setRefreshing] = useState(false);
@@ -188,6 +160,8 @@ export const App: React.FC = () => {
   const lastHiddenAtRef = useRef<number | null>(null);
   const refreshingRef = useRef(false);
   refreshingRef.current = refreshing;
+  const manualServicesRef = useRef<ManualService[]>(data.manualServices);
+  manualServicesRef.current = data.manualServices;
   const pendingSettingsCountRef = useRef(0);
   const isMac = isMacOS();
 
@@ -482,14 +456,14 @@ export const App: React.FC = () => {
           pendingSettingsCountRef.current - 1,
         );
         reportError(err);
-        // Re-fetch authoritative backend state on error so concurrent edits never corrupt rollback
+        // Re-fetch authoritative backend state on error so concurrent edits never corrupt rollback (EXT-054)
         getDashboardState()
           .then((fresh) => {
             if (pendingSettingsCountRef.current === 0) {
-              setData(fresh);
+              setData((prev) => (fresh.revision >= prev.revision ? fresh : prev));
             }
           })
-          .catch(() => {});
+          .catch((e) => console.warn("[AI Arsenal] Failed to resync after settings error:", e));
         return false;
       }
     },
@@ -507,15 +481,13 @@ export const App: React.FC = () => {
   );
 
   const handleToggleMiniMode = useCallback(() => {
-    setMiniModeState((prev) => {
-      const next = !prev;
-      if (next) switchTab("live");
-      setMiniMode(next, computeMiniHeight(data.providers.length)).catch(
-        () => {},
-      );
-      return next;
-    });
-  }, [computeMiniHeight, data.providers.length, switchTab]);
+    const next = !miniMode;
+    setMiniModeState(next);
+    if (next) switchTab("live");
+    setMiniMode(next, computeMiniHeight(data.providers.length)).catch((err) =>
+      console.warn("[AI Arsenal] setMiniMode failed:", err),
+    );
+  }, [computeMiniHeight, data.providers.length, miniMode, switchTab]);
 
   const openCommandPalette = useCallback(() => {
     // Expand out of Mini HUD so the full searchable command list has room
@@ -555,14 +527,11 @@ export const App: React.FC = () => {
 
   const handleSetWindowHeight = useCallback(
     async (preset: WindowHeightPreset) => {
-      if (miniMode) {
-        setMiniModeState(false);
-      }
       if (await handlePatchSettings({ windowHeightPreset: preset })) {
         reportSuccess(`Flyout height set to ${preset}`);
       }
     },
-    [handlePatchSettings, miniMode, reportSuccess],
+    [handlePatchSettings, reportSuccess],
   );
 
   const handleToggleSmartPolling = useCallback(async () => {
@@ -619,13 +588,18 @@ export const App: React.FC = () => {
     async (providerId: string) => {
       const current = data.settings.hiddenProviders ?? [];
       if (current.includes(providerId)) return;
-      const totalKnown = Math.max(
-        1,
-        data.settings.providerOrder?.length || data.providers.length || 3,
-      );
-      if (totalKnown - current.length <= 1) {
-        reportError("Keep at least one live provider enabled.");
-        return;
+      const meta = getProviderMeta(data.providerCatalog, providerId);
+      if (meta.kind === "cli") {
+        const cliIds = (data.providerCatalog ?? DEFAULT_PROVIDER_CATALOG)
+          .filter((p) => p.kind === "cli")
+          .map((p) => p.id);
+        const hiddenCliCount = cliIds.filter((id) =>
+          current.includes(id),
+        ).length;
+        if (cliIds.length - hiddenCliCount <= 1) {
+          reportError("Keep at least one live provider enabled.");
+          return;
+        }
       }
       const ok = await handlePatchSettings({
         hiddenProviders: [...current, providerId],
@@ -635,8 +609,8 @@ export const App: React.FC = () => {
       }
     },
     [
-      data.providers.length,
-      data.settings,
+      data.providerCatalog,
+      data.settings.hiddenProviders,
       handlePatchSettings,
       reportError,
       reportSuccess,
@@ -837,10 +811,9 @@ export const App: React.FC = () => {
 
   const handleReorderManual = useCallback(
     async (orderedIds: string[]) => {
-      // Optimistic reorder for zero-latency drag & drop
-      let snapshot: ManualService[] = [];
+      // Optimistic reorder for zero-latency drag & drop (snapshot read outside updater, EXT-054)
+      const snapshot = manualServicesRef.current;
       setData((prev) => {
-        snapshot = prev.manualServices;
         const map = new Map(prev.manualServices.map((m) => [m.id, m]));
         const next = orderedIds
           .map((id) => map.get(id))
@@ -860,14 +833,11 @@ export const App: React.FC = () => {
   const handleDeleteManual = useCallback(
     async (svc: ManualService, index: number) => {
       // Optimistic delete with rollback on failure and 5.5s Undo toast on success
-      let prevServices: ManualService[] = [];
-      setData((prev) => {
-        prevServices = prev.manualServices;
-        return {
-          ...prev,
-          manualServices: prev.manualServices.filter((m) => m.id !== svc.id),
-        };
-      });
+      const prevServices = manualServicesRef.current;
+      setData((prev) => ({
+        ...prev,
+        manualServices: prev.manualServices.filter((m) => m.id !== svc.id),
+      }));
       const ok = await runPayloadAction(() => deleteManualService(svc.id));
       if (!ok) {
         setData((prev) => ({ ...prev, manualServices: prevServices }));
@@ -1045,7 +1015,8 @@ export const App: React.FC = () => {
     }
     const avg = activeFracs.reduce((s, v) => s + v, 0) / activeFracs.length;
     const min = activeFracs.reduce((m, v) => Math.min(m, v), 1);
-    if (min < 0.2) {
+    const warnFrac = Math.max(0.01, Math.min(0.95, data.settings.warnThresholdPct / 100));
+    if (min <= warnFrac) {
       return { ratio: avg, color: "#ef4444", vibe: "LOW FUEL", tone: "is-red" };
     }
     if (hasExpiring) {
@@ -1066,15 +1037,21 @@ export const App: React.FC = () => {
     }
     return {
       ratio: avg,
-      color: getHealthColor(min),
+      color: getHealthColor(
+        min,
+        data.settings.warnThresholdPct,
+        data.settings.criticalThresholdPct,
+      ),
       vibe: "COOKING",
       tone: "is-cyan",
     };
   }, [
     data.expiringQuotas,
     data.providers,
+    data.settings.criticalThresholdPct,
     data.settings.notificationsEnabled,
     data.settings.resetRemindersEnabled,
+    data.settings.warnThresholdPct,
     isHealthy,
   ]);
 
@@ -1189,7 +1166,11 @@ export const App: React.FC = () => {
           <button
             type="button"
             className="chrome-btn"
-            onClick={() => hideWindow()}
+            onClick={() =>
+              hideWindow().catch((err) =>
+                console.warn("[AI Arsenal] hideWindow failed:", err),
+              )
+            }
             title={
               isMac
                 ? "Hide to menu bar (Esc)"
@@ -1299,6 +1280,7 @@ export const App: React.FC = () => {
         {(miniMode || tab === "live") && (
           <LiveProvidersTab
             providers={data.providers}
+            providerCatalog={data.providerCatalog}
             manualServices={data.manualServices}
             burnRates={data.burnRates}
             expiringQuotas={data.expiringQuotas}
@@ -1356,6 +1338,8 @@ export const App: React.FC = () => {
           <SettingsTab
             settings={data.settings}
             providers={data.providers}
+            providerCatalog={data.providerCatalog}
+            notificationPermission={data.notificationPermission}
             autostartEnabled={data.autostartEnabled}
             claudeBridgeInstalled={data.claudeBridgeInstalled}
             supportsWindowsAcrylic={Boolean(data.supportsWindowsAcrylic)}

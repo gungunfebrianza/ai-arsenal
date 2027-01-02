@@ -32,11 +32,13 @@ import type {
   MenuBarDisplayMode,
   NotificationSoundStyle,
   PathValidationResult,
+  ProviderMeta,
   ProviderSnapshot,
   ThemeMode,
   WindowHeightPreset,
 } from "../types";
 import { previewBackupJson, setBlurHideSuppressed } from "../api";
+import { DEFAULT_PROVIDER_CATALOG } from "../utils/format";
 import { isLinux, isMacOS, isWindows, keyStoreName } from "../utils/platform";
 import { ArsenalSlidebar } from "./ArsenalSlidebar";
 import { CountdownText, useMinuteClockMs } from "./ClockText";
@@ -48,6 +50,8 @@ export type SettingsSection = "general" | "alerts" | "providers";
 interface SettingsTabProps {
   settings: AppSettings;
   providers: ProviderSnapshot[];
+  providerCatalog?: ProviderMeta[];
+  notificationPermission?: string | null;
   autostartEnabled: boolean;
   claudeBridgeInstalled: boolean;
   supportsWindowsAcrylic: boolean;
@@ -130,12 +134,6 @@ const WINDOW_HEIGHTS: { id: WindowHeightPreset; label: string }[] = [
   { id: "tall", label: "Tall" },
 ];
 
-const PROVIDER_CATALOG = [
-  { id: "antigravity", label: "Antigravity" },
-  { id: "codex", label: "OpenAI Codex" },
-  { id: "claude", label: "Claude Code" },
-];
-
 const MIN_UNUSED_OPTIONS = [1, 5, 10, 25];
 const VIZ_BARS = [0, 1, 2, 3, 4, 5, 6];
 const HOURS_24 = Array.from({ length: 24 }, (_, h) => h);
@@ -166,6 +164,8 @@ function formatKeyEventToShortcut(e: KeyboardEvent): string | null {
 export const SettingsTab: React.FC<SettingsTabProps> = ({
   settings,
   providers,
+  providerCatalog,
+  notificationPermission,
   autostartEnabled,
   claudeBridgeInstalled,
   supportsWindowsAcrylic,
@@ -398,24 +398,35 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
     return opts;
   }, [providers]);
 
+  const cliCatalog = useMemo(() => {
+    const source =
+      providerCatalog && providerCatalog.length > 0
+        ? providerCatalog
+        : DEFAULT_PROVIDER_CATALOG;
+    return source
+      .filter((p) => p.kind === "cli")
+      .map((p) => ({ id: p.id, label: p.name }));
+  }, [providerCatalog]);
+
   const orderedProviders = useMemo(() => {
     const order = settings.providerOrder?.length
       ? settings.providerOrder
-      : PROVIDER_CATALOG.map((p) => p.id);
-    return [...PROVIDER_CATALOG].sort((a, b) => {
+      : cliCatalog.map((p) => p.id);
+    return [...cliCatalog].sort((a, b) => {
       const ia = order.indexOf(a.id);
       const ib = order.indexOf(b.id);
       return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
     });
-  }, [settings.providerOrder]);
+  }, [cliCatalog, settings.providerOrder]);
 
   const toggleProviderVisible = async (id: string) => {
     const hidden = new Set(settings.hiddenProviders ?? []);
     if (hidden.has(id)) {
       hidden.delete(id);
     } else {
-      // Keep at least 1 live provider enabled
-      if (PROVIDER_CATALOG.length - hidden.size <= 1) {
+      const isCli = cliCatalog.some((p) => p.id === id);
+      const hiddenCliCount = cliCatalog.filter((p) => hidden.has(p.id)).length;
+      if (isCli && cliCatalog.length - hiddenCliCount <= 1) {
         onError("Keep at least one live provider enabled.");
         return;
       }
@@ -904,6 +915,17 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
               )}
             </div>
 
+            {notificationPermission === "denied" && (
+              <div className="setting-row">
+                <div>
+                  <strong>OS Notification Permission Denied</strong>
+                  <span>
+                    Enable AI Arsenal in your system notification settings to receive desktop alerts.
+                  </span>
+                </div>
+              </div>
+            )}
+
             <div className="setting-row">
               <div>
                 <strong>Notification Sound</strong>
@@ -1354,10 +1376,21 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
 
             <div className="setting-row is-stacked">
               <div className="setting-label-row">
-                <strong>DeepSeek API Key (Optional)</strong>
-                <span className="mono-accent is-emerald">
-                  {hasDeepseekApiKey ? "Connected (Encrypted)" : "Off"}
-                </span>
+                <strong title="DeepSeek API">DeepSeek API Key (Optional)</strong>
+                <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                  {(settings.hiddenProviders ?? []).includes("deepseek-api") && (
+                    <button
+                      type="button"
+                      className="head-inline-btn"
+                      onClick={() => toggleProviderVisible("deepseek-api")}
+                    >
+                      Show card
+                    </button>
+                  )}
+                  <span className="mono-accent is-emerald">
+                    {hasDeepseekApiKey ? "Connected (Encrypted)" : "Off"}
+                  </span>
+                </div>
               </div>
               <div className="path-input-row">
                 <input
@@ -1404,10 +1437,21 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
 
             <div className="setting-row is-stacked">
               <div className="setting-label-row">
-                <strong>OpenRouter API Key (Optional)</strong>
-                <span className="mono-accent is-emerald">
-                  {hasOpenrouterApiKey ? "Connected (Encrypted)" : "Off"}
-                </span>
+                <strong title="OpenRouter API">OpenRouter API Key (Optional)</strong>
+                <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                  {(settings.hiddenProviders ?? []).includes("openrouter-api") && (
+                    <button
+                      type="button"
+                      className="head-inline-btn"
+                      onClick={() => toggleProviderVisible("openrouter-api")}
+                    >
+                      Show card
+                    </button>
+                  )}
+                  <span className="mono-accent is-emerald">
+                    {hasOpenrouterApiKey ? "Connected (Encrypted)" : "Off"}
+                  </span>
+                </div>
               </div>
               <div className="path-input-row">
                 <input

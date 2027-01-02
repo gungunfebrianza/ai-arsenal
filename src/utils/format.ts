@@ -1,9 +1,198 @@
 import type {
+  AppSettings,
   ManualService,
   ManualUnit,
+  ProviderMeta,
   ProviderSnapshot,
   QuotaBucket,
 } from "../types";
+
+/** Shared forecasting & tolerance constants aligned with Rust backend (EXT-023). */
+export const BURN_RATE_ACTIVE_THRESHOLD = 0.15;
+export const RESET_CYCLE_TOLERANCE_SECS = 1_800;
+
+/** Canonical frontend settings defaults aligned with Rust `AppSettings::default()` (EXT-006). */
+export const DEFAULT_SETTINGS: AppSettings = {
+  pollIntervalSecs: 60,
+  notificationsEnabled: true,
+  notificationSoundEnabled: true,
+  notificationSoundStyle: "chime",
+  notificationSoundVolume: 75,
+  resetRemindersEnabled: true,
+  resetReminderMinRemainingPct: 1,
+  quietHoursEnabled: false,
+  quietHoursStart: 23,
+  quietHoursEnd: 8,
+  snoozeUntil: null,
+  warnThresholdPct: 20,
+  criticalThresholdPct: 10,
+  trayMetric: "lowest_all",
+  menuBarDisplayMode: "lowest_pct",
+  windowHeightPreset: "standard",
+  smartPollingEnabled: true,
+  quotaBackAlertsEnabled: true,
+  mutedProviders: [],
+  mutedResetCycles: {},
+  hiddenProviders: [],
+  providerOrder: ["antigravity", "codex", "claude"],
+  pinWindow: false,
+  theme: "obsidian",
+  globalShortcut: "Ctrl+Shift+A",
+  agyPathOverride: null,
+  codexPathOverride: null,
+  deepseekApiKey: null,
+  openrouterApiKey: null,
+  windowsAcrylic: false,
+};
+
+/** Fallback provider catalog mirroring Rust `default_provider_catalog()` (EXT-005). */
+export const DEFAULT_PROVIDER_CATALOG: ProviderMeta[] = [
+  {
+    id: "antigravity",
+    name: "Antigravity",
+    shortName: "AGY",
+    kind: "cli",
+    cliInstallHint: "agy auth login && agy usage --json",
+    supportsHide: true,
+    supportsRefresh: true,
+    supportsMute: true,
+    supportsCliSettings: true,
+  },
+  {
+    id: "codex",
+    name: "OpenAI Codex",
+    shortName: "Codex",
+    kind: "cli",
+    cliInstallHint: "codex login",
+    supportsHide: true,
+    supportsRefresh: true,
+    supportsMute: true,
+    supportsCliSettings: true,
+  },
+  {
+    id: "claude",
+    name: "Claude Code",
+    shortName: "Claude",
+    kind: "cli",
+    cliInstallHint: "claude",
+    supportsHide: true,
+    supportsRefresh: true,
+    supportsMute: true,
+    supportsCliSettings: true,
+  },
+  {
+    id: "deepseek-api",
+    name: "DeepSeek API",
+    shortName: "DeepSeek",
+    kind: "api_balance",
+    cliInstallHint: null,
+    supportsHide: true,
+    supportsRefresh: true,
+    supportsMute: false,
+    supportsCliSettings: false,
+  },
+  {
+    id: "openrouter-api",
+    name: "OpenRouter",
+    shortName: "OpenRouter",
+    kind: "api_balance",
+    cliInstallHint: null,
+    supportsHide: true,
+    supportsRefresh: true,
+    supportsMute: false,
+    supportsCliSettings: false,
+  },
+];
+
+export function getProviderMeta(
+  catalog: ProviderMeta[] | undefined,
+  providerId: string,
+  fallbackName?: string,
+): ProviderMeta {
+  const list = catalog && catalog.length > 0 ? catalog : DEFAULT_PROVIDER_CATALOG;
+  const found = list.find((m) => m.id === providerId);
+  if (found) return found;
+  return {
+    id: providerId,
+    name: fallbackName ?? providerId,
+    shortName: fallbackName ?? providerId,
+    kind: "cli",
+    cliInstallHint: null,
+    supportsHide: true,
+    supportsRefresh: true,
+    supportsMute: false,
+    supportsCliSettings: false,
+  };
+}
+
+/** Whether a bucket is a long reset window (>= 24h); trusts backend `isLongWindow` when present (EXT-004). */
+export function isLongResetWindow(bucket: QuotaBucket): boolean {
+  if (typeof bucket.isLongWindow === "boolean") return bucket.isLongWindow;
+  const w = bucket.window.trim().toLowerCase();
+  if (["weekly", "monthly", "daily", "7d", "30d", "1d"].includes(w)) return true;
+  if (w.endsWith("d")) {
+    const n = Number(w.slice(0, -1));
+    return Number.isFinite(n) && n >= 1;
+  }
+  if (w.endsWith("h")) {
+    const n = Number(w.slice(0, -1));
+    return Number.isFinite(n) && n >= 24;
+  }
+  const lower = bucket.name.toLowerCase();
+  return (
+    lower.includes("week") ||
+    lower.includes("month") ||
+    lower.includes("7-day") ||
+    lower.includes("7 day")
+  );
+}
+
+/** Shared depletion-before-reset check used by LiveProvidersTab and Sparkline (EXT-023). */
+export function computeDepletesBeforeReset(
+  remainingFraction: number,
+  burnRatePctPerHr: number,
+  hoursUntilReset: number | null,
+  estimatedHoursLeft?: number | null,
+): boolean {
+  if (
+    burnRatePctPerHr <= BURN_RATE_ACTIVE_THRESHOLD ||
+    hoursUntilReset === null ||
+    hoursUntilReset <= 0
+  ) {
+    return false;
+  }
+  const hrsLeft =
+    estimatedHoursLeft !== null && estimatedHoursLeft !== undefined
+      ? estimatedHoursLeft
+      : (Math.max(0, Math.min(1, remainingFraction)) * 100) / burnRatePctPerHr;
+  return hrsLeft < hoursUntilReset;
+}
+
+/** Canonical Vault card reset timestamp (`resetAt ?? nextResetAt`, EXT-045). */
+export function getServiceResetAt(svc: ManualService): string | null {
+  return svc.resetAt ?? svc.nextResetAt ?? null;
+}
+
+/** Unified Vault expiring check (non-expired, within window, reminder enabled & remaining >= minPct, EXT-045). */
+export function isServiceExpiringSoon(
+  svc: ManualService,
+  nowMs: number,
+  options?: { windowSecs?: number; minRemainingPct?: number; currentValue?: number },
+): boolean {
+  const effectiveReset = getServiceResetAt(svc);
+  if (!effectiveReset || !(svc.remindBeforeReset ?? true)) return false;
+  const ts = Date.parse(effectiveReset);
+  if (Number.isNaN(ts)) return false;
+  const secsLeft = Math.floor((ts - nowMs) / 1000);
+  const maxSecs =
+    options?.windowSecs ?? Math.max(24, svc.reminderLeadHours || 24) * 3_600;
+  if (secsLeft <= 0 || secsLeft > maxSecs) return false;
+  const val = options?.currentValue ?? svc.currentValue;
+  const ratio = Math.max(0, Math.min(1, val / Math.max(1, svc.maxValue)));
+  const remRatio = svc.displayMode === "remaining" ? ratio : 1 - ratio;
+  const minPct = options?.minRemainingPct ?? 1;
+  return remRatio * 100 >= minPct;
+}
 
 /** Whether `remainingFraction` is a real, current reading. */
 export function hasReading(bucket: QuotaBucket): boolean {
@@ -160,8 +349,8 @@ export function formatHoursShort(hours: number): string {
 
 export function getHealthColor(
   remainingRatio: number,
-  warnThresholdPct = 50,
-  criticalThresholdPct = 20,
+  warnThresholdPct = DEFAULT_SETTINGS.warnThresholdPct,
+  criticalThresholdPct = DEFAULT_SETTINGS.criticalThresholdPct,
 ): string {
   const pct = remainingRatio * 100;
   const warn = Math.max(1, Math.min(95, warnThresholdPct));
@@ -177,8 +366,8 @@ export function getHealthColor(
  */
 export function getHealthColorHex(
   remainingRatio: number,
-  warnThresholdPct = 50,
-  criticalThresholdPct = 20,
+  warnThresholdPct = DEFAULT_SETTINGS.warnThresholdPct,
+  criticalThresholdPct = DEFAULT_SETTINGS.criticalThresholdPct,
 ): string {
   const pct = remainingRatio * 100;
   const warn = Math.max(1, Math.min(95, warnThresholdPct));
@@ -307,5 +496,5 @@ export function isCycleMuted(
 ): boolean {
   const epoch = cycles[bucketId];
   if (epoch === undefined || !resetIso) return false;
-  return Math.abs(Date.parse(resetIso) / 1000 - epoch) <= 1800;
+  return Math.abs(Date.parse(resetIso) / 1000 - epoch) <= RESET_CYCLE_TOLERANCE_SECS;
 }
