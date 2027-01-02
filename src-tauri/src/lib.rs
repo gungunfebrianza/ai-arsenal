@@ -1071,7 +1071,10 @@ fn sanitize_backup_payload(
         ));
     }
 
-    let settings = clean_settings(backup.settings);
+    let mut settings = clean_settings(backup.settings);
+    // Keys live in the OS vault; a file can never set or replace them
+    settings.deepseek_api_key = None;
+    settings.openrouter_api_key = None;
     let mut seen_ids = std::collections::HashSet::new();
     let mut cleaned_services = Vec::with_capacity(backup.manual_services.len());
     let now = Utc::now().to_rfc3339();
@@ -1500,14 +1503,14 @@ async fn upsert_manual_service(
         )
     };
 
-    if let Some(orphan_id) = key_to_delete {
-        let _ = tokio::task::spawn_blocking(move || delete_api_key(&orphan_id)).await;
-    }
-
     if saved_svc.is_some() {
         storage
             .save_manual_services_async(services_to_save.clone())
             .await?;
+        // Only once the card no longer claims a key, so a failed save keeps both
+        if let Some(orphan_id) = key_to_delete {
+            let _ = tokio::task::spawn_blocking(move || delete_api_key(&orphan_id)).await;
+        }
 
         let (providers_snap, manual_snap, settings_snap, tray_handles, reminders_to_persist) = {
             let mut guard = state.inner.lock().await;
@@ -1891,15 +1894,24 @@ async fn set_manual_api_key(
     service_id: String,
     api_key: String,
 ) -> Result<DashboardPayload, String> {
-    let sid_clone = service_id.clone();
-    let stored = tokio::task::spawn_blocking(move || store_api_key(&sid_clone, &api_key))
-        .await
-        .map_err(|e| format!("Keychain task failed: {}", e))??;
-
     let state = app.state::<AppState>();
     // Scoped: the sync below takes `write_lock` itself and would otherwise wait forever
-    {
+    let stored = {
         let _write_guard = state.write_lock.lock().await;
+        // Look the card up first, so a key is never stored for a card that is gone
+        let had_key = {
+            let guard = state.inner.lock().await;
+            guard
+                .manual_services
+                .iter()
+                .find(|s| s.id == service_id)
+                .map(|s| s.has_api_key)
+                .ok_or_else(|| "This card no longer exists.".to_string())?
+        };
+        let sid_clone = service_id.clone();
+        let stored = tokio::task::spawn_blocking(move || store_api_key(&sid_clone, &api_key))
+            .await
+            .map_err(|e| format!("Keychain task failed: {}", e))??;
         let (storage, services_to_save) = {
             let guard = state.inner.lock().await;
             let mut next = guard.manual_services.clone();
@@ -1911,15 +1923,24 @@ async fn set_manual_api_key(
             }
             (guard.storage.clone(), next)
         };
-        storage
+        if let Err(err) = storage
             .save_manual_services_async(services_to_save.clone())
-            .await?;
+            .await
+        {
+            // The card still says it has no key, so don't leave a new one behind
+            if stored && !had_key {
+                let sid = service_id.clone();
+                let _ = tokio::task::spawn_blocking(move || delete_api_key(&sid)).await;
+            }
+            return Err(err);
+        }
         {
             let mut guard = state.inner.lock().await;
             guard.manual_services = services_to_save;
             guard.revision = guard.revision.wrapping_add(1);
         }
-    }
+        stored
+    };
 
     if stored {
         let _ = sync_manual_service_by_id(&app, &service_id).await;
@@ -2088,6 +2109,8 @@ async fn preview_backup_json(app: AppHandle, json_text: String) -> Result<Backup
 async fn import_backup_json(app: AppHandle, json_text: String) -> Result<DashboardPayload, String> {
     let (settings, services) = sanitize_backup_payload(parse_backup(&json_text)?)?;
     let state = app.state::<AppState>();
+    // Held across snapshot, apply and record so no other write can fall in between
+    let _write_guard = state.write_lock.lock().await;
     let (previous_settings, previous_services) = {
         let guard = state.inner.lock().await;
         (guard.settings.clone(), guard.manual_services.clone())
@@ -2098,40 +2121,62 @@ async fn import_backup_json(app: AppHandle, json_text: String) -> Result<Dashboa
         guard.import_undo = Some(ImportUndo {
             settings: previous_settings,
             services: previous_services,
+            imported_settings: guard.settings.clone(),
             imported_services: guard.manual_services.clone(),
         });
     }
     Ok(state.build_payload(&app).await)
 }
 
+/// Refuses an undo that would throw away edits made since the import.
+fn check_import_undo(
+    undo: &ImportUndo,
+    settings: &AppSettings,
+    services: &[ManualService],
+) -> Result<(), String> {
+    let vault_edited = undo.imported_services.len() != services.len()
+        || undo
+            .imported_services
+            .iter()
+            .zip(services)
+            .any(|(a, b)| comparable_service(a) != comparable_service(b));
+    if vault_edited {
+        return Err(
+            "The Vault changed after the import, so undoing would discard those edits.".to_string(),
+        );
+    }
+    let as_value = |s: &AppSettings| serde_json::to_value(s).unwrap_or_default();
+    if as_value(&undo.imported_settings) != as_value(settings) {
+        return Err(
+            "Settings changed after the import, so undoing would discard those changes."
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
 /// Puts back the settings and Vault from before the last import.
 #[tauri::command]
 async fn undo_backup_import(app: AppHandle) -> Result<DashboardPayload, String> {
     let state = app.state::<AppState>();
+    let _write_guard = state.write_lock.lock().await;
     let undo = {
-        let mut guard = state.inner.lock().await;
+        let guard = state.inner.lock().await;
         let undo = guard
             .import_undo
-            .take()
+            .as_ref()
             .ok_or_else(|| "There is no import to undo.".to_string())?;
-        let edited = undo.imported_services.len() != guard.manual_services.len()
-            || undo
-                .imported_services
-                .iter()
-                .zip(&guard.manual_services)
-                .any(|(a, b)| comparable_service(a) != comparable_service(b));
-        if edited {
-            return Err(
-                "The Vault changed after the import, so undoing would discard those edits."
-                    .to_string(),
-            );
-        }
-        undo
+        check_import_undo(undo, &guard.settings, &guard.manual_services)?;
+        undo.clone()
     };
-    apply_backup(&app, undo.settings, undo.services).await
+    let payload = apply_backup(&app, undo.settings, undo.services).await?;
+    // Only a finished undo uses up the record; a refusal or failed save keeps it
+    state.inner.lock().await.import_undo = None;
+    Ok(payload)
 }
 
 /// Replaces settings and Vault together, rolling back if either can't be saved.
+/// The caller holds `write_lock`.
 async fn apply_backup(
     app: &AppHandle,
     mut cleaned_settings: AppSettings,
@@ -2161,18 +2206,13 @@ async fn apply_backup(
     }
 
     let state = app.state::<AppState>();
-    let _write_guard = state.write_lock.lock().await;
     let (prev_settings, storage) = {
         let guard = state.inner.lock().await;
         (guard.settings.clone(), guard.storage.clone())
     };
-    // Preserve existing local API keys when importing a redacted backup
-    if cleaned_settings.deepseek_api_key.is_none() {
-        cleaned_settings.deepseek_api_key = prev_settings.deepseek_api_key.clone();
-    }
-    if cleaned_settings.openrouter_api_key.is_none() {
-        cleaned_settings.openrouter_api_key = prev_settings.openrouter_api_key.clone();
-    }
+    // Imports and undos never change API keys, so keep the current ones
+    cleaned_settings.deepseek_api_key = prev_settings.deepseek_api_key.clone();
+    cleaned_settings.openrouter_api_key = prev_settings.openrouter_api_key.clone();
     let prev_shortcut = prev_settings.global_shortcut.clone();
     let shortcut_changed = cleaned_settings.global_shortcut != prev_shortcut;
 
@@ -3172,6 +3212,58 @@ mod tests {
         assert_eq!(preview.changed, ["edited"]);
         assert_eq!(preview.unchanged_count, 1);
         assert_eq!(preview.changed_settings, ["theme"]);
+    }
+
+    #[test]
+    fn backup_import_never_carries_api_keys() {
+        let backup = BackupPayload {
+            version: 1,
+            exported_at: Utc::now().to_rfc3339(),
+            settings: AppSettings {
+                deepseek_api_key: Some("sk-from-a-file".to_string()),
+                openrouter_api_key: Some("sk-or-from-a-file".to_string()),
+                ..AppSettings::default()
+            },
+            manual_services: Vec::new(),
+        };
+        let (settings, _) = sanitize_backup_payload(backup).unwrap();
+        assert_eq!(settings.deepseek_api_key, None);
+        assert_eq!(settings.openrouter_api_key, None);
+    }
+
+    #[test]
+    fn import_undo_refuses_to_discard_later_vault_or_settings_edits() {
+        let card: ManualService = serde_json::from_value(serde_json::json!({
+            "id": "a", "name": "a", "subtitle": "", "iconKey": "x", "accentColor": "#fff",
+            "unit": "usd", "displayMode": "remaining", "currentValue": 1, "maxValue": 50,
+            "resetLabel": null, "notes": "", "updatedAt": ""
+        }))
+        .unwrap();
+        let imported = AppSettings {
+            theme: "cyber".to_string(),
+            ..AppSettings::default()
+        };
+        let undo = ImportUndo {
+            settings: AppSettings::default(),
+            services: Vec::new(),
+            imported_settings: imported.clone(),
+            imported_services: vec![card.clone()],
+        };
+        assert!(check_import_undo(&undo, &imported, &[card.clone()]).is_ok());
+
+        let edited_card = ManualService {
+            current_value: 9.0,
+            ..card.clone()
+        };
+        let err = check_import_undo(&undo, &imported, &[edited_card]).unwrap_err();
+        assert!(err.contains("Vault changed"), "{err}");
+
+        let snoozed = AppSettings {
+            snooze_until: Some("2030-01-01T00:00:00Z".to_string()),
+            ..imported
+        };
+        let err = check_import_undo(&undo, &snoozed, &[card]).unwrap_err();
+        assert!(err.contains("Settings changed"), "{err}");
     }
 
     #[test]

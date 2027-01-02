@@ -39,15 +39,29 @@
 | IPC registry cross-check (script) | 37 `#[tauri::command]`, 37 in `generate_handler!`, 37 invoked from `src/api.ts`, no mismatch | VERIFIED |
 | `let _ =` count (grep) | 158 across `src-tauri/src` | VERIFIED |
 
-### Phase 1 delta (commit `4a0d73a` on branch `rebaseline-phase-1`, not yet merged to `main`)
+The sections below describe `429030f`. The deltas that follow list what later phases changed.
+
+### Phase 1 delta (commit `4a0d73a`, merged to `main` in `9486ec1`)
 
 | Change | Detail |
 | :--- | :--- |
 | New IPC command | `patch_settings(patch)`, giving **38 commands** (37 at baseline). `update_settings` is kept but has no UI caller. |
 | Settings write path | `commit_settings` reads the current settings under `write_lock`, then `merge_settings_patch` (only the sent fields; unknown keys, bad types and `*ApiKey` rejected), then the same clean/hotkey/save/commit path as before. |
 | UI contract | `App.handlePatchSettings` and all action handlers resolve `boolean`; success toasts are gated on it. The Vault editor closes only after a successful save. |
-| Invariants | I-15 and I-16 are enforced and tested on this branch (`src/App.feedback.test.tsx`, `lib.rs` `settings_patch_*`). |
+| Invariants | I-15 and I-16 are enforced and tested (`src/App.feedback.test.tsx`, `lib.rs` `settings_patch_*`). |
 | Checks after the change | Vitest 33/33 · `tsc` clean · build OK · `cargo test` 69 passed / 3 ignored · `cargo check` 0 warnings · clippy 5 (unchanged) |
+
+### Phase 2 delta (commit `1b42733` on branch `phase-2-secret-backup-integrity`, not yet merged to `main`)
+
+| Change | Detail |
+| :--- | :--- |
+| Backup import (SYS-014) | `sanitize_backup_payload` clears `deepseekApiKey`/`openrouterApiKey`; `apply_backup` always keeps the current keys. The preview's "Backups never contain keys" comment now holds (EXT-033). |
+| Import undo (SYS-014) | `import_backup_json` and `undo_backup_import` hold `write_lock` for the whole operation, and `apply_backup` expects the caller to hold it. `check_import_undo` compares both the Vault and the settings with what was imported. The record is cleared only after a successful undo. `ImportUndo` gains `imported_settings` (EXT-034). |
+| Key purge (SYS-012) | `split_pending_key_deletes` keeps the keys of cards held in `import_undo` past the grace period; they go at the next purge after the undo is gone, or at the next start (EXT-034). |
+| Repair (SYS-013) | Repair saves go through `save_repaired` (no `.bak` rotation). `merge_readable_settings` falls back to `.bak` per field. **I-6 now holds** in the repair paths (EXT-035). |
+| Vault keys (SYS-011, 012) | `set_manual_api_key`: look up the card under `write_lock` → store → save, removing a newly stored key if the save fails. `upsert_manual_service`: save, then delete the key (EXT-043). |
+| Windows key file (SYS-012) | `replace_key_file` retries the rename and never deletes the old file first (EXT-052). |
+| Checks after the change | `cargo test` 75 passed / 3 ignored · `cargo check` 0 warnings · clippy 5 (unchanged) · Vitest 33/33 · `tsc` clean · build OK |
 
 **Not executed:** `tauri build`, `npm audit` (network), live `--ignored` tests (real accounts/CLIs), `scripts/*` (overwrite tracked assets or install software), the running app, and Linux or Windows builds. **Side effects:** the git-ignored `dist/` and `src-tauri/target/` were rebuilt. No tracked file was changed by the checks.
 
