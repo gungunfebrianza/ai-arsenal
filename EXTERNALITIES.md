@@ -16,7 +16,7 @@
 
 ## Executive Summary
 
-- **54 findings.** 53 are **OPEN**. One (EXT-015) is **VERIFIED CLOSED**: upstream fixed it before `429030f`, and a passing test proves it. Ten earlier findings were partly fixed upstream and are narrowed (EXT-003, 007, 009, 013, 016, 018, 020, 025, 026, 027).
+- **54 findings** at `429030f`. Status after Phase 1 merged (`9486ec1`): 49 **OPEN**, 1 **INVESTIGATING** (EXT-053), 2 **REMEDIATED** (EXT-001, 002) and 2 **VERIFIED CLOSED** (EXT-015, fixed upstream before `429030f`; EXT-030, closed by Phase 1). Ten earlier findings were partly fixed upstream and are narrowed (EXT-003, 007, 009, 013, 016, 018, 020, 025, 026, 027).
 - **No P0.**
 - **One P1 (EXT-001).** The UI shows a success message after a failed action in at least 17 places: 11 Settings actions plus 6 `App.tsx` handlers, reached from Settings, the command palette and the header. Users can be told a hotkey, login item, bridge, CLI path, theme, or notification toggle was applied when it was not.
 - **Dominant themes:**
@@ -25,13 +25,13 @@
   3. **New outbound network traffic** with no backoff and two divergent clients: EXT-031, 032, 036.
   4. **Duplication across the Rust/TS boundary** and inside `lib.rs`/`monitor.rs`, which has already produced diverging behaviour: EXT-005, 006, 023, 024.
   5. **No Linux CI, and no UI or command tests:** EXT-022, 039.
-- **Highest-value next phase:** Phase 1, feedback and settings-write integrity, test-first (EXT-001, 002, 030). See [C8](#c8-reconciliation-roadmap). **Phase 1 fixes are written and tested** (commit `4a0d73a` on branch `rebaseline-phase-1`, not yet merged to `main`). Per the lifecycle rule they stay OPEN until merged.
+- **Progress:** Phase 1 (EXT-001, 002, 030) merged to `main` in `9486ec1` (PR #2). Phase 2, secret and backup integrity (EXT-033, 034, 035, 043, 052; EXT-053 investigated), is written and tested: commit `1b42733` on branch `phase-2-secret-backup-integrity`, not yet merged to `main`. Per the lifecycle rule those entries stay OPEN until merged. See [C8](#c8-reconciliation-roadmap).
 
 ### Counts
 
-**By priority:** P0 0 · P1 1 · P2 13 · P3 32 · P4 7 · closed 1 (EXT-015).
+**By priority:** P0 0 · P1 1 · P2 13 · P3 32 · P4 7 · closed upstream before the baseline 1 (EXT-015). Priorities are as assessed at `429030f`; EXT-030 (P2) has since been closed.
 
-**By confidence:** High 32 · Medium 19 · Low 3.
+**By confidence:** High 32 · Medium 20 · Low 2 (EXT-053 moved from Low to Medium in Phase 2).
 
 **By primary category:**
 
@@ -52,20 +52,20 @@
 
 ### Priority index
 
-| ID | Title | Pri | Conf | Disposition | Status at 429030f |
+| ID | Title | Pri | Conf | Disposition | Status (at `429030f` unless noted) |
 | :--- | :--- | :---: | :---: | :--- | :--- |
-| EXT-001 | Success toast replaces the error after failed actions | P1 | High | REFACTOR | OPEN (broader than draft) |
-| EXT-002 | Full-object settings writes from stale snapshots | P2 | Medium | REFACTOR | OPEN |
+| EXT-001 | Success toast replaces the error after failed actions | P1 | High | REFACTOR | **REMEDIATED** in `9486ec1` |
+| EXT-002 | Full-object settings writes from stale snapshots | P2 | Medium | REFACTOR | **REMEDIATED** in `9486ec1` |
 | EXT-005 | Provider identity hardcoded across layers | P2 | High | CONSOLIDATE | OPEN (worse) |
 | EXT-006 | Hand-maintained TS ↔ Rust contract | P2 | High | CONSOLIDATE | OPEN |
 | EXT-008 | No logging; 158 discarded results; swallowed UI errors | P2 | High | COMPLETE INTEGRATION | OPEN (worse) |
 | EXT-016 | Statusline bridge silently overwritten; loader not verified | P2 | High | COMPLETE INTEGRATION | OPEN (narrowed) |
 | EXT-022 | No UI, IPC-command or async-path tests | P2 | High | COMPLETE INTEGRATION | OPEN |
 | EXT-024 | Low-cohesion `lib.rs`/`monitor.rs`; duplicated blocks already diverged | P2 | High | REFACTOR | OPEN (worse) |
-| EXT-030 | Vault editor closes and discards input after a failed save | P2 | High | REFACTOR | OPEN (broader) |
+| EXT-030 | Vault editor closes and discards input after a failed save | P2 | High | REFACTOR | **VERIFIED CLOSED** in `9486ec1` |
 | EXT-031 | Balance endpoints called every poll with no backoff | P2 | High | REFACTOR | OPEN (new) |
 | EXT-032 | Two divergent clients for the same balance APIs | P2 | High | CONSOLIDATE | OPEN (new) |
-| EXT-033 | Backup import accepts plaintext API keys; preview hides them | P2 | High | REFACTOR | OPEN (new) |
+| EXT-033 | Backup import accepts plaintext API keys; preview hides them | P2 | High | REFACTOR | OPEN (fix pending merge) |
 | EXT-038 | Hide/Retry/Refresh on API-balance cards do nothing but report success | P2 | High | REFACTOR | OPEN (new) |
 | EXT-039 | No Linux CI; no lint gates | P2 | High | COMPLETE INTEGRATION | OPEN (new) |
 | EXT-003 | Health thresholds still hardcoded in advisor / horizon / slidebar | P3 | High | CONSOLIDATE | OPEN (narrowed) |
@@ -82,14 +82,14 @@
 | EXT-025 | Platform asymmetry (Windows PATH, GNOME tray rect) | P3 | Medium | DOCUMENT | OPEN (changed) |
 | EXT-026 | Vault upsert of unknown id returns Ok; no delete confirm | P3 | High | REFACTOR | OPEN (narrowed) |
 | EXT-027 | Stale Claude readings still drive alerts, reminders and tray | P3 | Medium | REFACTOR | OPEN (narrowed) |
-| EXT-034 | Import undo consumed on refusal; late undo loses keys; checks race | P3 | Medium | REFACTOR | OPEN (new) |
-| EXT-035 | Repair paths overwrite `.bak` with the malformed primary | P3 | High | REFACTOR | OPEN (new) |
+| EXT-034 | Import undo consumed on refusal; late undo loses keys; checks race | P3 | Medium | REFACTOR | OPEN (fix pending merge) |
+| EXT-035 | Repair paths overwrite `.bak` with the malformed primary | P3 | High | REFACTOR | OPEN (fix pending merge) |
 | EXT-036 | Linked Vault sync rewrites `manual_services.json` + `.bak` every poll | P3 | High | REFACTOR | OPEN (new) |
 | EXT-037 | Notification delivery failures are unobservable | P3 | Medium | INVESTIGATE | OPEN (new) |
 | EXT-040 | Windows `.cmd` shims may orphan grandchild processes | P3 | Medium | INVESTIGATE | OPEN (new) |
 | EXT-041 | Blocking key-store and diagnostics work on the main thread at startup | P3 | Medium | MEASURE | OPEN (new) |
 | EXT-042 | Linux keyring: abandoned threads, uncached misses, cards silently hidden | P3 | Medium | REFACTOR | OPEN (new) |
-| EXT-043 | Key stored for a non-existent card; key deleted before the Vault save | P3 | High | REFACTOR | OPEN (new) |
+| EXT-043 | Key stored for a non-existent card; key deleted before the Vault save | P3 | High | REFACTOR | OPEN (fix pending merge) |
 | EXT-044 | Input validation gaps and divergent card sanitizers | P3 | High | CONSOLIDATE | OPEN (new) |
 | EXT-045 | Five definitions of "expiring"; redundant `reset_at`/`next_reset_at` | P3 | High | CONSOLIDATE | OPEN (new) |
 | EXT-046 | Single-provider refreshes advance `last_poll_at` | P3 | High | REFACTOR | OPEN (new) |
@@ -98,7 +98,7 @@
 | EXT-049 | Linux install script hazards | P3 | Medium | REFACTOR | OPEN (new) |
 | EXT-050 | Claude scan: possible missed appends, `CLAUDE_CONFIG_DIR` ignored, cache location | P3 | Low | INVESTIGATE | OPEN (new) |
 | EXT-051 | Codex window labelling and strict integer contract | P3 | Medium | INVESTIGATE | OPEN (new) |
-| EXT-053 | Keychain items created via `/usr/bin/security`: ACL exposure unanalysed | P3 | Low | INVESTIGATE | OPEN (new) |
+| EXT-053 | Keychain items created via `/usr/bin/security`: ACL exposure unanalysed | P3 | Medium | INVESTIGATE | INVESTIGATING |
 | EXT-054 | Frontend state edge cases: gate bypass, IPC in state updaters | P3 | Medium | INVESTIGATE | OPEN (new) |
 | EXT-013 | History clone per delta; unchanged snapshot rewritten every 5 min | P4 | Medium | MEASURE | OPEN (mostly fixed) |
 | EXT-018 | Manual refresh waits behind a running full poll | P4 | Medium | MEASURE | OPEN (largely fixed) |
@@ -106,7 +106,7 @@
 | EXT-021 | Dormant legacy data-dir migration with a stale file list | P4 | Medium | RETAIN | OPEN |
 | EXT-028 | No release, signing or update pipeline; floating toolchain | P4 | High | INVESTIGATE | OPEN |
 | EXT-029 | Comment and label drift | P4 | High | DOCUMENT | OPEN (changed) |
-| EXT-052 | Windows key save can delete the previous key | P4 | Medium | REFACTOR | OPEN (new) |
+| EXT-052 | Windows key save can delete the previous key | P4 | Medium | REFACTOR | OPEN (fix pending merge) |
 | EXT-015 | Threshold-alert dedup not persisted | — | High | — | **VERIFIED CLOSED** upstream |
 
 ---
@@ -137,7 +137,7 @@ Template for every entry: Category · Description · Evidence (`path:line` at `4
 - **Risk of modification:** Low (handlers return `boolean`; callers gate).
 - **Disposition:** REFACTOR.
 - **Required verification:** App-level component test with a rejecting `invoke`, asserting the error toast stays and no success appears for each action; a manual taken-hotkey check on macOS, Windows and Linux.
-- **Effort:** S–M. **Priority:** P1. **Status:** OPEN. Fix pending merge: commit `4a0d73a` on branch `rebaseline-phase-1`, not yet merged to `main`. The handlers now resolve `boolean`, and every success message is gated on it. Verified by 11 failing-then-passing cases in `src/App.feedback.test.tsx` (8 Settings actions, 2 palette commands, plus the Vault key chain) and a success control. **Outstanding for VERIFIED CLOSED:** merge; a manual taken-hotkey check on macOS, Windows and Linux.
+- **Effort:** S–M. **Priority:** P1. **Status:** **REMEDIATED** in `9486ec1` (PR #2, fix commit `4a0d73a`, merged 2027-01-02; CI passed on macOS and Windows). The handlers now resolve `boolean`, and every success message is gated on it. Verified by 11 failing-then-passing cases in `src/App.feedback.test.tsx` (8 Settings actions, 2 palette commands, plus the Vault key chain) and a success control. **Outstanding for VERIFIED CLOSED:** a manual taken-hotkey check on macOS, Windows and Linux.
 
 ### EXT-002 — Full-object settings writes from stale snapshots
 - **Category:** 5 Architectural drift.
@@ -155,7 +155,7 @@ Template for every entry: Category · Description · Evidence (`path:line` at `4
 - **Risk of modification:** Medium (IPC contract).
 - **Disposition:** REFACTOR: a partial-patch command that merges under `write_lock`.
 - **Required verification:** Rust merge tests; UI test with interleaved writes and a server-side change during a stale snapshot.
-- **Effort:** M. **Priority:** P2. **Status:** OPEN. Fix pending merge: commit `4a0d73a` on branch `rebaseline-phase-1`, not yet merged to `main`. New `patch_settings` command: `commit_settings` reads the settings under `write_lock` and `merge_settings_patch` applies only the sent fields, rejecting unknown keys, wrong types and `*ApiKey`. Every UI settings write now uses `api.patchSettings`. `update_settings` is kept but has no UI caller. Verified by 5 Rust merge tests and 3 UI tests; the 2 stale-snapshot tests failed before the fix. The overlapping-edit test already passed before, thanks to the optimistic update, and is kept as a guard. **Outstanding:** merge; no test drives two real `patch_settings` calls concurrently through `AppState` (Phase 3).
+- **Effort:** M. **Priority:** P2. **Status:** **REMEDIATED** in `9486ec1` (PR #2, fix commit `4a0d73a`, merged 2027-01-02). New `patch_settings` command: `commit_settings` reads the settings under `write_lock` and `merge_settings_patch` applies only the sent fields, rejecting unknown keys, wrong types and `*ApiKey`. Every UI settings write now uses `api.patchSettings`. `update_settings` is kept but has no UI caller. Verified by 5 Rust merge tests and 3 UI tests; the 2 stale-snapshot tests failed before the fix. The overlapping-edit test already passed before, thanks to the optimistic update, and is kept as a guard. **Outstanding for VERIFIED CLOSED:** no test drives two real `patch_settings` calls concurrently through `AppState` (Phase 3).
 
 ### EXT-003 — Health thresholds still hardcoded in advisor / horizon / slidebar
 - **Category:** 3 Scattered functionality.
@@ -477,7 +477,7 @@ Template for every entry: Category · Description · Evidence (`path:line` at `4
 - **Consequence:** Lost input, and a false impression that the card was saved.
 - **Disposition:** REFACTOR (keep the drawer and drafts on failure; gate the key save on a successful upsert).
 - **Verification:** Component test with a rejecting `upsert_manual_service`.
-- **Effort:** S. **Priority:** P2. **Status:** OPEN. Fix pending merge: commit `4a0d73a` on branch `rebaseline-phase-1`, not yet merged to `main`. `handleSave` closes the drawer only after a successful upsert, and a successful key store if one was entered. `handleSaveApiKeyOnly` stops if the provider upsert fails. Key drafts are cleared only on success. Verified by 3 tests (2 failed before the fix).
+- **Effort:** S. **Priority:** P2. **Status:** **VERIFIED CLOSED** in `9486ec1` (PR #2, fix commit `4a0d73a`, merged 2027-01-02). Passing tests: the three EXT-030 cases in `src/App.feedback.test.tsx`; CI passed on macOS and Windows. `handleSave` closes the drawer only after a successful upsert, and a successful key store if one was entered. `handleSaveApiKeyOnly` stops if the provider upsert fails. Key drafts are cleared only on success. Verified by 3 tests (2 failed before the fix).
 
 ### EXT-031 — Balance endpoints called every poll with no backoff
 - **Category:** 11 Operational liability.
@@ -514,7 +514,7 @@ Template for every entry: Category · Description · Evidence (`path:line` at `4
 - **Consequence:** A secret is silently written to disk in plaintext, and replaces a stored key, without appearing in the preview.
 - **Disposition:** REFACTOR (force `None` in `sanitize_backup_payload`).
 - **Verification:** A sanitizer test.
-- **Effort:** S. **Priority:** P2. **Status:** OPEN.
+- **Effort:** S. **Priority:** P2. **Status:** OPEN. Fix pending merge: commit `1b42733` on branch `phase-2-secret-backup-integrity`, not yet merged to `main`. `sanitize_backup_payload` clears both keys, and `apply_backup` always keeps the current keys, for imports and undos alike, so the preview comment is now true. Verified by `backup_import_never_carries_api_keys` (failed before the fix with `Some("sk-from-a-file")`).
 
 ### EXT-034 — Import undo consumed on refusal; late undo loses keys; checks race
 - **Category:** 11 Operational liability.
@@ -524,7 +524,12 @@ Template for every entry: Category · Description · Evidence (`path:line` at `4
   - Keys for cards dropped by the import are purged after 60 s (`:2284`; `monitor.rs:2019`). `import_undo` has no time limit, so a later undo restores the cards with `has_api_key=false` (INFERRED).
 - **SYS / FEAT:** SYS-014 · FEAT-034.
 - **Evidence class:** VERIFIED (ordering) / INFERRED (key loss). **Confidence:** Medium.
-- **Disposition:** REFACTOR. **Effort:** S–M. **Priority:** P3. **Status:** OPEN.
+- **Disposition:** REFACTOR. **Effort:** S–M. **Priority:** P3. **Status:** OPEN. Fix pending merge: commit `1b42733` on branch `phase-2-secret-backup-integrity`, not yet merged to `main`.
+  - `import_backup_json` and `undo_backup_import` hold `write_lock` across the snapshot, the apply and the record; `apply_backup` now expects the caller to hold it.
+  - The undo checks the record in place (`check_import_undo`) and clears it only after the undo succeeds.
+  - The record now keeps the imported settings too, and an undo is refused if settings changed after the import, not only the Vault.
+  - Keys of cards the undo can restore stay in the pending-delete list past the 60 s grace period; they are deleted at the next purge after the undo is gone, or at the next start.
+  - Verified by `import_undo_refuses_to_discard_later_vault_or_settings_edits` and `keys_an_import_undo_can_restore_outlive_the_grace_period`. Both use new functions, so they could not run against the old code. The ordering and locking in the two commands are STATICALLY INSPECTED only: there is no Tauri command test harness (EXT-022).
 
 ### EXT-035 — Repair paths overwrite `.bak` with the malformed primary
 - **Category:** 11 Operational liability.
@@ -534,7 +539,7 @@ Template for every entry: Category · Description · Evidence (`path:line` at `4
 - **Confidence:** High.
 - **Disposition:** REFACTOR (recover bad fields from `.bak`; do not rotate `.bak` on a repair save).
 - **Verification:** A storage test with a good `.bak` and a partly bad primary.
-- **Effort:** S. **Priority:** P3. **Status:** OPEN.
+- **Effort:** S. **Priority:** P3. **Status:** OPEN. Fix pending merge: commit `1b42733` on branch `phase-2-secret-backup-integrity`, not yet merged to `main`. Repair saves use `save_repaired`, which does not rotate `.bak`. `merge_readable_settings` takes an unreadable field from `.bak` when it is valid there, and the notice lists restored and reset fields separately. Verified by `settings_repair_keeps_the_good_backup_and_restores_bad_fields_from_it` and `vault_repair_does_not_overwrite_the_backup`. Both failed before the fix: the poll interval reset to 60 instead of the backup's 120, and the damaged Vault file replaced `.bak`.
 
 ### EXT-036 — Linked Vault sync rewrites `manual_services.json` + `.bak` every poll
 - **Category:** 10 Resource waste.
@@ -616,7 +621,7 @@ Template for every entry: Category · Description · Evidence (`path:line` at `4
   - `upsert_manual_service` deletes the card's key (`:1457-1459`, result discarded) before `save_manual_services_async` (`:1462`). If the save fails, memory and disk still say `has_api_key=true`, but the key is gone.
 - **SYS / FEAT:** SYS-002, 011, 012 · FEAT-029, 032, 033.
 - **Evidence class:** VERIFIED (ordering). **Confidence:** High.
-- **Disposition:** REFACTOR (look up first; delete after a successful save). **Effort:** S. **Priority:** P3. **Status:** OPEN.
+- **Disposition:** REFACTOR (look up first; delete after a successful save). **Effort:** S. **Priority:** P3. **Status:** OPEN. Fix pending merge: commit `1b42733` on branch `phase-2-secret-backup-integrity`, not yet merged to `main`. `set_manual_api_key` finds the card under `write_lock` before storing ("This card no longer exists." otherwise) and removes a newly stored key if the Vault save fails and the card had no key before. `upsert_manual_service` deletes a key only after the Vault save succeeds. STATICALLY INSPECTED only: there is no Tauri command test harness (EXT-022), and a test would touch the real key store (EXT-048). **Remaining:** if the card already had a key, a failed save still leaves the new key in place of the old one.
 
 ### EXT-044 — Input validation gaps and divergent card sanitizers
 - **Category:** 3 Scattered functionality.
@@ -706,14 +711,19 @@ Template for every entry: Category · Description · Evidence (`path:line` at `4
 - **Description:** On a failed rename, `remove_file(path)` runs before the retry (`manual_sync.rs:245-254`). A second failure leaves no key at all.
 - **SYS / FEAT:** SYS-012 · FEAT-033.
 - **Evidence class:** OBSERVED. **Confidence:** Medium.
-- **Disposition:** REFACTOR (use `ReplaceFileW` or keep the old file until success). **Effort:** S. **Priority:** P4. **Status:** OPEN.
+- **Disposition:** REFACTOR (use `ReplaceFileW` or keep the old file until success). **Effort:** S. **Priority:** P4. **Status:** OPEN. Fix pending merge: commit `1b42733` on branch `phase-2-secret-backup-integrity`, not yet merged to `main`. The new `replace_key_file` retries the rename 4 times with short waits and never removes the old file, so a failed save keeps the previous key. Verified by `failed_key_file_replace_keeps_the_old_key` on macOS. The Windows build of the change is compiled only by CI, and the locked-file case has not been reproduced on Windows.
 
 ### EXT-053 — Keychain items created via `/usr/bin/security`: ACL exposure unanalysed
 - **Category:** 11 Operational liability (security).
 - **Description:** Items are created by the `security` tool (`manual_sync.rs:199-235`), so that tool is likely in the item's trusted-application list. Any same-user process might then read the key with `security find-generic-password -w` without a prompt. DPAPI CurrentUser without entropy is comparable on Windows.
 - **SYS / FEAT:** SYS-012 · FEAT-033.
-- **Evidence class:** SUSPECTED (from the Keychain ACL model; not tested). **Confidence:** Low.
-- **Disposition:** INVESTIGATE (inspect the item ACL; consider the Security framework API). **Effort:** M. **Priority:** P3. **Status:** OPEN.
+- **Evidence class:** INFERRED (raised from SUSPECTED by the Phase 2 investigation below; the ACL itself was not dumped). **Confidence:** Medium (was Low).
+- **Disposition:** INVESTIGATE (inspect the item ACL; consider the Security framework API). **Effort:** M. **Priority:** P3. **Status:** INVESTIGATING (2027-01-02).
+- **Investigation (Phase 2):**
+  - OBSERVED: the key is written with `security -i` and passed on stdin, so it never appears in a process list (`manual_sync.rs`, `store_api_key`). `add-generic-password` is called without `-T`, and the app reads keys back with `/usr/bin/security find-generic-password -w` (`load_api_key_uncached`).
+  - INFERRED (Medium): by the documented default, an item created without `-T` trusts the creating program, here `/usr/bin/security`. The app's own silent reads rely on that. Any process running as the same user can therefore read the key with the same command, without a prompt.
+  - Not verified: the item ACL was not dumped, because that would mean writing a test item into the user's real login keychain.
+  - **Options:** (a) accept and document it, since same-user malware is mostly out of scope for a desktop tray app; (b) use the Security framework directly, so the signed app is the only trusted reader. Option (b) needs a new dependency (such as `security-framework`) and a stable code signature, or every unsigned rebuild prompts again (EXT-028). Both need a product decision.
 
 ### EXT-054 — Frontend state edge cases: gate bypass, IPC in state updaters
 - **Category:** 5 Architectural drift.
@@ -775,7 +785,7 @@ No finding was raised to P0. EXT-033 is the closest, but it needs a hand-edited 
 
 ## C8. Reconciliation roadmap
 
-### Phase 1 — Feedback & settings-write integrity (test-first) ← **recommended next**
+### Phase 1 — Feedback & settings-write integrity (test-first) ✓ merged
 - **EXT:** 001, 002, 030 (+ App-level tests toward 022; covers 054 where touched).
 - **Objective:** No success after failure; no lost settings updates; no discarded Vault input.
 - **Acceptance:**
@@ -785,16 +795,22 @@ No finding was raised to P0. EXT-033 is the closest, but it needs a hand-edited 
   - (d) A failed Vault save keeps the drawer and its input.
 - **Verification:** Vitest + jsdom App-level tests with mocked `invoke` (written first and seen failing); Rust merge tests; a manual taken-hotkey check on each OS.
 - **Rollback:** Revert; the settings file format is unchanged.
-- **Outcome (2027-01-02, commit `4a0d73a` on branch `rebaseline-phase-1`, not yet merged to `main`):**
+- **Outcome (2027-01-02, commit `4a0d73a`, merged to `main` in `9486ec1` via PR #2; CI passed on macOS and Windows):**
   - Acceptance (a)–(d) are met by automated tests. `src/App.feedback.test.tsx` has 17 tests: 14 failed on `429030f` and all pass after the fix. There are also 5 Rust `merge_settings_patch` tests.
   - Checks after the fix: Vitest 33/33, `tsc` clean, build OK, `cargo test` 69 passed / 3 ignored, `cargo check` 0 warnings, clippy 5 (unchanged).
   - Added dev dependency `jsdom@31.3.0`.
-  - Still open: the merge; a manual taken-hotkey check on each OS; a concurrent `AppState` test (Phase 3).
+  - Still open: a manual taken-hotkey check on each OS; a concurrent `AppState` test (Phase 3).
   - Noted, not fixed: Hide on API-balance cards now saves cleanly but still has no effect (EXT-038, Phase 5).
 
-### Phase 2 — Secret & backup integrity
+### Phase 2 — Secret & backup integrity ← **in review**
 - **EXT:** 033, 034, 035, 043, 052; investigate 053.
 - **Acceptance:** Import never writes plaintext keys; the undo record survives a refusal; repair never overwrites a good `.bak`; key operations are ordered so that a failed save cannot lose a key.
+- **Outcome (2027-01-02, commit `1b42733` on branch `phase-2-secret-backup-integrity`, not yet merged to `main`):**
+  - The four acceptance points are met. Three new Rust tests ran against the old code first and failed with the recorded bugs (EXT-033, 035 ×2). Three more cover new functions (EXT-034 ×2, EXT-052). The command-level ordering in EXT-034 and EXT-043 is STATICALLY INSPECTED only.
+  - Checks after the change: `cargo test` 75 passed / 3 ignored (69 before) · `cargo check` 0 warnings · clippy 5 (unchanged) · Vitest 33/33 · `tsc` clean · build OK. The changed code adds no new rustfmt differences.
+  - Behaviour changes a user can see: an import undo is now also refused when settings changed after the import; storing a key for a deleted card returns "This card no longer exists."; the settings-repair notice names the fields restored from the backup.
+  - EXT-053 investigated; a fix needs a product decision (see the entry).
+  - Not run: a Windows build locally (CI only), the running app, a real import on any OS.
 
 ### Phase 3 — Verification & CI
 - **EXT:** 022, 039, 048, 051; tests for 014.
