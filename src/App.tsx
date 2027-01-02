@@ -33,6 +33,7 @@ import {
   isWindowVisible,
   onDashboardUpdated,
   onVisibilityChanged,
+  patchSettings,
   playTestSound,
   quitApp,
   refreshNow,
@@ -51,7 +52,6 @@ import {
   snoozeAlerts,
   syncManualServiceNow,
   updateManualServiceValue,
-  updateSettings,
   upsertManualService,
   validateCliPath,
 } from "./api";
@@ -425,14 +425,17 @@ export const App: React.FC = () => {
     [applyPayload, reportError],
   );
 
-  const handleRefresh = useCallback(async () => {
-    if (refreshingRef.current) return;
+  /** Resolves `true` after a completed refresh; `false` if it failed or was already running. */
+  const handleRefresh = useCallback(async (): Promise<boolean> => {
+    if (refreshingRef.current) return false;
     setRefreshing(true);
     try {
       const payload = await refreshNow();
       applyPayload(payload);
+      return true;
     } catch (err) {
       reportError(err);
+      return false;
     } finally {
       setRefreshing(false);
     }
@@ -456,12 +459,15 @@ export const App: React.FC = () => {
 
   // Optimistic settings update: apply immediately in UI, protect against mid-flight
   // background poll overwrites, and resync from backend on IPC error.
-  const handleUpdateSettings = useCallback(
-    async (next: AppSettings) => {
+  // Settings writes send only the changed fields (EXT-002) and resolve `true` on
+  // success. On failure the error toast is already shown, so callers must not
+  // report success (EXT-001).
+  const handlePatchSettings = useCallback(
+    async (patch: Partial<AppSettings>): Promise<boolean> => {
       pendingSettingsCountRef.current += 1;
-      setData((prev) => ({ ...prev, settings: next }));
+      setData((prev) => ({ ...prev, settings: { ...prev.settings, ...patch } }));
       try {
-        const payload = await updateSettings(next);
+        const payload = await patchSettings(patch);
         pendingSettingsCountRef.current = Math.max(
           0,
           pendingSettingsCountRef.current - 1,
@@ -469,6 +475,7 @@ export const App: React.FC = () => {
         if (pendingSettingsCountRef.current === 0) {
           applyPayload(payload, true);
         }
+        return true;
       } catch (err) {
         pendingSettingsCountRef.current = Math.max(
           0,
@@ -483,17 +490,16 @@ export const App: React.FC = () => {
             }
           })
           .catch(() => {});
+        return false;
       }
     },
     [applyPayload, reportError],
   );
 
-  const handleTogglePin = useCallback(async () => {
-    await handleUpdateSettings({
-      ...data.settings,
-      pinWindow: !data.settings.pinWindow,
-    });
-  }, [data.settings, handleUpdateSettings]);
+  const handleTogglePin = useCallback(
+    () => handlePatchSettings({ pinWindow: !data.settings.pinWindow }),
+    [data.settings.pinWindow, handlePatchSettings],
+  );
 
   const computeMiniHeight = useCallback(
     (providerCount: number) => (providerCount > 3 ? 256 : 196),
@@ -540,10 +546,11 @@ export const App: React.FC = () => {
 
   const handleSetTheme = useCallback(
     async (theme: ThemeMode) => {
-      await handleUpdateSettings({ ...data.settings, theme });
-      reportSuccess(`Theme switched to ${theme}`);
+      if (await handlePatchSettings({ theme })) {
+        reportSuccess(`Theme switched to ${theme}`);
+      }
     },
-    [data.settings, handleUpdateSettings, reportSuccess],
+    [handlePatchSettings, reportSuccess],
   );
 
   const handleSetWindowHeight = useCallback(
@@ -551,24 +558,22 @@ export const App: React.FC = () => {
       if (miniMode) {
         setMiniModeState(false);
       }
-      await handleUpdateSettings({ ...data.settings, windowHeightPreset: preset });
-      reportSuccess(`Flyout height set to ${preset}`);
+      if (await handlePatchSettings({ windowHeightPreset: preset })) {
+        reportSuccess(`Flyout height set to ${preset}`);
+      }
     },
-    [data.settings, handleUpdateSettings, miniMode, reportSuccess],
+    [handlePatchSettings, miniMode, reportSuccess],
   );
 
   const handleToggleSmartPolling = useCallback(async () => {
     const next = !data.settings.smartPollingEnabled;
-    await handleUpdateSettings({
-      ...data.settings,
-      smartPollingEnabled: next,
-    });
+    if (!(await handlePatchSettings({ smartPollingEnabled: next }))) return;
     reportSuccess(
       next
         ? "Smart Battery Polling enabled (2× idle backoff)"
         : "Smart Battery Polling disabled",
     );
-  }, [data.settings, handleUpdateSettings, reportSuccess]);
+  }, [data.settings.smartPollingEnabled, handlePatchSettings, reportSuccess]);
 
   const handleSetLiveApiKey = useCallback(
     async (provider: "deepseek" | "openrouter", apiKey: string) => {
@@ -581,27 +586,24 @@ export const App: React.FC = () => {
             : `${label} API key cleared`,
         );
       }
+      return ok;
     },
     [reportSuccess, runPayloadAction],
   );
 
   const handleToggleNotifications = useCallback(async () => {
     const next = !data.settings.notificationsEnabled;
-    await handleUpdateSettings({
-      ...data.settings,
-      notificationsEnabled: next,
-    });
-    reportSuccess(next ? "Notifications enabled" : "Notifications paused");
-  }, [data.settings, handleUpdateSettings, reportSuccess]);
+    if (await handlePatchSettings({ notificationsEnabled: next })) {
+      reportSuccess(next ? "Notifications enabled" : "Notifications paused");
+    }
+  }, [data.settings.notificationsEnabled, handlePatchSettings, reportSuccess]);
 
   const handleToggleSound = useCallback(async () => {
     const next = !data.settings.notificationSoundEnabled;
-    await handleUpdateSettings({
-      ...data.settings,
-      notificationSoundEnabled: next,
-    });
-    reportSuccess(next ? "Alert sounds unmuted" : "Alert sounds muted");
-  }, [data.settings, handleUpdateSettings, reportSuccess]);
+    if (await handlePatchSettings({ notificationSoundEnabled: next })) {
+      reportSuccess(next ? "Alert sounds unmuted" : "Alert sounds muted");
+    }
+  }, [data.settings.notificationSoundEnabled, handlePatchSettings, reportSuccess]);
 
   const handleCopyFleetStatus = useCallback(async () => {
     const text = buildFleetStatusReport(data.providers, data.manualServices);
@@ -625,16 +627,17 @@ export const App: React.FC = () => {
         reportError("Keep at least one live provider enabled.");
         return;
       }
-      await handleUpdateSettings({
-        ...data.settings,
+      const ok = await handlePatchSettings({
         hiddenProviders: [...current, providerId],
       });
-      reportSuccess("Provider hidden (re-enable in Settings → CLIs & Data)");
+      if (ok) {
+        reportSuccess("Provider hidden (re-enable in Settings → CLIs & Data)");
+      }
     },
     [
       data.providers.length,
       data.settings,
-      handleUpdateSettings,
+      handlePatchSettings,
       reportError,
       reportSuccess,
     ],
@@ -750,6 +753,7 @@ export const App: React.FC = () => {
       if (!ok) {
         setData((prev) => ({ ...prev, autostartEnabled: !enabled }));
       }
+      return ok;
     },
     [runPayloadAction],
   );
@@ -761,21 +765,19 @@ export const App: React.FC = () => {
       if (!ok) {
         setData((prev) => ({ ...prev, claudeBridgeInstalled: !enabled }));
       }
+      return ok;
     },
     [runPayloadAction],
   );
 
   const handleSnoozeAlerts = useCallback(
-    async (hours: number | null) => {
-      await runPayloadAction(() => snoozeAlerts(hours));
-    },
+    (hours: number | null) => runPayloadAction(() => snoozeAlerts(hours)),
     [runPayloadAction],
   );
 
   const handleUpsertManual = useCallback(
-    async (input: ManualServiceInput) => {
-      await runPayloadAction(() => upsertManualService(input));
-    },
+    (input: ManualServiceInput) =>
+      runPayloadAction(() => upsertManualService(input)),
     [runPayloadAction],
   );
 
@@ -813,14 +815,13 @@ export const App: React.FC = () => {
     async (id: string) => {
       const { settings } = data;
       const muted = settings.mutedProviders.includes(id);
-      await handleUpdateSettings({
-        ...settings,
+      await handlePatchSettings({
         mutedProviders: muted
           ? settings.mutedProviders.filter((p) => p !== id)
           : [...settings.mutedProviders, id],
       });
     },
-    [data, handleUpdateSettings],
+    [data, handlePatchSettings],
   );
 
   const handleToggleMuteCycle = useCallback(
@@ -829,9 +830,9 @@ export const App: React.FC = () => {
       const next = { ...settings.mutedResetCycles };
       if (isCycleMuted(next, bucketId, resetIso)) delete next[bucketId];
       else next[bucketId] = Math.floor(Date.parse(resetIso) / 1000);
-      await handleUpdateSettings({ ...settings, mutedResetCycles: next });
+      await handlePatchSettings({ mutedResetCycles: next });
     },
-    [data, handleUpdateSettings],
+    [data, handlePatchSettings],
   );
 
   const handleReorderManual = useCallback(
@@ -899,6 +900,7 @@ export const App: React.FC = () => {
             : "API key removed from secure vault",
         );
       }
+      return ok;
     },
     [reportSuccess, runPayloadAction],
   );
@@ -977,22 +979,26 @@ export const App: React.FC = () => {
       style?: NotificationSoundStyle;
       volume?: number;
       cue?: "test" | "reset" | "urgent" | "warn" | "critical";
-    }) => {
+    }): Promise<boolean> => {
       try {
         await playTestSound(options);
+        return true;
       } catch (err) {
         reportError(err);
+        return false;
       }
     },
     [reportError],
   );
 
   const handleSendTestAlert = useCallback(
-    async (kind?: "default" | "reset") => {
+    async (kind?: "default" | "reset"): Promise<boolean> => {
       try {
         await sendTestNotification(kind);
+        return true;
       } catch (err) {
         reportError(err);
+        return false;
       }
     },
     [reportError],
@@ -1359,7 +1365,7 @@ export const App: React.FC = () => {
             rescanning={refreshing}
             initialSection={settingsSection}
             onSectionChange={handleSettingsSectionChange}
-            onUpdateSettings={handleUpdateSettings}
+            onPatchSettings={handlePatchSettings}
             onSetLiveApiKey={handleSetLiveApiKey}
             onPreviewTheme={setPreviewTheme}
             onSnoozeAlerts={handleSnoozeAlerts}

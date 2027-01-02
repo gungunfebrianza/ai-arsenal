@@ -83,7 +83,7 @@ interface LiveProvidersTabProps {
   mutedResetCycles: Record<string, number>;
   onToggleMuteProvider: (id: string) => void;
   onToggleMuteCycle: (bucketId: string, resetIso: string) => void;
-  onToggleClaudeBridge: (enabled: boolean) => Promise<void>;
+  onToggleClaudeBridge: (enabled: boolean) => Promise<boolean>;
   onJumpToManual: () => void;
   onJumpToCliSettings: () => void;
   onCopyText: (text: string, label: string) => void;

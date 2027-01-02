@@ -1130,27 +1130,73 @@ fn swap_global_shortcut(
     }
 }
 
+/// Merges a partial, camelCase settings object onto `current`.
+///
+/// Only the keys present in `patch` change, so a write built from a stale UI
+/// snapshot can no longer revert fields changed elsewhere (tray menu, snooze,
+/// another in-flight edit). Unknown keys and wrongly typed values are rejected
+/// instead of being silently ignored; `null` clears an optional field. API keys
+/// never travel through settings, so they are rejected too.
+fn merge_settings_patch(
+    current: &AppSettings,
+    patch: serde_json::Map<String, serde_json::Value>,
+) -> Result<AppSettings, String> {
+    let mut merged = serde_json::to_value(current).map_err(|e| e.to_string())?;
+    let fields = merged
+        .as_object_mut()
+        .ok_or_else(|| "Settings did not serialize to an object".to_string())?;
+    for (key, value) in patch {
+        if key.ends_with("ApiKey") {
+            return Err("API keys are stored in the OS vault, not in settings.".to_string());
+        }
+        if !fields.contains_key(&key) {
+            return Err(format!("Unknown setting: {key}"));
+        }
+        fields.insert(key, value);
+    }
+    serde_json::from_value(merged).map_err(|e| format!("Invalid settings patch: {e}"))
+}
+
+/// Full replacement of all settings. The bundled UI uses `patch_settings`;
+/// this command is kept for compatibility.
 #[tauri::command]
 async fn update_settings(
     app: AppHandle,
     settings: AppSettings,
 ) -> Result<DashboardPayload, String> {
+    commit_settings(&app, |_| Ok(settings)).await
+}
+
+/// Applies only the provided fields on top of the current settings.
+#[tauri::command]
+async fn patch_settings(
+    app: AppHandle,
+    patch: serde_json::Map<String, serde_json::Value>,
+) -> Result<DashboardPayload, String> {
+    commit_settings(&app, |current| merge_settings_patch(current, patch)).await
+}
+
+/// Shared settings write path. `build` receives the settings as they are *under
+/// `write_lock`*, so every writer starts from the latest committed state.
+async fn commit_settings<F>(app: &AppHandle, build: F) -> Result<DashboardPayload, String>
+where
+    F: FnOnce(&AppSettings) -> Result<AppSettings, String>,
+{
+    let app = app.clone();
     let state = app.state::<AppState>();
     let _write_guard = state.write_lock.lock().await;
-    let mut cleaned = clean_settings(settings);
 
-    let (prev_shortcut, shortcut_changed, storage) = {
+    let (current, storage) = {
         let guard = state.inner.lock().await;
-        // The UI never sends API keys. A legacy key that couldn't be moved into the OS vault
-        // is still the only copy, so carry it over instead of erasing it.
-        cleaned.deepseek_api_key = guard.settings.deepseek_api_key.clone();
-        cleaned.openrouter_api_key = guard.settings.openrouter_api_key.clone();
-        (
-            guard.settings.global_shortcut.clone(),
-            cleaned.global_shortcut != guard.settings.global_shortcut,
-            guard.storage.clone(),
-        )
+        (guard.settings.clone(), guard.storage.clone())
     };
+    let mut cleaned = clean_settings(build(&current)?);
+    // The UI never sends API keys. A legacy key that couldn't be moved into the OS vault
+    // is still the only copy, so carry it over instead of erasing it.
+    cleaned.deepseek_api_key = current.deepseek_api_key.clone();
+    cleaned.openrouter_api_key = current.openrouter_api_key.clone();
+    let prev_shortcut = current.global_shortcut.clone();
+    let shortcut_changed = cleaned.global_shortcut != current.global_shortcut;
 
     // Register BEFORE saving so a claimed shortcut never corrupts settings.json
     if shortcut_changed {
@@ -3025,6 +3071,7 @@ pub fn run() {
             browse_cli_path,
             browse_backup_json,
             update_settings,
+            patch_settings,
             snooze_alerts,
             set_autostart,
             upsert_manual_service,
@@ -3229,6 +3276,86 @@ mod tests {
         assert_eq!(cleaned.critical_threshold_pct, 1);
         assert_eq!(cleaned.hidden_providers.len(), 2);
         assert!(!cleaned.hidden_providers.contains(&"antigravity".to_string()));
+    }
+
+    fn patch(json: serde_json::Value) -> serde_json::Map<String, serde_json::Value> {
+        json.as_object().cloned().expect("patch must be an object")
+    }
+
+    #[test]
+    fn settings_patch_changes_only_given_fields() {
+        let current = AppSettings {
+            notifications_enabled: false,
+            snooze_until: Some("2030-01-01T00:00:00Z".to_string()),
+            ..AppSettings::default()
+        };
+        let next =
+            merge_settings_patch(&current, patch(serde_json::json!({ "theme": "midnight" })))
+                .unwrap();
+        assert_eq!(next.theme, "midnight");
+        // A tray toggle or snooze committed earlier is not reverted by an unrelated UI edit.
+        assert!(!next.notifications_enabled);
+        assert_eq!(next.snooze_until, current.snooze_until);
+        assert_eq!(next.poll_interval_secs, current.poll_interval_secs);
+    }
+
+    #[test]
+    fn interleaved_settings_patches_both_persist() {
+        let base = AppSettings::default();
+        // Two edits built from the same snapshot, committed one after the other.
+        let after_first =
+            merge_settings_patch(&base, patch(serde_json::json!({ "theme": "glass" }))).unwrap();
+        let after_second = merge_settings_patch(
+            &after_first,
+            patch(serde_json::json!({ "pinWindow": true })),
+        )
+        .unwrap();
+        assert_eq!(after_second.theme, "glass");
+        assert!(after_second.pin_window);
+    }
+
+    #[test]
+    fn settings_patch_null_clears_optional_fields() {
+        let current = AppSettings {
+            global_shortcut: Some("Ctrl+Shift+A".to_string()),
+            agy_path_override: Some("/opt/agy".to_string()),
+            ..AppSettings::default()
+        };
+        let next = merge_settings_patch(
+            &current,
+            patch(serde_json::json!({ "globalShortcut": null, "agyPathOverride": null })),
+        )
+        .unwrap();
+        assert_eq!(next.global_shortcut, None);
+        assert_eq!(next.agy_path_override, None);
+    }
+
+    #[test]
+    fn settings_patch_rejects_unknown_keys_bad_types_and_api_keys() {
+        let current = AppSettings::default();
+        let unknown = merge_settings_patch(&current, patch(serde_json::json!({ "thme": "glass" })));
+        assert!(unknown.unwrap_err().contains("Unknown setting: thme"));
+        let bad_type =
+            merge_settings_patch(&current, patch(serde_json::json!({ "pinWindow": "yes" })));
+        assert!(bad_type.unwrap_err().starts_with("Invalid settings patch"));
+        let key = merge_settings_patch(
+            &current,
+            patch(serde_json::json!({ "deepseekApiKey": "sk-test" })),
+        );
+        assert!(key.unwrap_err().contains("OS vault"));
+    }
+
+    #[test]
+    fn empty_settings_patch_is_a_no_op() {
+        let current = AppSettings {
+            theme: "light".to_string(),
+            ..AppSettings::default()
+        };
+        let next = merge_settings_patch(&current, serde_json::Map::new()).unwrap();
+        assert_eq!(
+            serde_json::to_value(&next).unwrap(),
+            serde_json::to_value(&current).unwrap()
+        );
     }
 
     #[test]
