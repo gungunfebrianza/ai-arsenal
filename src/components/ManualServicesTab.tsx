@@ -68,14 +68,15 @@ interface ManualServicesTabProps {
   services: ManualService[];
   focusedServiceId?: string | null;
   onClearFocusedService?: () => void;
-  onUpsert: (input: ManualServiceInput) => Promise<void>;
+  // Resolve `true` on success; on failure the parent has already shown the error.
+  onUpsert: (input: ManualServiceInput) => Promise<boolean>;
   onUpdateValue: (id: string, value: number) => Promise<void>;
   onRenew: (id: string) => Promise<void>;
   mutedResetCycles: Record<string, number>;
   onToggleMuteCycle: (bucketId: string, resetIso: string) => void;
   onReorder: (orderedIds: string[]) => Promise<void>;
   onDelete: (service: ManualService, index: number) => Promise<void>;
-  onSetApiKey: (serviceId: string, apiKey: string) => Promise<void>;
+  onSetApiKey: (serviceId: string, apiKey: string) => Promise<boolean>;
   onSyncService: (serviceId: string) => Promise<void>;
 }
 
@@ -917,7 +918,7 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
     if (!form.name.trim()) return;
     setSaving(true);
     try {
-      await onUpsert({
+      const saved = await onUpsert({
         ...form,
         maxValue: Math.max(1, form.maxValue),
         currentValue: Math.max(
@@ -930,8 +931,11 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
           ? form.dashboardUrl.trim()
           : null,
       });
+      // On failure the error toast is already shown: keep the drawer and the
+      // user's input, and don't store a key for a card that wasn't saved (EXT-030).
+      if (!saved) return;
       if (form.id && form.apiProvider && apiKeyDraft.trim()) {
-        await onSetApiKey(form.id, apiKeyDraft.trim());
+        if (!(await onSetApiKey(form.id, apiKeyDraft.trim()))) return;
       }
       setConfirmDiscard(false);
       setDrawerOpen(false);
@@ -946,7 +950,7 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
     try {
       // Persist newly selected apiProvider first so immediate post-store sync succeeds
       if (form.apiProvider !== (editingService?.apiProvider ?? null)) {
-        await onUpsert({
+        const saved = await onUpsert({
           ...form,
           maxValue: Math.max(1, form.maxValue),
           currentValue: Math.max(
@@ -959,9 +963,12 @@ export const ManualServicesTab: React.FC<ManualServicesTabProps> = ({
             ? form.dashboardUrl.trim()
             : null,
         });
+        // Don't store a key for a provider choice that failed to save.
+        if (!saved) return;
       }
-      await onSetApiKey(form.id, apiKeyDraft.trim());
-      setApiKeyDraft("");
+      if (await onSetApiKey(form.id, apiKeyDraft.trim())) {
+        setApiKeyDraft("");
+      }
     } finally {
       setSavingApiKey(false);
     }

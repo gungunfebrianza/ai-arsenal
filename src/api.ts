@@ -93,16 +93,21 @@ export async function snoozeAlerts(
   return invoke<DashboardPayload>("snooze_alerts", { hours });
 }
 
-export async function updateSettings(
-  settings: AppSettings,
+/**
+ * Sends only the changed fields. The backend merges them onto its current
+ * settings under its write lock, so changes made elsewhere (tray menu, snooze,
+ * another in-flight edit) are never reverted by a stale UI snapshot.
+ */
+export async function patchSettings(
+  patch: Partial<AppSettings>,
 ): Promise<DashboardPayload> {
   if (isBrowserDemoMode()) {
     const s = getDemoState();
     s.revision += 1;
-    s.settings = { ...settings };
+    s.settings = { ...s.settings, ...patch };
     return structuredClone(s);
   }
-  return invoke<DashboardPayload>("update_settings", { settings });
+  return invoke<DashboardPayload>("patch_settings", { patch });
 }
 
 export async function setAutostart(enabled: boolean): Promise<DashboardPayload> {

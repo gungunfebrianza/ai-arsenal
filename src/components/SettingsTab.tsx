@@ -57,24 +57,27 @@ interface SettingsTabProps {
   rescanning: boolean;
   initialSection?: SettingsSection;
   onSectionChange?: (section: SettingsSection) => void;
-  onUpdateSettings: (next: AppSettings) => Promise<void>;
+  // IPC-backed actions resolve `true` on success. On failure the parent has
+  // already shown an error toast, so callers must not show a success message.
+  /** Sends only the changed fields (merged by the backend under its write lock). */
+  onPatchSettings: (patch: Partial<AppSettings>) => Promise<boolean>;
   onSetLiveApiKey: (
     provider: "deepseek" | "openrouter",
     apiKey: string,
-  ) => Promise<void>;
+  ) => Promise<boolean>;
   onPreviewTheme?: (theme: ThemeMode | null) => void;
-  onSnoozeAlerts: (hours: number | null) => Promise<void>;
-  onToggleAutostart: (enabled: boolean) => Promise<void>;
-  onToggleClaudeBridge: (enabled: boolean) => Promise<void>;
-  onRescanClis: () => Promise<void>;
+  onSnoozeAlerts: (hours: number | null) => Promise<boolean>;
+  onToggleAutostart: (enabled: boolean) => Promise<boolean>;
+  onToggleClaudeBridge: (enabled: boolean) => Promise<boolean>;
+  onRescanClis: () => Promise<boolean>;
   onValidateCliPath: (path: string) => Promise<PathValidationResult>;
   onBrowseCliPath: () => Promise<string | null>;
   onPlayTestSound: (options?: {
     style?: NotificationSoundStyle;
     volume?: number;
     cue?: "test" | "reset" | "urgent" | "warn" | "critical";
-  }) => Promise<void>;
-  onSendTestAlert: (kind?: "default" | "reset") => Promise<void>;
+  }) => Promise<boolean>;
+  onSendTestAlert: (kind?: "default" | "reset") => Promise<boolean>;
   onSaveBackupFile: () => Promise<string | null>;
   onCopyBackupJson: () => Promise<string | null>;
   onBrowseBackupJson: () => Promise<string | null>;
@@ -172,7 +175,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
   rescanning,
   initialSection = "general",
   onSectionChange,
-  onUpdateSettings,
+  onPatchSettings,
   onSetLiveApiKey,
   onPreviewTheme,
   onSnoozeAlerts,
@@ -318,11 +321,11 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
     }
   };
 
+  // Only the changed fields are sent, so a stale `settings` prop can never
+  // revert changes made elsewhere (EXT-002).
   const patch = useCallback(
-    async (partial: Partial<AppSettings>) => {
-      await onUpdateSettings({ ...settings, ...partial });
-    },
-    [onUpdateSettings, settings],
+    (partial: Partial<AppSettings>) => onPatchSettings(partial),
+    [onPatchSettings],
   );
 
   // Interactive Global Hotkey Recorder
@@ -338,8 +341,9 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
       const combo = formatKeyEventToShortcut(e);
       if (!combo) return;
       setRecordingHotkey(false);
-      await patch({ globalShortcut: combo });
-      flash(`Hotkey set to ${combo}`);
+      if (await patch({ globalShortcut: combo })) {
+        flash(`Hotkey set to ${combo}`);
+      }
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
@@ -349,7 +353,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
     style?: NotificationSoundStyle;
     volume?: number;
     cue?: "test" | "reset" | "urgent" | "warn" | "critical";
-  }) => {
+  }): Promise<boolean> => {
     setSoundPlaying(true);
     if (vizTimerRef.current !== null) {
       window.clearTimeout(vizTimerRef.current);
@@ -358,7 +362,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
       vizTimerRef.current = null;
       setSoundPlaying(false);
     }, 820);
-    await onPlayTestSound(options);
+    return onPlayTestSound(options);
   };
 
   // Dynamic tray metric options derived from live providers + sensible fallbacks
@@ -453,8 +457,9 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
         return;
       }
     }
-    await patch({ agyPathOverride: trimmed || null });
-    flash("Antigravity path saved");
+    if (await patch({ agyPathOverride: trimmed || null })) {
+      flash("Antigravity path saved");
+    }
   };
 
   const saveCodexPath = async () => {
@@ -474,8 +479,9 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
         return;
       }
     }
-    await patch({ codexPathOverride: trimmed || null });
-    flash("Codex path saved");
+    if (await patch({ codexPathOverride: trimmed || null })) {
+      flash("Codex path saved");
+    }
   };
 
   const agyDirty = agyPathDraft.trim() !== (settings.agyPathOverride ?? "");
@@ -640,7 +646,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                 aria-checked={autostartEnabled}
                 className={`toggle-switch ${autostartEnabled ? "is-on" : ""}`}
                 onClick={async () => {
-                  await onToggleAutostart(!autostartEnabled);
+                  if (!(await onToggleAutostart(!autostartEnabled))) return;
                   flash(
                     !autostartEnabled ? "Auto-start enabled" : "Auto-start off",
                   );
@@ -785,7 +791,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                     className={`seg-pill ${(settings.globalShortcut ?? null) === opt.value ? "is-active" : ""}`}
                     onClick={async () => {
                       setRecordingHotkey(false);
-                      await patch({ globalShortcut: opt.value });
+                      if (!(await patch({ globalShortcut: opt.value }))) return;
                       flash(
                         opt.value
                           ? `Hotkey set to ${opt.label}`
@@ -877,8 +883,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                   type="button"
                   className="head-inline-btn is-active-snooze"
                   onClick={async () => {
-                    await onSnoozeAlerts(null);
-                    flash("Alerts resumed");
+                    if (await onSnoozeAlerts(null)) flash("Alerts resumed");
                   }}
                 >
                   Resume
@@ -889,8 +894,9 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                   className="head-inline-btn"
                   disabled={!settings.notificationsEnabled}
                   onClick={async () => {
-                    await onSnoozeAlerts(2);
-                    flash("Alerts snoozed for 2 hours");
+                    if (await onSnoozeAlerts(2)) {
+                      flash("Alerts snoozed for 2 hours");
+                    }
                   }}
                 >
                   Snooze 2h
@@ -911,8 +917,8 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                 className={`toggle-switch ${settings.notificationSoundEnabled ? "is-on" : ""}`}
                 onClick={async () => {
                   const nextOn = !settings.notificationSoundEnabled;
-                  await patch({ notificationSoundEnabled: nextOn });
-                  if (nextOn) {
+                  const ok = await patch({ notificationSoundEnabled: nextOn });
+                  if (ok && nextOn) {
                     await triggerSoundPreview({
                       style: settings.notificationSoundStyle,
                       volume: volumeDraft,
@@ -942,7 +948,9 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                         disabled={!settings.notificationsEnabled}
                         className={`seg-pill ${settings.notificationSoundStyle === st.id ? "is-active" : ""}`}
                         onClick={async () => {
-                          await patch({ notificationSoundStyle: st.id });
+                          if (!(await patch({ notificationSoundStyle: st.id }))) {
+                            return;
+                          }
                           await triggerSoundPreview({
                             style: st.id,
                             volume: volumeDraft,
@@ -979,7 +987,9 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                       }
                       onCommit={async (v) => {
                         const nextVol = Math.max(10, Math.round(v));
-                        await patch({ notificationSoundVolume: nextVol });
+                        if (!(await patch({ notificationSoundVolume: nextVol }))) {
+                          return;
+                        }
                         await triggerSoundPreview({
                           style: settings.notificationSoundStyle,
                           volume: nextVol,
@@ -1162,12 +1172,12 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                 type="button"
                 className="secondary-btn"
                 onClick={async () => {
-                  await triggerSoundPreview({
+                  const ok = await triggerSoundPreview({
                     style: settings.notificationSoundStyle,
                     volume: volumeDraft,
                     cue: "reset",
                   });
-                  flash("Played sound preview");
+                  if (ok) flash("Played sound preview");
                 }}
                 title="Preview the selected notification sound"
               >
@@ -1180,7 +1190,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                 className="secondary-btn"
                 disabled={!settings.notificationsEnabled}
                 onClick={async () => {
-                  await onSendTestAlert("reset");
+                  if (!(await onSendTestAlert("reset"))) return;
                   flash(
                     isMac
                       ? "Reset preview sent (check System Settings → Notifications if hidden)"
@@ -1198,7 +1208,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                 className="secondary-btn"
                 disabled={!settings.notificationsEnabled}
                 onClick={async () => {
-                  await onSendTestAlert("default");
+                  if (!(await onSendTestAlert("default"))) return;
                   flash(
                     isMac
                       ? "Test alert sent (check System Settings → Notifications if hidden)"
@@ -1225,8 +1235,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                 type="button"
                 className="head-inline-btn"
                 onClick={async () => {
-                  await onRescanClis();
-                  flash("Re-scanned local AI CLIs");
+                  if (await onRescanClis()) flash("Re-scanned local AI CLIs");
                 }}
                 disabled={rescanning}
                 title="Clear CLI cache and re-scan PATH / Homebrew / ~/.local/bin"
@@ -1322,7 +1331,9 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                 aria-checked={claudeBridgeInstalled}
                 className={`toggle-switch ${claudeBridgeInstalled ? "is-on" : ""}`}
                 onClick={async () => {
-                  await onToggleClaudeBridge(!claudeBridgeInstalled);
+                  if (!(await onToggleClaudeBridge(!claudeBridgeInstalled))) {
+                    return;
+                  }
                   flash(
                     !claudeBridgeInstalled
                       ? "Bridge linked. Send a prompt in Claude Code to get your limits"
@@ -1367,8 +1378,10 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                   onClick={async () => {
                     const nextKey = deepseekKeyDraft.trim();
                     if (!nextKey) return;
-                    await onSetLiveApiKey("deepseek", nextKey);
-                    setDeepseekKeyDraft("");
+                    // Keep the draft if storing failed so the user can retry.
+                    if (await onSetLiveApiKey("deepseek", nextKey)) {
+                      setDeepseekKeyDraft("");
+                    }
                   }}
                 >
                   Save
@@ -1415,8 +1428,9 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                   onClick={async () => {
                     const nextKey = openrouterKeyDraft.trim();
                     if (!nextKey) return;
-                    await onSetLiveApiKey("openrouter", nextKey);
-                    setOpenrouterKeyDraft("");
+                    if (await onSetLiveApiKey("openrouter", nextKey)) {
+                      setOpenrouterKeyDraft("");
+                    }
                   }}
                 >
                   Save
