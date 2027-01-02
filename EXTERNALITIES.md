@@ -25,7 +25,7 @@
   3. **New outbound network traffic** with no backoff and two divergent clients: EXT-031, 032, 036.
   4. **Duplication across the Rust/TS boundary** and inside `lib.rs`/`monitor.rs`, which has already produced diverging behaviour: EXT-005, 006, 023, 024.
   5. **No Linux CI, and no UI or command tests:** EXT-022, 039.
-- **Highest-value next phase:** Phase 1, feedback and settings-write integrity, test-first (EXT-001, 002, 030). See [C8](#c8-reconciliation-roadmap).
+- **Highest-value next phase:** Phase 1, feedback and settings-write integrity, test-first (EXT-001, 002, 030). See [C8](#c8-reconciliation-roadmap). **Phase 1 fixes are written and tested** (commit `4a0d73a` on branch `rebaseline-phase-1`, not yet merged to `main`). Per the lifecycle rule they stay OPEN until merged.
 
 ### Counts
 
@@ -137,7 +137,7 @@ Template for every entry: Category · Description · Evidence (`path:line` at `4
 - **Risk of modification:** Low (handlers return `boolean`; callers gate).
 - **Disposition:** REFACTOR.
 - **Required verification:** App-level component test with a rejecting `invoke`, asserting the error toast stays and no success appears for each action; a manual taken-hotkey check on macOS, Windows and Linux.
-- **Effort:** S–M. **Priority:** P1. **Status:** OPEN. The draft fix (`5bfe33f`) was never merged and predates these handlers.
+- **Effort:** S–M. **Priority:** P1. **Status:** OPEN. Fix pending merge: commit `4a0d73a` on branch `rebaseline-phase-1`, not yet merged to `main`. The handlers now resolve `boolean`, and every success message is gated on it. Verified by 11 failing-then-passing cases in `src/App.feedback.test.tsx` (8 Settings actions, 2 palette commands, plus the Vault key chain) and a success control. **Outstanding for VERIFIED CLOSED:** merge; a manual taken-hotkey check on macOS, Windows and Linux.
 
 ### EXT-002 — Full-object settings writes from stale snapshots
 - **Category:** 5 Architectural drift.
@@ -155,7 +155,7 @@ Template for every entry: Category · Description · Evidence (`path:line` at `4
 - **Risk of modification:** Medium (IPC contract).
 - **Disposition:** REFACTOR: a partial-patch command that merges under `write_lock`.
 - **Required verification:** Rust merge tests; UI test with interleaved writes and a server-side change during a stale snapshot.
-- **Effort:** M. **Priority:** P2. **Status:** OPEN.
+- **Effort:** M. **Priority:** P2. **Status:** OPEN. Fix pending merge: commit `4a0d73a` on branch `rebaseline-phase-1`, not yet merged to `main`. New `patch_settings` command: `commit_settings` reads the settings under `write_lock` and `merge_settings_patch` applies only the sent fields, rejecting unknown keys, wrong types and `*ApiKey`. Every UI settings write now uses `api.patchSettings`. `update_settings` is kept but has no UI caller. Verified by 5 Rust merge tests and 3 UI tests; the 2 stale-snapshot tests failed before the fix. The overlapping-edit test already passed before, thanks to the optimistic update, and is kept as a guard. **Outstanding:** merge; no test drives two real `patch_settings` calls concurrently through `AppState` (Phase 3).
 
 ### EXT-003 — Health thresholds still hardcoded in advisor / horizon / slidebar
 - **Category:** 3 Scattered functionality.
@@ -477,7 +477,7 @@ Template for every entry: Category · Description · Evidence (`path:line` at `4
 - **Consequence:** Lost input, and a false impression that the card was saved.
 - **Disposition:** REFACTOR (keep the drawer and drafts on failure; gate the key save on a successful upsert).
 - **Verification:** Component test with a rejecting `upsert_manual_service`.
-- **Effort:** S. **Priority:** P2. **Status:** OPEN (broader than draft; draft fix never merged).
+- **Effort:** S. **Priority:** P2. **Status:** OPEN. Fix pending merge: commit `4a0d73a` on branch `rebaseline-phase-1`, not yet merged to `main`. `handleSave` closes the drawer only after a successful upsert, and a successful key store if one was entered. `handleSaveApiKeyOnly` stops if the provider upsert fails. Key drafts are cleared only on success. Verified by 3 tests (2 failed before the fix).
 
 ### EXT-031 — Balance endpoints called every poll with no backoff
 - **Category:** 11 Operational liability.
@@ -732,7 +732,7 @@ Template for every entry: Category · Description · Evidence (`path:line` at `4
 
 | Mechanism | Result |
 | :--- | :--- |
-| Runtime registration | `generate_handler!` lists 37 commands; all 37 are invoked from `api.ts` (script check). No orphaned command. |
+| Runtime registration | At `429030f`: 37 commands, all invoked from `api.ts` (script check). After Phase 1 (`4a0d73a`): 38, with `patch_settings` added. `update_settings` has no UI caller and is kept for compatibility, so it is a future removal candidate. |
 | Dynamic imports | None in TS. |
 | Conditional compilation | `cfg(target_os)` in `lib.rs`, `sound.rs`, `providers/*`; `cfg(test)`. Platform code is treated as conditionally used; Linux and Windows blocks were not compiled during this audit. |
 | Feature flags | URL `?demo=1` (FEAT-039). |
@@ -785,6 +785,12 @@ No finding was raised to P0. EXT-033 is the closest, but it needs a hand-edited 
   - (d) A failed Vault save keeps the drawer and its input.
 - **Verification:** Vitest + jsdom App-level tests with mocked `invoke` (written first and seen failing); Rust merge tests; a manual taken-hotkey check on each OS.
 - **Rollback:** Revert; the settings file format is unchanged.
+- **Outcome (2027-01-02, commit `4a0d73a` on branch `rebaseline-phase-1`, not yet merged to `main`):**
+  - Acceptance (a)–(d) are met by automated tests. `src/App.feedback.test.tsx` has 17 tests: 14 failed on `429030f` and all pass after the fix. There are also 5 Rust `merge_settings_patch` tests.
+  - Checks after the fix: Vitest 33/33, `tsc` clean, build OK, `cargo test` 69 passed / 3 ignored, `cargo check` 0 warnings, clippy 5 (unchanged).
+  - Added dev dependency `jsdom@31.3.0`.
+  - Still open: the merge; a manual taken-hotkey check on each OS; a concurrent `AppState` test (Phase 3).
+  - Noted, not fixed: Hide on API-balance cards now saves cleanly but still has no effect (EXT-038, Phase 5).
 
 ### Phase 2 — Secret & backup integrity
 - **EXT:** 033, 034, 035, 043, 052; investigate 053.

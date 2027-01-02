@@ -78,7 +78,8 @@ Each feature has six independent statuses:
 - **Implementation:** 40 IMPLEMENTED, 3 PARTIAL (FEAT-003, FEAT-007, FEAT-031).
 - **Integration:** 40 CONNECTED (one of them, FEAT-042, likely never triggers), 1 FEATURE FLAGGED (FEAT-039), 2 DISCONNECTED (FEAT-040, FEAT-041). No PARTIALLY CONNECTED.
 - **Verification:** 27 UNIT TESTED (named functions only), 14 STATICALLY INSPECTED, 2 UNVERIFIED.
-- **No feature has component, integration or end-to-end tests.** The webview has no DOM test environment (EXT-022).
+- **No feature has component, integration or end-to-end tests at the baseline.** The webview had no DOM test environment (EXT-022).
+- **Phase 1 delta (commit `4a0d73a` on branch `rebaseline-phase-1`, not yet merged to `main`):** adds `jsdom` and `src/App.feedback.test.tsx` (17 App-level tests with a mocked backend). These cover the failure feedback of FEAT-013, 016, 018, 019, 020, 021, 029, 032, 035, 036 and the partial settings writes, plus 5 Rust `merge_settings_patch` tests. The matrix above still describes `main` until the branch merges.
 
 ## B3. Feature registry
 

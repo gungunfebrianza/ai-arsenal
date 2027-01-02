@@ -39,6 +39,16 @@
 | IPC registry cross-check (script) | 37 `#[tauri::command]`, 37 in `generate_handler!`, 37 invoked from `src/api.ts`, no mismatch | VERIFIED |
 | `let _ =` count (grep) | 158 across `src-tauri/src` | VERIFIED |
 
+### Phase 1 delta (commit `4a0d73a` on branch `rebaseline-phase-1`, not yet merged to `main`)
+
+| Change | Detail |
+| :--- | :--- |
+| New IPC command | `patch_settings(patch)`, giving **38 commands** (37 at baseline). `update_settings` is kept but has no UI caller. |
+| Settings write path | `commit_settings` reads the current settings under `write_lock`, then `merge_settings_patch` (only the sent fields; unknown keys, bad types and `*ApiKey` rejected), then the same clean/hotkey/save/commit path as before. |
+| UI contract | `App.handlePatchSettings` and all action handlers resolve `boolean`; success toasts are gated on it. The Vault editor closes only after a successful save. |
+| Invariants | I-15 and I-16 are enforced and tested on this branch (`src/App.feedback.test.tsx`, `lib.rs` `settings_patch_*`). |
+| Checks after the change | Vitest 33/33 · `tsc` clean · build OK · `cargo test` 69 passed / 3 ignored · `cargo check` 0 warnings · clippy 5 (unchanged) |
+
 **Not executed:** `tauri build`, `npm audit` (network), live `--ignored` tests (real accounts/CLIs), `scripts/*` (overwrite tracked assets or install software), the running app, and Linux or Windows builds. **Side effects:** the git-ignored `dist/` and `src-tauri/target/` were rebuilt. No tracked file was changed by the checks.
 
 ---
