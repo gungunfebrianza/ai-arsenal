@@ -18,7 +18,7 @@
         "height": 660,
         "minWidth": 440,
         "maxWidth": 440,
-        "minHeight": 480,
+        "minHeight": 172,
         "maxHeight": 920,
         "resizable": true,
         "decorations": false,
@@ -30,7 +30,7 @@
       }
     ],
     "security": {
-      "csp": null
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src ipc: http://ipc.localhost https://ipc.localhost;"
     }
   },
   "bundle": {
